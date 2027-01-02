@@ -180,6 +180,17 @@
     return Number.isFinite(exact) ? (exact === 0 ? 0 : exact) : product;
   }
 
+  function addDecimal(a, b) {
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return a + b;
+    if (a === 0) return Object.is(b, -0) ? 0 : b;
+    if (b === 0) return Object.is(a, -0) ? 0 : a;
+    const pa = parseDecimal(a), pb = parseDecimal(b);
+    const bounds = expBounds([pa, pb]);
+    if (!bounds.ok) return a + b;
+    const sum = formatDecimal(scaleDecimal(pa, bounds.minExp) + scaleDecimal(pb, bounds.minExp), bounds.minExp);
+    return Number.isFinite(sum) ? (sum === 0 ? 0 : sum) : a + b;
+  }
+
   function parseCcuiNumericValue(value) {
     if (isFiniteNumeric(value)) return { ok: true, empty: false, value: Object.is(value, -0) ? 0 : value };
     if (value === "") return { ok: true, empty: true, value: "" };
@@ -969,7 +980,7 @@
     CCUI_UI_TYPE_SET, CCUI_CHART_KIND_SET, CCUI_UI_OPERATION_SET,
     CCUI_LAYOUT_TYPES, CCUI_CONTROL_TYPES, CCUI_CHOICE_CONTROLS, CCUI_INTERACTIVE_CONTROLS,
     CCUI_TONES, CCUI_VARIANTS, CCUI_ALIGNMENTS, CCUI_INPUT_TYPES, CCUI_LIMITS, CCUI_KEY_PATTERN, CCUI_RESERVED_KEYS,
-    MAX_DECIMAL_EXPONENT_SPREAD, parseDecimal, formatDecimal, floorDiv, ceilDiv, decimalPlaces, multiplyDecimal,
+    MAX_DECIMAL_EXPONENT_SPREAD, parseDecimal, formatDecimal, floorDiv, ceilDiv, decimalPlaces, multiplyDecimal, addDecimal,
     createRangeGrid, normalizeControlValue, alignCcuiRange, alignCcuiNumberInput, validateNumberInput, parseCcuiNumericValue, snapToStepGrid,
     isCcuiStateKey, isPlainObject, isFiniteNumeric, isBoundedString, toFiniteNumber, isScalar,
     isBoundedListItem, isCcuiStateValue, cloneCcuiStateValue, ccuiStateValueEqual, utf8ByteLength, jsonUtf8ByteLength,

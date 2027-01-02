@@ -22,6 +22,55 @@
   const SAFE_NUM = new Set(["toFixed", "toPrecision", "toString"]);
   const SIGNAL = Object.freeze({ RET: Symbol("ret"), BRK: Symbol("brk"), CNT: Symbol("cnt") });
   const STATE_KEY = Symbol("ccuiStateKey");
+  const WRAPPER_STATE_KEY = Symbol("ccuiWrapperStateKey");
+  const programSiteKeyCache = new WeakMap();
+
+  function buildProgramSiteKeys(program) {
+    if (!program || typeof program !== "object") return new WeakMap();
+    let cached = programSiteKeyCache.get(program);
+    if (cached) return cached;
+    cached = new WeakMap();
+    const jsxNodes = [];
+    const labelCounts = new Map();
+    const visit = n => {
+      if (!n || typeof n !== "object") return;
+      if (Array.isArray(n)) { for (let i = 0; i < n.length; i++) visit(n[i]); return; }
+      if (n.k === "jsx") {
+        let staticLabel = "";
+        const props = Array.isArray(n.props) ? n.props : [];
+        if (!props.some(pr => pr.spread)) {
+          const lp = props.find(pr => (pr.name === "title" || pr.name === "label" || pr.name === "ariaLabel")
+            && pr.val?.k === "lit" && typeof pr.val.v === "string" && pr.val.v.trim());
+          if (lp) staticLabel = lp.val.v.trim().slice(0, 64);
+        }
+        jsxNodes.push({ node: n, tag: n.tag || "", staticLabel });
+        if (staticLabel) {
+          const lk = `${n.tag || ""}:${staticLabel}`;
+          labelCounts.set(lk, (labelCounts.get(lk) || 0) + 1);
+        }
+      }
+      for (const v of Object.values(n)) if (v && typeof v === "object") visit(v);
+    };
+    visit(program.body);
+    for (let i = 0; i < jsxNodes.length; i++) {
+      const { node, tag, staticLabel } = jsxNodes[i];
+      const lk = staticLabel ? `${tag}:${staticLabel}` : "";
+      cached.set(node, lk && labelCounts.get(lk) === 1 ? `l:${staticLabel}` : `ast:${i}`);
+    }
+    programSiteKeyCache.set(program, cached);
+    return cached;
+  }
+
+  function isProgramReplacement(prev, next) {
+    if (!prev || prev === next) return false;
+    const prevHasId = prev.programId !== undefined && prev.programId !== null;
+    const nextHasId = next.programId !== undefined && next.programId !== null;
+    if (prevHasId || nextHasId) {
+      return prevHasId && nextHasId ? prev.programId !== next.programId : true;
+    }
+    const prevFinal = typeof prev.final === "boolean" ? prev.final : !prev.streaming;
+    return prevFinal;
+  }
 
   const isObj = v => v !== null && typeof v === "object" && !Array.isArray(v);
   const toNum = v => typeof v === "number" && Number.isFinite(v) ? v : (typeof v === "string" && v.trim() && Number.isFinite(Number(v)) ? Number(v) : 0);
@@ -38,9 +87,26 @@
     if (v === undefined) return "undefined";
     return safeText(v);
   };
+  function isValidRangeSpec(min, max, step) {
+    if (root.__ccuiCore?.isFiniteNumeric && root.__ccuiCore?.createRangeGrid) {
+      return root.__ccuiCore.isFiniteNumeric(min)
+        && root.__ccuiCore.isFiniteNumeric(max)
+        && root.__ccuiCore.isFiniteNumeric(step)
+        && Boolean(root.__ccuiCore.createRangeGrid({ min, max, step }));
+    }
+    return [min, max, step].every(v => typeof v === "number" && Number.isFinite(v) && Math.abs(v) <= 1e12)
+      && step > 0 && min < max && step <= max - min + 1e-12 * Math.max(1, Math.abs(min), Math.abs(max));
+  }
+  function addDec(a, b) {
+    if (root.__ccuiCore?.addDecimal) return root.__ccuiCore.addDecimal(a, b);
+    const sum = a + b;
+    if (!Number.isFinite(sum)) return sum;
+    const rounded = Number(sum.toPrecision(15));
+    return rounded === 0 ? 0 : rounded;
+  }
   function snapToStepGrid(min, max, step, value) {
+    if (typeof value !== "number" || !Number.isFinite(value) || !isValidRangeSpec(min, max, step)) return value;
     if (root.__ccuiCore?.snapToStepGrid) return root.__ccuiCore.snapToStepGrid(min, max, step, value);
-    if (![min, max, step, value].every(v => typeof v === "number" && Number.isFinite(v)) || step <= 0 || min >= max) return value;
     const clamped = Math.min(max, Math.max(min, value));
     const maxK = Math.floor((max - min) / step + 1e-12);
     if (maxK < 1 || !Number.isFinite(maxK)) return clamped === 0 ? 0 : clamped;
@@ -113,7 +179,7 @@
   }
 
   // --- Declarative lowering of 66 public JSX components -> 14 atomic primitives ---
-  function lower(tag, props, children, rt, sid, lowerBudget = { count: 0, max: MAX_LOWERED_NODES }) {
+  function lower(tag, props, children, rt, sid, lowerBudget = { count: 0, max: MAX_LOWERED_NODES }, siteKey = undefined) {
     const emit = (kind, pr, ch, key) => prim(kind, pr, ch, key, lowerBudget);
     const p = props || {};
     const kids = flatKids(children, [], 0, new Set(), lowerBudget.max);
@@ -130,6 +196,13 @@
     };
     const bindVal = (fallback) => p.valueKey ? rt.useValue(safeText(p.valueKey), p.defaultValue ?? p.value ?? fallback)
       : [p.value ?? fallback, p.onChange];
+    const widgetState = (initial) => {
+      if (typeof rt.useWidgetState !== "function") return rt.useState(initial);
+      const base = explicitKey !== undefined ? `${tag}:k:${explicitKey}`
+        : (p.valueKey !== undefined && p.valueKey !== null && safeText(p.valueKey) !== "" ? `${tag}:vk:${safeText(p.valueKey)}`
+        : (siteKey ? `${tag}:${siteKey}` : `${tag}:t:${staticId || safeText(p.title || p.label || "")}`));
+      return rt.useWidgetState(base, initial);
+    };
 
     switch (tag) {
       case "": return kids;
@@ -167,15 +240,17 @@
         const min = toNum(p.min ?? 0), max = toNum(p.max ?? 100), step = toNum(p.step ?? 1);
         const [rawV, set] = bindVal(min);
         const snap = rt.snapRange || snapToStepGrid;
-        const v = snap(min, max, step, toNum(rawV));
-        const boundKey = p.valueKey ? safeText(p.valueKey) : (typeof set === "function" ? set[STATE_KEY] : undefined);
-        if (boundKey) {
+        const validRange = isValidRangeSpec(min, max, step);
+        const v = validRange ? snap(min, max, step, toNum(rawV)) : toNum(rawV);
+        const boundKey = p.valueKey ? safeText(p.valueKey)
+          : (typeof set === "function" ? (set[STATE_KEY] || (typeof set[WRAPPER_STATE_KEY] === "function" ? set[WRAPPER_STATE_KEY]() : set[WRAPPER_STATE_KEY])) : undefined);
+        if (boundKey && validRange) {
           rt.registerRange?.(boundKey, { min, max, step });
           if (typeof v === "number" && Number.isFinite(v) && !Object.is(v, rawV)) rt.scheduleNormalize?.(boundKey, v);
         }
         const onChange = set ? (val => {
           const rawNum = toNum(val);
-          const snapped = snap(min, max, step, rawNum);
+          const snapped = validRange ? snap(min, max, step, rawNum) : rawNum;
           if (set[STATE_KEY]) set(snapped, rawNum);
           else set(snapped);
         }) : undefined;
@@ -198,17 +273,37 @@
       }
       case "NumberInput": {
         const [v, set] = bindVal(p.min ?? 0);
-        const step = toNum(p.step ?? 1) || 1;
+        const rawStep = p.step !== undefined ? toNum(p.step) : 1;
+        const step = Number.isFinite(rawStep) && rawStep > 0 ? rawStep : 1;
+        const hasMin = p.min !== undefined && p.min !== null && p.min !== "" && Number.isFinite(Number(p.min));
+        const hasMax = p.max !== undefined && p.max !== null && p.max !== "" && Number.isFinite(Number(p.max));
+        const minVal = hasMin ? Number(p.min) : -Infinity;
+        const maxVal = hasMax ? Number(p.max) : Infinity;
+        const boundsValid = !(hasMin && hasMax && minVal > maxVal);
         const clampN = n => {
           let out = toNum(n);
-          if (p.min !== undefined) out = Math.max(toNum(p.min), out);
-          if (p.max !== undefined) out = Math.min(toNum(p.max), out);
-          return Number(out.toFixed(8));
+          if (boundsValid) {
+            if (hasMin) out = Math.max(minVal, out);
+            if (hasMax) out = Math.min(maxVal, out);
+          }
+          return Object.is(out, -0) ? 0 : out;
+        };
+        const onInput = val => {
+          const n = toNum(val);
+          if (boundsValid && ((hasMin && n < minVal) || (hasMax && n > maxVal))) return false;
+          set?.(Object.is(n, -0) ? 0 : n);
+          return true;
+        };
+        const onBlur = val => {
+          const clamped = clampN(val);
+          const curNum = typeof v === "number" && Number.isFinite(v) ? v
+            : (typeof v === "string" && v.trim() && Number.isFinite(Number(v)) ? Number(v) : NaN);
+          if (!Object.is(clamped, curNum)) set?.(clamped);
         };
         return w(emit("box", { variant: "row", gap: 6, align: "end", wrap: false }, [
-          emit("field", { key: "num", kind: "number", label: p.label, value: v, min: p.min, max: p.max, step, unit: p.unit, disabled: p.disabled, onChange: val => set?.(clampN(val)) }, []),
-          emit("button", { key: "dec", label: "−", variant: "secondary", disabled: p.disabled, onClick: () => set?.(clampN(toNum(v) - step)) }, []),
-          emit("button", { key: "inc", label: "+", variant: "secondary", disabled: p.disabled, onClick: () => set?.(clampN(toNum(v) + step)) }, []),
+          emit("field", { key: "num", kind: "number", label: p.label, value: v, min: p.min, max: p.max, step, unit: p.unit, disabled: p.disabled, onChange: onInput, onBlur }, []),
+          emit("button", { key: "dec", label: "−", variant: "secondary", disabled: p.disabled, onClick: () => set?.(clampN(addDec(toNum(v), -step))) }, []),
+          emit("button", { key: "inc", label: "+", variant: "secondary", disabled: p.disabled, onClick: () => set?.(clampN(addDec(toNum(v), step))) }, []),
         ]));
       }
       case "Textarea": {
@@ -217,11 +312,13 @@
       }
       case "Checkbox": {
         const [v, set] = bindVal(Boolean(p.checked ?? p.value));
-        return w(emit("field", { kind: "checkbox", label: p.label, value: Boolean(p.checked ?? v), disabled: p.disabled, onChange: set }, []));
+        const val = p.valueKey ? Boolean(v) : Boolean(p.checked ?? v);
+        return w(emit("field", { kind: "checkbox", label: p.label, value: val, disabled: p.disabled, onChange: set }, []));
       }
       case "Switch": {
         const [v, set] = bindVal(Boolean(p.checked ?? p.value));
-        return w(emit("field", { kind: "switch", label: p.label, value: Boolean(p.checked ?? v), disabled: p.disabled, onChange: set }, []));
+        const val = p.valueKey ? Boolean(v) : Boolean(p.checked ?? v);
+        return w(emit("field", { kind: "switch", label: p.label, value: val, disabled: p.disabled, onChange: set }, []));
       }
       case "Select": {
         const opts = normOpts(p.options);
@@ -252,7 +349,7 @@
       }
       case "Combobox": {
         const opts = normOpts(p.options);
-        const [q, setQ] = rt.useState("");
+        const [q, setQ] = widgetState("");
         const [v, set] = bindVal(opts[0]?.value ?? "");
         const filtered = q ? opts.filter(o => o.label.toLowerCase().includes(safeText(q).toLowerCase())) : opts;
         return w(emit("box", { variant: "stack", gap: 6 }, [
@@ -271,11 +368,11 @@
         return w(emit("box", { variant: "stack", gap: 6 }, [
           ...(p.label ? [emit("text", { key: "lbl", variant: "muted", text: safeText(p.label) }, [])] : []),
           emit("box", { key: "opts", variant: "row", gap: 6, wrap: true }, opts.map(o =>
-            emit("button", { key: `opt:${safeText(o.value)}`, label: o.label, variant: selected.includes(o.value) ? "primary" : "secondary", pressed: selected.includes(o.value), disabled: Boolean(p.disabled || o.disabled), onClick: () => toggle(o.value) }, []))),
+            emit("button", { key: `opt:${typeof o.value}:${safeText(o.value)}`, label: o.label, variant: selected.includes(o.value) ? "primary" : "secondary", pressed: selected.includes(o.value), disabled: Boolean(p.disabled || o.disabled), onClick: () => toggle(o.value) }, []))),
         ]));
       }
       case "TagInput": {
-        const [draft, setDraft] = rt.useState("");
+        const [draft, setDraft] = widgetState("");
         const [cur, set] = bindVal([]);
         const tags = Array.isArray(cur) ? cur.slice(0, 32) : [];
         const add = () => {
@@ -298,7 +395,7 @@
       case "CopyButton": return w(emit("button", { label: p.label || "Copy", variant: p.variant ?? "secondary", copyText: safeText(p.text ?? p.value ?? ""), disabled: p.disabled }, []));
       case "ToggleButton": {
         const [on, set] = bindVal(Boolean(p.pressed ?? p.value));
-        const active = Boolean(p.pressed ?? on);
+        const active = p.valueKey ? Boolean(on) : Boolean(p.pressed ?? on);
         return w(emit("button", { label: p.label ?? textOf(kids), variant: active ? "primary" : "secondary", pressed: active, disabled: p.disabled, onClick: () => set?.(!active) }, []));
       }
       case "ConfirmBar": return w(emit("box", { variant: "callout", tone: p.tone || "warn", gap: 8 }, [
@@ -313,7 +410,7 @@
         const items = normOpts(p.items || p.options);
         const [cur, set] = p.valueKey
           ? rt.useValue(safeText(p.valueKey), p.defaultValue ?? items[0]?.value ?? "")
-          : (p.value !== undefined ? [p.value, p.onChange] : rt.useState(p.defaultValue ?? items[0]?.value ?? ""));
+          : (p.value !== undefined ? [p.value, p.onChange] : widgetState(p.defaultValue ?? items[0]?.value ?? ""));
         const filtered = kids.filter(k => !k || k.$p !== "tabPanel" || k.props.value === cur);
         return w(emit("box", { variant: "stack", gap: 8 }, [
           emit("switcher", { key: "tabs-bar", kind: "tabs", label: p.label, items, value: cur, disabled: Boolean(p.disabled), onChange: set }, []),
@@ -323,17 +420,17 @@
       case "TabPanel": return w(emit("tabPanel", { value: p.value }, kids));
       case "Accordion":
       case "Collapsible": {
-        const [open, set] = p.open !== undefined ? [Boolean(p.open), p.onToggle] : rt.useState(Boolean(p.defaultOpen));
+        const [open, set] = p.open !== undefined ? [Boolean(p.open), p.onToggle] : widgetState(Boolean(p.defaultOpen));
         return w(emit("disclosure", { kind: "accordion", title: p.title || p.label || "Details", open: Boolean(open), onToggle: set }, kids));
       }
       case "Stepper": {
         const steps = normOpts(p.steps || p.items);
-        const [idx, set] = p.active !== undefined ? [toNum(p.active), p.onChange] : rt.useState(0);
+        const [idx, set] = p.active !== undefined ? [toNum(p.active), p.onChange] : widgetState(0);
         return w(emit("switcher", { kind: "stepper", items: steps, value: idx, disabled: Boolean(p.disabled), onChange: set }, kids));
       }
       case "Carousel": {
         const slides = Array.isArray(p.items) && p.items.length ? p.items : kids;
-        const [idx, set] = rt.useState(0);
+        const [idx, set] = widgetState(0);
         const safeIdx = slides.length ? Math.max(0, Math.min(slides.length - 1, toNum(idx))) : 0;
         const current = slides[safeIdx];
         const body = current && typeof current === "object" && current.$p ? [current]
@@ -352,7 +449,7 @@
       case "Drawer":
       case "Popover":
       case "Tooltip": {
-        const [open, set] = p.open !== undefined ? [Boolean(p.open), p.onOpenChange] : rt.useState(false);
+        const [open, set] = p.open !== undefined ? [Boolean(p.open), p.onOpenChange] : widgetState(false);
         return w(emit("disclosure", { kind: tag.toLowerCase(), title: p.title || p.label, triggerLabel: p.triggerLabel || p.label || tag, text: p.text, open: Boolean(open), onToggle: set }, kids));
       }
       // 6. Data Viz, Developer & Media (16)
@@ -418,13 +515,22 @@
           ]))));
       }
       case "EditableList": {
-        const [draft, setDraft] = rt.useState("");
+        const [draft, setDraft] = widgetState("");
         const [list, set] = bindVal([]);
         const items = Array.isArray(list) ? list.slice(0, 48) : [];
+        const toListItem = (x, nextDone) => {
+          if (isObj(x)) {
+            const text = safeText(x.text ?? x.label ?? "").slice(0, 200);
+            const id = x.id !== undefined && x.id !== null ? safeText(x.id).slice(0, 64) : undefined;
+            return id !== undefined ? { id, text, done: nextDone } : { text, done: nextDone };
+          }
+          return { text: safeText(x).slice(0, 200), done: nextDone };
+        };
+        const cleanExisting = x => (isObj(x) ? toListItem(x, Boolean(x.done)) : x);
         const add = () => {
           const clean = safeText(draft || "").trim().slice(0, 200);
           if (!clean || items.length >= 48) return;
-          set?.([...items, { id: String(Date.now()), text: clean, done: false }]); setDraft("");
+          set?.([...items.map(cleanExisting), { id: String(Date.now()), text: clean, done: false }]); setDraft("");
         };
         return w(emit("box", { variant: "stack", gap: 8 }, [
           emit("box", { key: "bar", variant: "row", gap: 6, align: "end", wrap: false }, [
@@ -435,8 +541,8 @@
             const label = isObj(it) ? safeText(it.text ?? it.label ?? "") : safeText(it);
             const done = isObj(it) ? Boolean(it.done) : false;
             return emit("box", { variant: "row", gap: 6, justify: "between", key: safeText(isObj(it) && it.id ? it.id : i) }, [
-              emit("field", { key: "chk", kind: "checkbox", label, value: done, onChange: v => set?.(items.map((x, j) => j === i ? (isObj(x) ? { ...x, done: Boolean(v) } : { text: safeText(x), done: Boolean(v) }) : x)) }, []),
-              emit("button", { key: "rm", label: "×", variant: "ghost", ariaLabel: "Remove", onClick: () => set?.(items.filter((_, j) => j !== i)) }, []),
+              emit("field", { key: "chk", kind: "checkbox", label, value: done, onChange: v => set?.(items.map((x, j) => j === i ? toListItem(x, Boolean(v)) : cleanExisting(x))) }, []),
+              emit("button", { key: "rm", label: "×", variant: "ghost", ariaLabel: "Remove", onClick: () => set?.(items.filter((_, j) => j !== i).map(cleanExisting)) }, []),
             ]);
           }),
         ]));
@@ -447,8 +553,9 @@
   }
 
   // --- Fuel-bounded AST evaluator ---
-  function createInstance({ readValue, writeValue, onAction, onRerender, snapRange, registerRange }) {
+  function createInstance({ readValue, writeValue, onAction, onRerender, snapRange, registerRange, clearRanges }) {
     let localSlots = [], memoSlots = [], timers = [];
+    const widgetSlots = new Map();
     let currentProgram = null;
     let inEvent = false;
     let renderDepth = 0, eventDepth = 0, timerDepth = 0, callDepth = 0;
@@ -763,7 +870,7 @@
     }
 
     function clearTimers() {
-      if (typeof clearInterval === "function") for (const id of timers) clearInterval(id);
+      if (typeof clearInterval === "function") for (const slot of timers) clearInterval(slot.id);
       timers = [];
     }
 
@@ -1353,6 +1460,59 @@
       return undefined;
     }
 
+    function detectWrapperStateKey(params, body, scope) {
+      if (!Array.isArray(params) || params.length !== 1 || params[0].rest || params[0].pat?.p !== "id") return undefined;
+      if (!Array.isArray(body) || body.length !== 1) return undefined;
+      const paramName = params[0].pat.name;
+      const stmt = body[0];
+      const call = stmt.k === "ret" ? stmt.arg : (stmt.k === "expr" ? stmt.expr : null);
+      if (call?.k !== "call" || call.callee?.k !== "id" || call.args?.length !== 1 || call.args[0].spread) return undefined;
+      const arg = call.args[0].expr;
+      const passesParam = (arg?.k === "id" && arg.name === paramName)
+        || (arg?.k === "call" && arg.callee?.k === "id" && arg.callee.name === "Number"
+          && arg.args?.length === 1 && !arg.args[0].spread && arg.args[0].expr?.k === "id" && arg.args[0].expr.name === paramName)
+        || (arg?.k === "un" && arg.op === "+" && arg.arg?.k === "id" && arg.arg.name === paramName);
+      if (!passesParam) return undefined;
+      const target = lookup(scope, call.callee.name);
+      return typeof target === "function"
+        ? (target[STATE_KEY] || (typeof target[WRAPPER_STATE_KEY] === "string" ? target[WRAPPER_STATE_KEY] : undefined))
+        : undefined;
+    }
+
+    function mutateMember(memNode, scope, ctx, depth, updateFn) {
+      if (memNode.optional) throw Error("Invalid member assignment.");
+      const obj = evalExpr(memNode.obj, scope, ctx, depth + 1);
+      const prop = safeToString(memNode.computed ? evalExpr(memNode.prop, scope, ctx, depth + 1) : memNode.prop);
+      if (!obj || (typeof obj !== "object" && typeof obj !== "function") || FORBIDDEN.has(prop)) {
+        throw Error("Invalid member assignment.");
+      }
+      if (Object.isFrozen(obj) || !owned.has(obj)) {
+        throw Error("CCUI cannot mutate read-only or host objects.");
+      }
+      if (Array.isArray(obj)) {
+        if (prop === "length") {
+          const res = updateFn(obj.length);
+          if (typeof res.next !== "number" || !Number.isInteger(res.next) || res.next < 0 || res.next > MAX_ARRAY) {
+            throw Error("CCUI array budget exceeded.");
+          }
+          obj.length = res.next;
+          return res.ret;
+        }
+        if (!/^(?:0|[1-9]\d*)$/.test(prop)) throw Error("CCUI invalid array index assignment.");
+        const idx = Number(prop);
+        if (idx >= MAX_ARRAY) throw Error("CCUI array budget exceeded.");
+        const res = updateFn(obj[idx]);
+        obj[idx] = res.next;
+        return res.ret;
+      }
+      if (!Object.hasOwn(obj, prop) && Object.keys(obj).length >= MAX_OBJECT_KEYS) {
+        throw Error("CCUI object budget exceeded.");
+      }
+      const res = updateFn(Object.hasOwn(obj, prop) ? obj[prop] : undefined);
+      obj[prop] = res.next;
+      return res.ret;
+    }
+
     function evalExpr(node, scope, ctx, depth) {
       if (!node) return undefined;
       tick();
@@ -1426,7 +1586,7 @@
         }
         case "fn": {
           const captured = scope;
-          return (...callArgs) => {
+          const fnVal = (...callArgs) => {
             tick();
             if (++callDepth > MAX_DEPTH) { callDepth--; throw Error("CCUI recursion limit exceeded."); }
             try {
@@ -1444,14 +1604,27 @@
               callDepth--;
             }
           };
+          const wrappedKey = detectWrapperStateKey(node.params, node.body, captured);
+          if (wrappedKey) fnVal[WRAPPER_STATE_KEY] = wrappedKey;
+          return fnVal;
         }
         case "un": {
           if (node.op === "++" || node.op === "--") {
             const delta = node.op === "++" ? 1 : -1;
-            const prev = toNum(evalExpr(node.arg, scope, ctx, depth + 1));
-            const next = prev + delta;
-            if (node.arg.k === "id") assignVar(scope, node.arg.name, next);
-            return node.prefix ? next : prev;
+            if (node.arg.k === "id") {
+              const prev = toNum(lookup(scope, node.arg.name));
+              const next = prev + delta;
+              assignVar(scope, node.arg.name, next);
+              return node.prefix ? next : prev;
+            }
+            if (node.arg.k === "mem") {
+              return mutateMember(node.arg, scope, ctx, depth, cur => {
+                const prev = toNum(cur);
+                const next = prev + delta;
+                return { next, ret: node.prefix ? next : prev };
+              });
+            }
+            throw Error("Invalid update target.");
           }
           const v = evalExpr(node.arg, scope, ctx, depth + 1);
           if (node.op === "!") return !v;
@@ -1494,31 +1667,19 @@
             : node.op === "*=" ? safeToNumber(cur) * safeToNumber(rhs)
             : safeToNumber(cur) / safeToNumber(rhs);
           if (node.left.k === "id") return assignVar(scope, node.left.name, applyOp(lookup(scope, node.left.name)));
-          const obj = evalExpr(node.left.obj, scope, ctx, depth + 1);
-          const prop = safeToString(node.left.computed ? evalExpr(node.left.prop, scope, ctx, depth + 1) : node.left.prop);
-          if (!obj || (typeof obj !== "object" && typeof obj !== "function") || FORBIDDEN.has(prop)) {
-            throw Error("Invalid member assignment.");
+          if (node.left.k !== "mem") throw Error("Invalid member assignment.");
+          return mutateMember(node.left, scope, ctx, depth, cur => {
+            const next = applyOp(cur);
+            return { next, ret: next };
+          });
+        }
+        case "seq": {
+          let last;
+          for (let i = 0; i < (node.list || []).length; i++) {
+            tick();
+            last = evalExpr(node.list[i], scope, ctx, depth + 1);
           }
-          if (Object.isFrozen(obj) || !owned.has(obj)) {
-            throw Error("CCUI cannot mutate read-only or host objects.");
-          }
-          if (Array.isArray(obj)) {
-            if (prop === "length") {
-              const nextLen = applyOp(obj.length);
-              if (typeof nextLen !== "number" || !Number.isInteger(nextLen) || nextLen < 0 || nextLen > MAX_ARRAY) {
-                throw Error("CCUI array budget exceeded.");
-              }
-              return (obj.length = nextLen);
-            }
-            if (!/^(?:0|[1-9]\d*)$/.test(prop)) throw Error("CCUI invalid array index assignment.");
-            const idx = Number(prop);
-            if (idx >= MAX_ARRAY) throw Error("CCUI array budget exceeded.");
-            return (obj[idx] = applyOp(obj[idx]));
-          }
-          if (!Object.hasOwn(obj, prop) && Object.keys(obj).length >= MAX_OBJECT_KEYS) {
-            throw Error("CCUI object budget exceeded.");
-          }
-          return (obj[prop] = applyOp(Object.hasOwn(obj, prop) ? obj[prop] : undefined));
+          return last;
         }
         case "mem": {
           const obj = evalExpr(node.obj, scope, ctx, depth + 1);
@@ -1580,7 +1741,7 @@
             }
           }
           const kids = node.children.map(ch => evalExpr(ch, scope, ctx, depth + 1));
-          return lower(node.tag, props, kids, ctx.rt, node.sid, budget.lower);
+          return lower(node.tag, props, kids, ctx.rt, node.sid, budget.lower, ctx.siteKeys?.get(node));
         }
         default: return undefined;
       }
@@ -1591,7 +1752,7 @@
       // Hoist function declarations inside block
       for (const s of stmts) if (s.k === "fndecl") {
         tick();
-        scope.vars[s.name] = (...callArgs) => {
+        const fnVal = (...callArgs) => {
           tick();
           if (++callDepth > MAX_DEPTH) { callDepth--; throw Error("CCUI recursion limit exceeded."); }
           try {
@@ -1609,11 +1770,17 @@
             callDepth--;
           }
         };
+        fnVal[WRAPPER_STATE_KEY] = () => detectWrapperStateKey(s.params, s.body, scope);
+        scope.vars[s.name] = fnVal;
       }
       for (const s of stmts) {
         tick();
         if (s.k === "fndecl") continue;
         if (s.k === "decl") { bindPat(s.pat, s.init ? evalExpr(s.init, scope, ctx, depth + 1) : undefined, scope, ctx, depth + 1); continue; }
+        if (s.k === "decls") {
+          for (const d of s.list || []) bindPat(d.pat, d.init ? evalExpr(d.init, scope, ctx, depth + 1) : undefined, scope, ctx, depth + 1);
+          continue;
+        }
         if (s.k === "expr") { evalExpr(s.expr, scope, ctx, depth + 1); continue; }
         if (s.k === "ret") return { sig: SIGNAL.RET, val: s.arg ? evalExpr(s.arg, scope, ctx, depth + 1) : undefined };
         if (s.k === "brk") return { sig: SIGNAL.BRK };
@@ -1679,26 +1846,69 @@
     return {
       evaluate(program) {
         if (!program || program.version !== 2 || !Array.isArray(program.body)) return { ok: false, error: "Invalid program" };
-        if (currentProgram !== program) { currentProgram = program; }
+        if (currentProgram !== program) {
+          const replacing = isProgramReplacement(currentProgram, program);
+          currentProgram = program;
+          memoSlots = [];
+          if (replacing) {
+            localSlots = [];
+            widgetSlots.clear();
+            clearTimers();
+            clearRanges?.();
+          }
+        }
         if (renderDepth >= 4) return { ok: false, error: "CCUI re-render depth limit exceeded." };
         const prevInEvent = inEvent;
         const prevBudget = budget;
         inEvent = false;
         renderDepth++;
         let lastRenderBudget = null;
+        const siteKeys = buildProgramSiteKeys(program);
         const runPass = () => {
           const passBudget = makeBudget();
           budget = passBudget;
           lastRenderBudget = passBudget;
-          const ctx = { owned, stateCursor: 0, memoCursor: 0, newTimers: [], pendingNormalize: new Map() };
+          const ctx = {
+            owned,
+            stateCursor: 0,
+            memoCursor: 0,
+            newTimers: [],
+            pendingNormalize: new Map(),
+            ranges: new Map(),
+            widgetCounts: new Map(),
+            widgetSeen: new Set(),
+            widgetNew: new Map(),
+            siteKeys,
+          };
           const base = createScope(null);
           const env = makeEnv(ctx);
           base.vars = env;
           ctx.rt = {
             useValue: env.useValue,
             useState: env.useState,
+            useWidgetState(baseKey, initial) {
+              tick();
+              const count = ctx.widgetCounts.get(baseKey) || 0;
+              ctx.widgetCounts.set(baseKey, count + 1);
+              const slotKey = `${baseKey}#${count}`;
+              ctx.widgetSeen.add(slotKey);
+              if (ctx.widgetSeen.size > MAX_HOOKS) throw Error("CCUI hook limit exceeded.");
+              let curVal;
+              if (widgetSlots.has(slotKey)) {
+                curVal = widgetSlots.get(slotKey);
+              } else {
+                curVal = typeof initial === "function" ? initial() : initial;
+                ctx.widgetNew.set(slotKey, curVal);
+              }
+              return own([curVal, next => {
+                tick();
+                const cur = widgetSlots.get(slotKey);
+                widgetSlots.set(slotKey, typeof next === "function" ? next(cur) : next);
+                onRerender();
+              }]);
+            },
             snapRange: snapRange || snapToStepGrid,
-            registerRange,
+            registerRange: (k, spec) => { if (k && spec) ctx.ranges.set(k, spec); },
             scheduleNormalize: (k, v) => ctx.pendingNormalize.set(k, v),
           };
           const result = evalBlock(program.body, base, ctx, 0);
@@ -1707,32 +1917,55 @@
         try {
           let pass = runPass();
           if (pass.ctx.pendingNormalize.size > 0) {
+            clearRanges?.();
+            for (const [k, spec] of pass.ctx.ranges) registerRange?.(k, spec);
             for (const [k, v] of pass.ctx.pendingNormalize) writeValue(k, v, false, { force: true });
             pass = runPass();
           }
           const tree = flatKids(pass.result?.val);
           validateVNodeTree(tree);
-          clearTimers();
+          for (const k of [...widgetSlots.keys()]) {
+            if (!pass.ctx.widgetSeen.has(k)) widgetSlots.delete(k);
+          }
+          for (const [k, v] of pass.ctx.widgetNew) {
+            if (!widgetSlots.has(k)) widgetSlots.set(k, v);
+          }
+          clearRanges?.();
+          for (const [k, spec] of pass.ctx.ranges) registerRange?.(k, spec);
           if (typeof setInterval === "function") {
-            for (const t of pass.ctx.newTimers) {
-              const timerFn = t.fn;
-              timers.push(setInterval(() => {
+            const wanted = pass.ctx.newTimers;
+            while (timers.length > wanted.length) {
+              const removed = timers.pop();
+              if (typeof clearInterval === "function") clearInterval(removed.id);
+            }
+            for (let i = 0; i < wanted.length; i++) {
+              const { fn, delay } = wanted[i];
+              const existing = timers[i];
+              if (existing && existing.delay === delay) {
+                existing.fn = fn;
+                continue;
+              }
+              if (existing && typeof clearInterval === "function") clearInterval(existing.id);
+              const slot = { id: null, delay, fn };
+              slot.id = setInterval(() => {
                 const savedBudget = budget, savedInEvent = inEvent;
                 budget = makeBudget();
                 inEvent = false;
                 timerDepth++;
-                try { timerFn(); }
+                try { slot.fn(); }
                 catch { clearTimers(); }
                 finally {
                   timerDepth--;
                   inEvent = savedInEvent;
                   budget = savedBudget;
                 }
-              }, t.delay));
+              }, delay);
+              timers[i] = slot;
             }
           }
           return { ok: true, tree };
         } catch (error) {
+          clearTimers();
           return { ok: false, error: error?.message || "Render failed" };
         } finally {
           renderDepth--;
@@ -1765,7 +1998,7 @@
           }
         }
       },
-      reset() { clearTimers(); localSlots = []; memoSlots = []; currentProgram = null; },
+      reset() { clearTimers(); clearRanges?.(); localSlots = []; memoSlots = []; widgetSlots.clear(); currentProgram = null; },
       dispose() { clearTimers(); },
     };
   }

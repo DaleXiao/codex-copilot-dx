@@ -8,11 +8,50 @@
 (function initCcuiPrimitives(root) {
   "use strict";
   const TONES = new Set(["muted", "good", "warn", "bad", "info"]);
+  const ALIGNS = new Set(["start", "center", "end", "stretch", "baseline", "flex-start", "flex-end"]);
   const DASHES = ["", "6 3", "2 3", "10 3 2 3", "12 4", "3 3 7 3", "8 3 2 3 2 3", "1 4"];
   const SAFE_DATA_IMG = /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/;
   const MAX_MOUNT_NODES = 2000;
   const MAX_MOUNT_DEPTH = 32;
   let sigOverflowSeq = 0;
+  let markerSeq = 0;
+  const sliderFormatters = new Map();
+  const optKey = v => `${typeof v}:${String(v)}`;
+
+  function computeSliderGrid(min, max, step) {
+    if (root.__ccuiCore?.createRangeGrid) {
+      const grid = root.__ccuiCore.createRangeGrid({ min, max, step });
+      return grid && Number.isFinite(grid.effectiveMax)
+        ? { effectiveMax: grid.effectiveMax === 0 ? 0 : grid.effectiveMax, decimals: grid.decimals }
+        : null;
+    }
+    if (![min, max, step].every(v => typeof v === "number" && Number.isFinite(v)) || step <= 0 || min >= max) return null;
+    const maxK = Math.floor((max - min) / step + 1e-12);
+    if (maxK < 1 || !Number.isFinite(maxK)) return null;
+    const effectiveMax = Number((min + maxK * step).toPrecision(15));
+    if (!Number.isFinite(effectiveMax)) return null;
+    const dec = v => {
+      const [m, e] = String(v).toLowerCase().split("e");
+      const dot = m.indexOf(".");
+      return Math.max(0, (dot < 0 ? 0 : m.length - dot - 1) - (e ? Number(e) : 0));
+    };
+    return { effectiveMax: effectiveMax === 0 ? 0 : effectiveMax, decimals: Math.max(dec(min), dec(max), dec(step)) };
+  }
+
+  function formatSliderValue(val, decimals, host) {
+    if (!Number.isFinite(val)) return "";
+    if (val === 0) return host.formatNumber(0);
+    if (Math.abs(val) < 1e-6) return host.formatNumber(val);
+    if (Number.isInteger(decimals) && decimals >= 0 && decimals <= 20 && typeof Intl?.NumberFormat === "function") {
+      let fmt = sliderFormatters.get(decimals);
+      if (!fmt) {
+        fmt = new Intl.NumberFormat(undefined, { minimumFractionDigits: 0, maximumFractionDigits: decimals });
+        sliderFormatters.set(decimals, fmt);
+      }
+      return fmt.format(val);
+    }
+    return host.formatNumber(val);
+  }
 
   function dispatchEvent(host, ev, fn, ...args) {
     if (ev && ev.isTrusted === false) return undefined;
@@ -113,7 +152,6 @@
       Boolean(p.sortable),
       pageSize,
       Boolean(p.compact),
-      p.selectedRow,
       hasSelect,
     ];
   }
@@ -201,8 +239,14 @@
 
     function showTip(text) { tooltip.textContent = text; tooltip.hidden = false; }
     function hideTip() { tooltip.hidden = true; }
+    let hoverMove = null, hoverLeave = null;
+    svg.addEventListener("pointermove", ev => hoverMove?.(ev));
+    svg.addEventListener("pointerleave", () => hoverLeave?.());
 
     function draw() {
+      hoverMove = null;
+      hoverLeave = null;
+      hideTip();
       svg.replaceChildren();
       const visible = series.map((s, idx) => ({ ...s, idx })).filter(s => !hiddenSeries.has(s.idx));
       if (!visible.length) return;
@@ -423,6 +467,9 @@
         });
       } else {
         // line | area | scatter + cross-series hover guide
+        // Append overlay BEFORE lines and data-point circles so circle clicks are never blocked.
+        const overlay = svgEl("rect", { x: left, y: top, width: plotW, height: bottom - top, fill: "transparent", style: "cursor:crosshair" });
+        svg.append(overlay);
         visible.forEach(s => {
           const color = `var(--ui-series-${(s.idx % 8) + 1})`;
           const pts = s.values.map((v, i) => v === undefined ? null : { x: xAt(i), y: yAt(v), v, i }).filter(Boolean);
@@ -440,21 +487,20 @@
             svg.append(dot);
           });
         });
-        // Cross-series hover guide
+        // Cross-series hover guide (pointer-events: none so it never blocks dot clicks)
         const guide = svgEl("line", { x1: left, y1: top, x2: left, y2: bottom, stroke: "var(--muted)", "stroke-dasharray": "3 3", "stroke-width": 1, visibility: "hidden", "pointer-events": "none" });
-        const overlay = svgEl("rect", { x: left, y: top, width: plotW, height: bottom - top, fill: "transparent", style: "cursor:crosshair" });
-        svg.append(guide, overlay);
-        overlay.addEventListener("pointermove", ev => {
+        svg.append(guide);
+        hoverMove = ev => {
           const rect = svg.getBoundingClientRect?.();
-          const ratio = rect?.width ? Math.max(0, Math.min(1, (ev.clientX - rect.left) / rect.width)) : 0;
+          const ratio = rect?.width ? Math.max(0, Math.min(1, (ev.clientX - (rect.left || 0)) / rect.width)) : 0;
           const svgX = ratio * 640;
           const idx = slots === 1 ? 0 : Math.max(0, Math.min(slots - 1, Math.round(((svgX - left) / plotW) * (slots - 1))));
           const gx = xAt(idx);
           guide.setAttribute("x1", String(gx)); guide.setAttribute("x2", String(gx)); guide.setAttribute("visibility", "visible");
           const parts = visible.map(s => s.values[idx] === undefined ? null : `${s.label ? s.label + ": " : ""}${host.formatNumber(s.values[idx])}${unit}`).filter(Boolean);
           showTip(`${labels[idx] ?? `#${idx + 1}`} — ${parts.join(" · ")}`);
-        });
-        overlay.addEventListener("pointerleave", () => { guide.setAttribute("visibility", "hidden"); hideTip(); });
+        };
+        hoverLeave = () => { guide.setAttribute("visibility", "hidden"); hideTip(); };
       }
     }
 
@@ -537,14 +583,30 @@
         indeg.set(e.to, indeg.get(e.to) + 1);
       }
       const rank = new Map(nodes.map(n => [n.id, 0]));
-      const queue = nodes.filter(n => indeg.get(n.id) === 0).map(n => n.id);
-      if (!queue.length) queue.push(nodes[0].id);
       const seen = new Set();
-      while (queue.length) {
+      const queue = nodes.filter(n => indeg.get(n.id) === 0).map(n => n.id);
+      while (seen.size < nodes.length) {
+        if (!queue.length) {
+          // Break cycle: prefer an unvisited node already reached by a visited predecessor
+          // (lowest positive rank first, then smallest remaining in-degree), else first unvisited node.
+          let pick = null;
+          for (const n of nodes) {
+            if (seen.has(n.id)) continue;
+            if (!pick) { pick = n.id; continue; }
+            const rCur = rank.get(n.id), rPick = rank.get(pick);
+            const reachedCur = rCur > 0 ? 1 : 0, reachedPick = rPick > 0 ? 1 : 0;
+            if (reachedCur !== reachedPick) { if (reachedCur > reachedPick) pick = n.id; continue; }
+            if (reachedCur && rCur !== rPick) { if (rCur < rPick) pick = n.id; continue; }
+            if (indeg.get(n.id) < indeg.get(pick)) pick = n.id;
+          }
+          if (pick === null) break;
+          queue.push(pick);
+        }
         const u = queue.shift();
         if (seen.has(u)) continue;
         seen.add(u);
         for (const v of out.get(u) || []) {
+          if (seen.has(v)) continue;
           rank.set(v, Math.max(rank.get(v), rank.get(u) + 1));
           indeg.set(v, indeg.get(v) - 1);
           if (indeg.get(v) <= 0) queue.push(v);
@@ -578,8 +640,9 @@
     }
 
     svg.setAttribute("viewBox", `0 0 ${Math.ceil(maxX)} ${Math.ceil(maxY)}`);
+    const markerId = `ccui-arrow-${++markerSeq}`;
     const defs = svgEl("defs");
-    const marker = svgEl("marker", { id: "ccui-arrow", viewBox: "0 0 10 10", refX: 8.5, refY: 5, markerWidth: 6, markerHeight: 6, orient: "auto-start-reverse" });
+    const marker = svgEl("marker", { id: markerId, viewBox: "0 0 10 10", refX: 8.5, refY: 5, markerWidth: 6, markerHeight: 6, orient: "auto-start-reverse" });
     marker.append(svgEl("path", { d: "M 0 1.5 L 9 5 L 0 8.5 z", fill: "var(--muted)" }));
     defs.append(marker); svg.append(defs);
     if (props.label) svg.append(svgEl("text", { x: 14, y: 18, class: "ui-caption" }, props.label));
@@ -596,7 +659,7 @@
       }
       const mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
       const d = dir === "LR" ? `M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}` : `M ${x1} ${y1} C ${x1} ${my}, ${x2} ${my}, ${x2} ${y2}`;
-      svg.append(svgEl("path", { d, fill: "none", stroke: "var(--muted)", "stroke-width": 1.6, "stroke-dasharray": e.dashed ? "5 3" : undefined, "marker-end": "url(#ccui-arrow)" }));
+      svg.append(svgEl("path", { d, fill: "none", stroke: "var(--muted)", "stroke-width": 1.6, "stroke-dasharray": e.dashed ? "5 3" : undefined, "marker-end": `url(#${markerId})` }));
       if (e.label) svg.append(svgEl("text", { x: mx, y: my - 5, "text-anchor": "middle" }, String(e.label).slice(0, 24)));
     }
     for (const n of nodes) {
@@ -626,6 +689,8 @@
     const rawRows = (Array.isArray(props.rows) ? props.rows : []).slice(0, 256);
     const pageSize = Math.max(1, Math.min(64, num(props.pageSize) ?? 12));
     let query = "", sortKey = null, sortAsc = true, page = 0;
+    let selectedRow = props.selectedRow;
+    const rowEls = new Map();
 
     const bar = el("div", "ui-table-bar");
     if (props.label) bar.append(el("strong", "ui-table-title", props.label));
@@ -667,7 +732,7 @@
       if (page >= totalPages) page = totalPages - 1;
       const slice = rows.slice(page * pageSize, (page + 1) * pageSize);
 
-      thead.replaceChildren(); tbody.replaceChildren();
+      thead.replaceChildren(); tbody.replaceChildren(); rowEls.clear();
       const hr = el("tr");
       columns.forEach(col => {
         const th = el("th");
@@ -686,7 +751,7 @@
 
       slice.forEach(({ row, origIdx }) => {
         const tr = el("tr");
-        if (props.selectedRow === origIdx) tr.dataset.selected = "true";
+        if (selectedRow === origIdx) tr.dataset.selected = "true";
         if (props.onSelect) { tr.style.cursor = "pointer"; tr.addEventListener("click", ev => dispatchEvent(host, ev, props.onSelect, row, origIdx)); }
         columns.forEach((col, ci) => {
           const raw = Array.isArray(row) ? row[ci] : row?.[col.key];
@@ -699,6 +764,7 @@
           } else td.textContent = fmtVal(raw, col.format, host.formatNumber);
           tr.append(td);
         });
+        rowEls.set(origIdx, tr);
         tbody.append(tr);
       });
 
@@ -712,6 +778,13 @@
         pager.append(prev, el("span", "ui-tone-muted", `${page + 1} / ${totalPages}`), next);
       }
     }
+    wrap.updateSelection = nextSelected => {
+      selectedRow = nextSelected;
+      for (const [origIdx, tr] of rowEls) {
+        if (selectedRow === origIdx) tr.dataset.selected = "true";
+        else delete tr.dataset.selected;
+      }
+    };
     draw();
     return wrap;
   }
@@ -904,16 +977,19 @@
         }
         const box = entry.el;
         setProp(box, "className", `ui-node ui-${variant}${toneCls(p.tone)}`);
-        if (p.gap !== undefined) box.style.gap = `${Math.max(0, Math.min(32, num(p.gap) ?? 8))}px`;
+        box.style.gap = p.gap !== undefined ? `${Math.max(0, Math.min(32, num(p.gap) ?? 8))}px` : "";
         if (variant === "grid") box.style.setProperty("--ui-columns", String(Math.max(1, Math.min(4, num(p.columns) ?? 2))));
         if (variant === "split") box.style.gridTemplateColumns = /^[0-9.]+fr\s+[0-9.]+fr$/.test(String(p.ratio || "")) ? p.ratio : "1fr 1fr";
         if (variant === "scroll") box.style.maxHeight = `${Math.max(80, Math.min(600, num(p.maxHeight) ?? 260))}px`;
         if (variant === "spacer") { box.style.height = `${Math.max(2, Math.min(64, num(p.size) ?? 8))}px`; return box; }
-        if (p.align) box.style.alignItems = p.align;
-        if (p.justify === "between") box.style.justifyContent = "space-between";
-        else if (p.justify === "end") box.style.justifyContent = "flex-end";
-        else if (p.justify === "center") box.style.justifyContent = "center";
-        if (variant === "row" && p.wrap === false) box.style.flexWrap = "nowrap";
+        box.style.alignItems = ALIGNS.has(p.align) ? p.align : "";
+        box.style.justifyContent = p.justify === "between" ? "space-between"
+          : p.justify === "end" ? "flex-end"
+          : p.justify === "center" ? "center"
+          : p.justify === "around" ? "space-around"
+          : p.justify === "start" ? "flex-start"
+          : "";
+        box.style.flexWrap = variant === "row" && p.wrap === false ? "nowrap" : "";
         const prefix = [];
         if (p.title) {
           entry.parts.title ||= el("div", "ui-card-title");
@@ -1019,12 +1095,16 @@
             entries.set(nodeId, entry);
           }
           entry.handlers.onChange = p.onChange;
+          setProp(entry.el, "disabled", Boolean(p.disabled));
           const prefix = [];
           if (p.label) { setText(entry.parts.legend, p.label); prefix.push(entry.parts.legend); }
           reconcileChildren(entry.el, [...prefix, entry.parts.list]);
-          const wanted = [], activeKeys = new Set();
+          const wanted = [], activeKeys = new Set(), seenOptCounts = new Map();
           for (const opt of p.options || []) {
-            const ok = String(opt.value ?? "");
+            const baseOk = optKey(opt.value);
+            const dupIdx = seenOptCounts.get(baseOk) || 0;
+            seenOptCounts.set(baseOk, dupIdx + 1);
+            const ok = dupIdx === 0 ? baseOk : `${baseOk}#${dupIdx}`;
             activeKeys.add(ok);
             let item = entry.parts.items.get(ok);
             if (!item) {
@@ -1037,7 +1117,7 @@
             }
             item.value = opt.value;
             setProp(item.inp, "checked", opt.value === p.value);
-            setProp(item.inp, "disabled", Boolean(p.disabled));
+            setProp(item.inp, "disabled", Boolean(p.disabled || opt.disabled));
             setText(item.txt, opt.label);
             wanted.push(item.lbl);
           }
@@ -1059,12 +1139,17 @@
           }
           entry.handlers.onChange = p.onChange;
           setText(entry.parts.lbl, p.label ?? "");
-          const curNum = num(p.value) ?? num(p.min) ?? 0;
-          setText(entry.parts.out, `${host.formatNumber(curNum)}${p.unit ? " " + p.unit : ""}`);
-          setProp(entry.parts.input, "min", String(p.min ?? 0));
-          setProp(entry.parts.input, "max", String(p.max ?? 100));
-          setProp(entry.parts.input, "step", String(p.step ?? 1));
-          const nextStr = String(p.value ?? p.min ?? 0);
+          const minVal = num(p.min) ?? 0;
+          const maxVal = num(p.max) ?? 100;
+          const stepVal = num(p.step) ?? 1;
+          const grid = computeSliderGrid(minVal, maxVal, stepVal);
+          const effectiveMax = grid ? grid.effectiveMax : maxVal;
+          const curNum = num(p.value) ?? minVal;
+          setText(entry.parts.out, `${formatSliderValue(curNum, grid ? grid.decimals : null, host)}${p.unit ? " " + p.unit : ""}`);
+          setProp(entry.parts.input, "min", String(minVal));
+          setProp(entry.parts.input, "max", String(effectiveMax));
+          setProp(entry.parts.input, "step", String(stepVal));
+          const nextStr = String(p.value ?? minVal);
           if (entry.parts.input.value === "" || Number(entry.parts.input.value) !== Number(nextStr)) {
             entry.parts.input.value = nextStr;
           }
@@ -1079,7 +1164,12 @@
             entry = { kindKey, el: wrap, parts: { lbl, input }, handlers: {}, sig: null };
             input.addEventListener("change", ev => {
               if (input.disabled) return;
-              const matched = (entry.handlers.options || []).find(o => String(o.value ?? "") === input.value);
+              const optsList = entry.handlers.options || [];
+              const idx = typeof input.selectedIndex === "number" && input.selectedIndex >= 0 && input.selectedIndex < optsList.length
+                ? input.selectedIndex : -1;
+              const matched = idx >= 0 && String(optsList[idx]?.value ?? "") === input.value
+                ? optsList[idx]
+                : optsList.find(o => String(o.value ?? "") === input.value);
               dispatchEvent(host, ev, entry.handlers.onChange, matched ? matched.value : input.value);
             });
             entries.set(nodeId, entry);
@@ -1091,18 +1181,25 @@
           if (p.label) { setText(entry.parts.lbl, p.label); children.push(entry.parts.lbl); }
           children.push(entry.parts.input);
           reconcileChildren(entry.el, children);
-          const optSig = safeSig(opts.map(opt => [opt?.label, opt?.value]));
+          const optSig = safeSig(opts.map(opt => [opt?.label, opt?.value, typeof opt?.value, Boolean(opt?.disabled)]));
           if (entry.sig !== optSig) {
             entry.sig = optSig;
             entry.parts.input.replaceChildren();
             for (const opt of opts) {
-              const o = el("option", "", opt?.label); o.value = String(opt?.value ?? "");
+              const o = el("option", "", opt?.label);
+              o.value = String(opt?.value ?? "");
+              if (opt?.disabled) o.disabled = true;
               entry.parts.input.append(o);
             }
           }
           const nextSel = String(p.value ?? "");
-          for (const optEl of entry.parts.input.children || []) optEl.selected = optEl.value === nextSel;
+          const exactIdx = opts.findIndex(opt => opt?.value === p.value);
+          const optEls = entry.parts.input.children || [];
+          for (let i = 0; i < optEls.length; i++) {
+            optEls[i].selected = exactIdx >= 0 ? i === exactIdx : optEls[i].value === nextSel;
+          }
           setProp(entry.parts.input, "value", nextSel);
+          if (exactIdx >= 0 && "selectedIndex" in entry.parts.input) setProp(entry.parts.input, "selectedIndex", exactIdx);
           setProp(entry.parts.input, "disabled", Boolean(p.disabled));
           return entry.el;
         }
@@ -1115,12 +1212,14 @@
           wrap.append(input);
           entry = {
             kindKey, el: wrap, parts: { lbl, input }, handlers: {}, sig: null,
-            inInput: false, pendingInput: false, pendingInputEvent: null,
+            inInput: false, inBlurFlush: false, pendingInput: false, pendingInputEvent: null,
+            lastAcceptedNum: null,
             composing: false, deferredSync: false, preCompValue: "",
             lastCompCommitValue: null, hasLastProp: false, lastPropVal: "", latestPropVal: "",
           };
           const commitValue = ev => {
             if (input.disabled) return;
+            entry.lastAcceptedNum = null;
             let next = input.value;
             if (kind === "number") {
               const badInput = Boolean(input.validity?.badInput);
@@ -1132,7 +1231,8 @@
             entry.pendingInput = false;
             entry.pendingInputEvent = null;
             try {
-              dispatchEvent(host, ev, entry.handlers.onChange, next);
+              const res = dispatchEvent(host, ev, entry.handlers.onChange, next);
+              if (kind === "number" && res === true) entry.lastAcceptedNum = Object.is(next, -0) ? 0 : next;
               if (host?.hasPendingRender?.()) {
                 entry.pendingInput = true;
                 entry.pendingInputEvent = host.getEventSeq?.() ?? null;
@@ -1145,6 +1245,7 @@
             entry.composing = true;
             entry.pendingInput = false;
             entry.pendingInputEvent = null;
+            entry.lastAcceptedNum = null;
             entry.preCompValue = input.value;
             entry.lastCompCommitValue = null;
           });
@@ -1156,6 +1257,7 @@
             entry.pendingInputEvent = null;
             if (input.disabled) {
               entry.lastCompCommitValue = null;
+              entry.lastAcceptedNum = null;
               if (input.value !== entry.latestPropVal) input.value = entry.latestPropVal;
               entry.lastPropVal = entry.latestPropVal;
               entry.hasLastProp = true;
@@ -1165,6 +1267,7 @@
               && !(typeof ev?.data === "string" && ev.data.length > 0);
             if (cancelled) {
               entry.lastCompCommitValue = null;
+              entry.lastAcceptedNum = null;
               if (input.value !== entry.latestPropVal) input.value = entry.latestPropVal;
               entry.lastPropVal = entry.latestPropVal;
               entry.hasLastProp = true;
@@ -1175,13 +1278,51 @@
             entry.lastCompCommitValue = input.value;
             commitValue(ev);
           });
-          input.addEventListener("blur", () => {
+          input.addEventListener("blur", ev => {
+            const wasComposing = entry.composing;
+            const wasDisabled = input.disabled;
+            const raw = input.value;
+            const badInput = Boolean(input.validity?.badInput);
+            const preFlushPropVal = entry.latestPropVal;
+            const preFlushHasLastProp = entry.hasLastProp;
+            const prevAcceptedNum = entry.lastAcceptedNum;
+            const hadOwnPendingInput = entry.pendingInput
+              && (entry.pendingInputEvent === null || entry.pendingInputEvent === (host?.getEventSeq?.() ?? null));
             entry.composing = false;
             entry.deferredSync = false;
             entry.pendingInput = false;
             entry.pendingInputEvent = null;
+            entry.lastAcceptedNum = null;
             entry.lastCompCommitValue = null;
-            host?.flushRender?.();
+            const hadPendingRender = Boolean(host?.hasPendingRender?.());
+            if (hadPendingRender) {
+              entry.inBlurFlush = true;
+              try { host?.flushRender?.(); }
+              finally { entry.inBlurFlush = false; }
+            }
+            if (entries.get(nodeId) !== entry) return;
+            const propChangedExternally = hadPendingRender
+              && !hadOwnPendingInput
+              && (!preFlushHasLastProp || entry.latestPropVal !== preFlushPropVal);
+            if (kind === "number" && !wasComposing && !wasDisabled && !input.disabled && !propChangedExternally
+                && typeof entry.handlers.onBlur === "function") {
+              let parsedRes = { ok: false };
+              if (!badInput) {
+                if (root.__ccuiCore?.parseCcuiNumericValue) {
+                  parsedRes = root.__ccuiCore.parseCcuiNumericValue(raw);
+                } else if (/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(raw)) {
+                  const n = Number(raw);
+                  if (Number.isFinite(n)) parsedRes = { ok: true, empty: false, value: Object.is(n, -0) ? 0 : n };
+                }
+              }
+              if (parsedRes.ok && !parsedRes.empty
+                  && !Object.is(parsedRes.value, prevAcceptedNum)
+                  && (entry.latestPropVal === "" || parsedRes.value !== Number(entry.latestPropVal))) {
+                dispatchEvent(host, ev, entry.handlers.onBlur, parsedRes.value);
+                host?.flushRender?.();
+                if (entries.get(nodeId) !== entry) return;
+              }
+            }
             if (input.value !== entry.latestPropVal) input.value = entry.latestPropVal;
             entry.lastPropVal = entry.latestPropVal;
             entry.hasLastProp = true;
@@ -1199,14 +1340,28 @@
           entries.set(nodeId, entry);
         }
         entry.handlers.onChange = p.onChange;
+        entry.handlers.onBlur = p.onBlur;
         const fieldChildren = [];
         if (p.label) { setText(entry.parts.lbl, p.label); fieldChildren.push(entry.parts.lbl); }
         fieldChildren.push(entry.parts.input);
         reconcileChildren(entry.el, fieldChildren);
-        if (p.placeholder !== undefined) setProp(entry.parts.input, "placeholder", String(p.placeholder || ""));
-        if (p.min !== undefined) setProp(entry.parts.input, "min", String(p.min));
-        if (p.max !== undefined) setProp(entry.parts.input, "max", String(p.max));
-        if (p.step !== undefined) setProp(entry.parts.input, "step", String(p.step));
+        if (p.placeholder !== undefined && p.placeholder !== null) {
+          setProp(entry.parts.input, "placeholder", String(p.placeholder));
+          setAttr(entry.parts.input, "placeholder", String(p.placeholder));
+        } else {
+          setProp(entry.parts.input, "placeholder", "");
+          setAttr(entry.parts.input, "placeholder", undefined);
+        }
+        for (const attr of ["min", "max", "step"]) {
+          const val = p[attr];
+          if (val !== undefined && val !== null && val !== "") {
+            setProp(entry.parts.input, attr, String(val));
+            setAttr(entry.parts.input, attr, String(val));
+          } else {
+            setProp(entry.parts.input, attr, "");
+            setAttr(entry.parts.input, attr, undefined);
+          }
+        }
         const nextVal = p.value === undefined || p.value === null ? "" : String(p.value);
         entry.latestPropVal = nextVal;
         const propChanged = entry.hasLastProp && entry.lastPropVal !== nextVal;
@@ -1215,7 +1370,7 @@
           && (entry.pendingInputEvent === null || entry.pendingInputEvent === (host?.getEventSeq?.() ?? null)));
         entry.pendingInput = false;
         entry.pendingInputEvent = null;
-        if (fromOwnInput) {
+        if (fromOwnInput || entry.inBlurFlush) {
           entry.deferredSync = false;
           entry.lastPropVal = nextVal;
           entry.hasLastProp = true;
@@ -1223,7 +1378,10 @@
           if (propChanged) entry.deferredSync = true;
         } else {
           entry.deferredSync = false;
-          if (propChanged && nextVal !== entry.lastCompCommitValue) entry.lastCompCommitValue = null;
+          if (propChanged) {
+            entry.lastAcceptedNum = null;
+            if (nextVal !== entry.lastCompCommitValue) entry.lastCompCommitValue = null;
+          }
           if (entry.parts.input.value !== nextVal && (document.activeElement !== entry.parts.input || propChanged)) {
             entry.parts.input.value = nextVal;
           }
@@ -1308,14 +1466,18 @@
         wantedWrap.push(entry.parts.bar);
         if (kids.length) wantedWrap.push(entry.parts.body);
         reconcileChildren(entry.el, wantedWrap);
-        const wantedBtns = [], activeKeys = new Set();
+        const wantedBtns = [], activeKeys = new Set(), seenBtnCounts = new Map();
         (p.items || []).forEach((it, i) => {
           const val = p.kind === "stepper" ? i : it.value;
-          const bk = String(val ?? i);
+          const baseBk = optKey(val);
+          const dupIdx = seenBtnCounts.get(baseBk) || 0;
+          seenBtnCounts.set(baseBk, dupIdx + 1);
+          const bk = dupIdx === 0 ? baseBk : `${baseBk}#${dupIdx}`;
           activeKeys.add(bk);
           let b = entry.parts.buttons.get(bk);
           if (!b) {
             const btn = el("button", "ui-button"); btn.type = "button";
+            if (p.kind === "tabs") btn.setAttribute("role", "tab");
             b = { btn, val, disabled: false };
             btn.addEventListener("click", ev => {
               if (entry.handlers.disabled || b.disabled || btn.disabled) return;
@@ -1325,9 +1487,16 @@
           }
           b.val = val;
           b.disabled = Boolean(it.disabled);
+          const isDisabled = Boolean(p.disabled || it.disabled);
           setText(b.btn, p.kind === "stepper" ? `${i + 1}. ${it.label}` : it.label);
-          setAttr(b.btn, p.kind === "tabs" ? "aria-selected" : "aria-pressed", String(val === p.value));
-          setProp(b.btn, "disabled", Boolean(p.disabled || it.disabled));
+          if (p.kind === "tabs") {
+            setAttr(b.btn, "role", "tab");
+            setAttr(b.btn, "aria-selected", String(val === p.value));
+            setAttr(b.btn, "aria-disabled", isDisabled ? "true" : undefined);
+          } else {
+            setAttr(b.btn, "aria-pressed", String(val === p.value));
+          }
+          setProp(b.btn, "disabled", isDisabled);
           wantedBtns.push(b.btn);
         });
         for (const k of [...entry.parts.buttons.keys()]) if (!activeKeys.has(k)) entry.parts.buttons.delete(k);
@@ -1428,7 +1597,10 @@
             setAttr(entry.el, "viewBox", rendered.getAttribute?.("viewBox"));
             setAttr(entry.el, "aria-label", rendered.getAttribute?.("aria-label"));
           }
+          if (vnode.$p === "table") entry.el.updateSelection = rendered.updateSelection;
           entry.el.replaceChildren(...Array.from(rendered.children || []));
+        } else if (vnode.$p === "table") {
+          entry.el.updateSelection?.(p.selectedRow);
         }
         return entry.el;
       }

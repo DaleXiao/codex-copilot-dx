@@ -1,28 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Readable } from "node:stream";
-import vm from "node:vm";
 import { createAdapterHandler } from "../src/adapter.mjs";
-import { CCUI_MCP_PATH } from "../src/ccui/mcp.mjs";
 import { CCUI_MAX_KEYS, CCUI_MAX_TOTAL_UPDATES, createCcuiPanels } from "../src/ccui/panels.mjs";
-import { invokeAdapterRequest } from "../test-support/adapter.mjs";
-
-function invokeMcp(handler, method, params) {
-  const req = Readable.from([JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })]);
-  Object.assign(req, {
-    method: "POST",
-    url: CCUI_MCP_PATH,
-    socket: { remoteAddress: "127.0.0.1" },
-    headers: { host: "127.0.0.1:2026", "content-type": "application/json" },
-  });
-  return invokeAdapterRequest({}, req, handler);
-}
-
-async function callMcp(handler, method, params) {
-  const response = await invokeMcp(handler, method, params);
-  assert.equal(response.status, 200);
-  return JSON.parse(response.text).result;
-}
+import {
+  createPanelHarness,
+  loadPanelHtml,
+  mcp as callMcp,
+} from "../test-support/ccui-harness.mjs";
 
 test("CCUI open_panel clamps unreachable range.max to effectiveMax in structuredContent, panel state, and panel.html", async () => {
   const panels = createCcuiPanels();
@@ -161,143 +145,8 @@ test("CCUI open_panel discloses the 2048 total updates cap alongside the 64 uniq
   });
 });
 
-function createPanelHarness(html, { locale = "en-US" } = {}) {
-  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
-  assert.ok(scriptMatch, "panel.html should include an inline script");
-
-  const makeElement = (tag, id = "") => {
-    const el = {
-      tagName: tag.toUpperCase(),
-      id,
-      className: "",
-      dataset: {},
-      hidden: false,
-      disabled: false,
-      textContent: "",
-      value: "",
-      min: "",
-      max: "",
-      step: "",
-      children: [],
-      listeners: new Map(),
-      append(...nodes) {
-        this.children.push(...nodes);
-      },
-      addEventListener(type, fn) {
-        const list = this.listeners.get(type) ?? [];
-        list.push(fn);
-        this.listeners.set(type, list);
-      },
-      dispatch(type, event = {}) {
-        for (const fn of this.listeners.get(type) ?? []) fn(event);
-      },
-      getBoundingClientRect() {
-        return { width: 320, height: 120 };
-      },
-    };
-    if (tag === "input") {
-      Object.defineProperty(el, "valueAsNumber", {
-        get() {
-          return Number(el.value);
-        },
-      });
-    }
-    return el;
-  };
-
-  const elements = new Map([
-    ["title", makeElement("h2", "title")],
-    ["live-badge", makeElement("span", "live-badge")],
-    ["range-editor", Object.assign(makeElement("div", "range-editor"), { hidden: true })],
-    ["range-label", makeElement("label", "range-label")],
-    ["range-value", makeElement("output", "range-value")],
-    ["range-input", Object.assign(makeElement("input", "range-input"), { disabled: true })],
-    ["range-min", makeElement("span", "range-min")],
-    ["range-max", makeElement("span", "range-max")],
-    ["calculation", Object.assign(makeElement("div", "calculation"), { hidden: true })],
-    ["calc-label", makeElement("span", "calc-label")],
-    ["calc-value", makeElement("strong", "calc-value")],
-    ["rows", makeElement("dl", "rows")],
-    ["status", makeElement("small", "status")],
-  ]);
-  const main = makeElement("main");
-  const windowListeners = new Map();
-  const sent = [];
-  const timers = new Set();
-  const parent = {
-    postMessage(msg) {
-      sent.push(msg);
-    },
-  };
-  const context = vm.createContext({
-    Intl: {
-      ...Intl,
-      NumberFormat: function NumberFormat(locales, options) {
-        return new Intl.NumberFormat(locales ?? locale, options);
-      },
-    },
-    navigator: { language: locale },
-    document: {
-      documentElement: { lang: "en", scrollWidth: 320 },
-      getElementById: id => elements.get(id) ?? null,
-      querySelector: selector => (selector === "main" ? main : null),
-      createElement: tag => makeElement(tag),
-    },
-    parent,
-    ResizeObserver: class {
-      observe() {}
-    },
-    addEventListener(type, fn) {
-      const list = windowListeners.get(type) ?? [];
-      list.push(fn);
-      windowListeners.set(type, list);
-    },
-    setTimeout(fn, ms) {
-      const id = globalThis.setTimeout(() => {
-        timers.delete(id);
-        fn();
-      }, ms);
-      timers.add(id);
-      return id;
-    },
-    clearTimeout(id) {
-      timers.delete(id);
-      globalThis.clearTimeout(id);
-    },
-  });
-
-  vm.runInContext(
-    `${scriptMatch[1]}\nglobalThis.__ccuiTest = { apply, createRangeGrid, decimalPlaces, formatNumber, formatControlValue, normalizeControlValue, multiplyDecimal, setStepDecimals(v) { stepDecimals = v; } };`,
-    context,
-  );
-
-  return {
-    elements,
-    sent,
-    api: context.__ccuiTest,
-    postFromParent(data) {
-      for (const fn of windowListeners.get("message") ?? []) {
-        fn({ source: parent, data });
-      }
-    },
-    cleanup() {
-      for (const id of timers) globalThis.clearTimeout(id);
-      timers.clear();
-    },
-  };
-}
-
 test("CCUI panel.html enforces [hidden] collapse and formats tiny non-zero numbers without rounding to 0", async () => {
-  const handler = createAdapterHandler({
-    dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
-  });
-  let html;
-  try {
-    const { contents } = await callMcp(handler, "resources/read", { uri: "ui://ccui/panel.html" });
-    html = contents[0].text;
-  } finally {
-    handler.cleanup?.();
-  }
+  const html = await loadPanelHtml();
 
   assert.match(html, /\[hidden\]\s*\{\s*display:\s*none\s*!important;\s*\}/);
 

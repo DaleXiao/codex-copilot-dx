@@ -220,6 +220,19 @@ function imageOptimizationKey(digest, mime, constraints, quality, force = false)
   ].join(":");
 }
 
+function hasUnicodeLineSeparator(dataUrl, startIndex) {
+  return dataUrl.indexOf("\u2028", startIndex) >= 0
+    || dataUrl.indexOf("\u2029", startIndex) >= 0;
+}
+
+function isAdmittedOptimizerDataUrl(dataUrl, parsed) {
+  return Boolean(parsed)
+    && typeof dataUrl === "string"
+    && dataUrl.startsWith("data:")
+    && dataUrl.length > parsed.headerLength
+    && !hasUnicodeLineSeparator(dataUrl, parsed.headerLength);
+}
+
 async function optimizeParsedImageDataUrl(dataUrl, parsed, {
   maxDim = IMG_MAX_DIM,
   quality = IMG_QUALITY,
@@ -227,7 +240,7 @@ async function optimizeParsedImageDataUrl(dataUrl, parsed, {
   force = false,
   signal,
 } = {}) {
-  if (IMG_OPT_DISABLED || !parsed) return dataUrl;
+  if (IMG_OPT_DISABLED || !isAdmittedOptimizerDataUrl(dataUrl, parsed)) return dataUrl;
   const mime = parsed.canonicalMime;
   if (mime.includes("gif")) return dataUrl;
   if (signal?.aborted) throw abortError(signal);
@@ -297,8 +310,9 @@ async function optimizeParsedImageDataUrl(dataUrl, parsed, {
 
 export async function optimizeImageDataUrl(dataUrl, options = {}) {
   if (IMG_OPT_DISABLED) return dataUrl;
+  if (typeof dataUrl !== "string" || !dataUrl.startsWith("data:")) return dataUrl;
   const parsed = parseInlineImageDataHeader(dataUrl);
-  if (!parsed) return dataUrl;
+  if (!isAdmittedOptimizerDataUrl(dataUrl, parsed)) return dataUrl;
   return optimizeParsedImageDataUrl(dataUrl, parsed, options);
 }
 
@@ -411,12 +425,12 @@ async function optimizeImageReferences(collection, {
 function imageInputBytes(dataUrl, headerLength = 0) {
   if (typeof dataUrl !== "string") return 0;
   if (headerLength > 0) {
-    return dataUrl.length > headerLength
-      ? Buffer.byteLength(dataUrl.slice(headerLength), "base64")
-      : 0;
+    if (dataUrl.length <= headerLength || hasUnicodeLineSeparator(dataUrl, headerLength)) return 0;
+    return Buffer.byteLength(dataUrl.slice(headerLength), "base64");
   }
   const parsed = parseInlineImageDataHeader(dataUrl);
-  return parsed ? Buffer.byteLength(dataUrl.slice(parsed.headerLength), "base64") : 0;
+  if (!parsed || hasUnicodeLineSeparator(dataUrl, parsed.headerLength)) return 0;
+  return Buffer.byteLength(dataUrl.slice(parsed.headerLength), "base64");
 }
 
 // Preserve pre-mutation original data URLs before base optimization rewrites

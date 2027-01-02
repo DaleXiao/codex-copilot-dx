@@ -547,6 +547,39 @@ test("upstreamChatStreamError recognizes bare-string SSE errors and ignores blan
   assert.equal(upstreamChatStreamError({ error: "" }), null);
   assert.equal(upstreamChatStreamError({ error: "   " }), null);
   assert.equal(upstreamChatStreamError({ error: null }), null);
+  assert.equal(upstreamChatStreamError({ error: false }), null);
+  assert.equal(upstreamChatStreamError(null), null);
+
+  const overflowObject = upstreamChatStreamError({
+    error: { code: "context_length_exceeded", message: "prompt is too long" },
+  });
+  assert.equal(overflowObject?.code, "context_length_exceeded");
+  assert.equal(overflowObject?.statusCode, 502);
+
+  const overflowBareString = upstreamChatStreamError({
+    error: "This model's maximum context length is 128000 tokens. However, your messages resulted in 135000 tokens.",
+  });
+  assert.equal(overflowBareString?.code, "context_length_exceeded");
+
+  // Healthy stream chunks and blank error payloads must return null without
+  // invoking error-classification inspection on outer event fields.
+  let inspected = false;
+  const healthyChunk = {
+    choices: [{ delta: { content: "This model's maximum context length is 128000 tokens." } }],
+    get message() { inspected = true; return ""; },
+    get code() { inspected = true; return ""; },
+    get type() { inspected = true; return ""; },
+  };
+  assert.equal(upstreamChatStreamError(healthyChunk), null);
+  assert.equal(inspected, false);
+
+  const blankStringError = {
+    error: "   ",
+    get message() { inspected = true; return ""; },
+    get code() { inspected = true; return ""; },
+  };
+  assert.equal(upstreamChatStreamError(blankStringError), null);
+  assert.equal(inspected, false);
 
   const wire = 'data: {"choices":[{"delta":{"content":"partial"}}]}\n\ndata: {"error":"backend overloaded"}\n\ndata: [DONE]\n\n';
   const result = await invokeAdapter({

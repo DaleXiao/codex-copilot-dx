@@ -103,18 +103,21 @@ export function incompleteUpstreamStream(expectedTerminator) {
 
 export function upstreamChatStreamError(event) {
   const payload = event?.error;
-  const code = classifyResponsesContextOverflow(event, 400)
-    ? "context_length_exceeded"
-    : "upstream_chat_stream_error";
   if (typeof payload === "string") {
     const message = payload.trim().slice(0, 500);
     if (!message) return null;
+    const code = classifyResponsesContextOverflow(event, 400)
+      ? "context_length_exceeded"
+      : "upstream_chat_stream_error";
     return streamProtocolError(
       `Upstream Chat Completions SSE error: ${message}`,
       code,
     );
   }
   if (!payload || typeof payload !== "object") return null;
+  const code = classifyResponsesContextOverflow(event, 400)
+    ? "context_length_exceeded"
+    : "upstream_chat_stream_error";
   const type = typeof payload.type === "string" && payload.type ? `${payload.type}: ` : "";
   const message = typeof payload.message === "string" && payload.message
     ? payload.message.slice(0, 500)

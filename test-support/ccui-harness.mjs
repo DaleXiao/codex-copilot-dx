@@ -15,11 +15,14 @@ globalThis.__ccuiTest = {
   formatControlValue,
   normalizeControlValue,
   multiplyDecimal,
+  uiInteractiveKeys,
   uiSaveState,
   uiFlushSave,
   uiSetState,
   uiAction,
   uiShareText,
+  uiPreviewValid,
+  uiApplyPanel,
   uiMergeState,
   uiNormalizeStateValue,
   uiParseNumericValue,
@@ -30,6 +33,7 @@ globalThis.__ccuiTest = {
   getAllowed() { return [...(uiAllowedKeys || [])]; },
   getRetained() { return [...uiRetainedDraftKeys]; },
   getSavedKeyRevisions() { return Object.fromEntries(savedKeyRevision); },
+  getPanel() { return panel; },
   setStepDecimals(v) { stepDecimals = v; },
 };`;
 
@@ -79,19 +83,19 @@ export function publishJsx(projection, job, jsx) {
   return projection.event("response.output_text.delta", { delta: `\`\`\`ccui-jsx ${job}\n${jsx}\n\`\`\`\n` });
 }
 
-export function invokeCcuiMcp(handler, method, params) {
+export function invokeCcuiMcp(handler, method, params, headers = {}) {
   const req = Readable.from([JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })]);
   Object.assign(req, {
     method: "POST",
     url: CCUI_MCP_PATH,
     socket: { remoteAddress: "127.0.0.1" },
-    headers: { host: "127.0.0.1:2026", "content-type": "application/json" },
+    headers: { host: "127.0.0.1:2026", "content-type": "application/json", ...headers },
   });
   return invokeAdapterRequest({}, req, handler);
 }
 
-export async function mcp(handler, method, params) {
-  const response = await invokeCcuiMcp(handler, method, params);
+export async function mcp(handler, method, params, headers = {}) {
+  const response = await invokeCcuiMcp(handler, method, params, headers);
   assert.equal(response.status, 200);
   return JSON.parse(response.text).result;
 }
@@ -137,6 +141,8 @@ export function createPanelHarness(html, {
     const attributes = new Map();
     const classes = new Set();
     let openState = false;
+    let internalValue = "";
+    const isTextLike = tag === "input" || tag === "textarea";
     const el = {
       tagName: tag.toUpperCase(),
       id,
@@ -146,12 +152,14 @@ export function createPanelHarness(html, {
       disabled: false,
       checked: false,
       textContent: "",
-      value: "",
       min: "",
       max: "",
       step: "",
       children: [],
       parentNode: null,
+      selectionStart: 0,
+      selectionEnd: 0,
+      valueWrites: 0,
       listeners: new Map(),
       style: { setProperty(name, value) { this[name] = value; } },
       classList: {
@@ -192,8 +200,23 @@ export function createPanelHarness(html, {
       getAttribute(name) { return attributes.get(name) ?? null; },
       hasAttribute(name) { return attributes.has(name); },
       removeAttribute(name) { attributes.delete(name); },
-      focus() { activeElement = this; },
-      blur() { if (activeElement === this) activeElement = null; },
+      setSelectionRange(start, end = start) {
+        const len = String(this.value).length;
+        this.selectionStart = Math.max(0, Math.min(len, start));
+        this.selectionEnd = Math.max(0, Math.min(len, end));
+      },
+      focus() {
+        if (activeElement === this) return;
+        const prev = activeElement;
+        activeElement = this;
+        if (prev) prev.dispatch("blur");
+        this.dispatch("focus");
+      },
+      blur() {
+        if (activeElement !== this) return;
+        activeElement = null;
+        this.dispatch("blur");
+      },
       addEventListener(type, fn) {
         const list = this.listeners.get(type) ?? [];
         list.push(fn);
@@ -204,6 +227,22 @@ export function createPanelHarness(html, {
       },
       getBoundingClientRect() { return { width: viewportWidth, height: viewportHeight }; },
     };
+    if (isTextLike) {
+      // Model browser DOM behavior: assigning `.value` resets caret to the end.
+      Object.defineProperty(el, "value", {
+        get() { return internalValue; },
+        set(value) {
+          internalValue = String(value);
+          el.valueWrites++;
+          el.selectionStart = internalValue.length;
+          el.selectionEnd = internalValue.length;
+        },
+        enumerable: true,
+        configurable: true,
+      });
+    } else {
+      el.value = "";
+    }
     if (tag === "details") {
       Object.defineProperty(el, "open", {
         get() { return openState; },

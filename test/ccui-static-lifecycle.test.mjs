@@ -1,15 +1,19 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { Readable } from "node:stream";
-import vm from "node:vm";
 import { clearResponseHistoryForTests, createAdapterHandler } from "../src/adapter.mjs";
-import { CCUI_MCP_PATH } from "../src/ccui/mcp.mjs";
 import {
   createCcuiPanels,
   extractCcuiRequestContinuation,
   isCcuiOpenPanelCall,
 } from "../src/ccui/panels.mjs";
 import { invokeAdapterRequest } from "../test-support/adapter.mjs";
+import {
+  createPanelHarness as createBasePanelHarness,
+  findAll,
+  mcp,
+  settle,
+} from "../test-support/ccui-harness.mjs";
 
 const sse = event => new TextEncoder().encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
 const chatChunk = payload => new TextEncoder().encode(`data: ${JSON.stringify(payload)}\n\n`);
@@ -24,12 +28,6 @@ function invoke(handler, url, body, headers = {}, remoteAddress = "127.0.0.1") {
     headers: { host: "127.0.0.1:2026", "content-type": "application/json", ...headers },
   });
   return invokeAdapterRequest({}, req, handler);
-}
-
-async function mcp(handler, method, params, headers = {}) {
-  const response = await invoke(handler, CCUI_MCP_PATH, { jsonrpc: "2.0", id: 1, method, params }, headers);
-  assert.equal(response.status, 200);
-  return JSON.parse(response.text).result;
 }
 
 function sseResponse(events) {
@@ -114,98 +112,12 @@ const staticJsx = `
   );
 `;
 
-function createPanelHarness(html, { locale = "en-US" } = {}) {
-  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
-  assert.ok(scriptMatch, "panel.html should include an inline script");
-  let activeElement = null;
-  const makeElement = (tag, id = "") => {
-    const attributes = new Map(), classes = new Set();
-    const el = {
-      tagName: tag.toUpperCase(), id, className: "", dataset: {}, hidden: false, disabled: false, open: false, checked: false,
-      textContent: "", value: "", min: "", max: "", step: "", children: [], parentNode: null,
-      listeners: new Map(), style: { setProperty(name, value) { this[name] = value; } },
-      classList: { add(name) { classes.add(name); }, remove(name) { classes.delete(name); }, contains(name) { return classes.has(name); } },
-      append(...nodes) { for (const node of nodes) { node.parentNode = this; this.children.push(node); } },
-      insertBefore(node, reference) {
-        if (node.parentNode) node.parentNode.children = node.parentNode.children.filter(item => item !== node);
-        const index = reference ? this.children.indexOf(reference) : -1;
-        if (index < 0) this.children.push(node); else this.children.splice(index, 0, node);
-        node.parentNode = this;
-      },
-      replaceChildren(...nodes) { for (const child of this.children) child.parentNode = null; this.children = []; this.append(...nodes); },
-      remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(item => item !== this); this.parentNode = null; },
-      contains(node) { return node === this || this.children.some(child => child.contains?.(node)); },
-      setAttribute(name, value) { attributes.set(name, String(value)); },
-      getAttribute(name) { return attributes.get(name) ?? null; },
-      hasAttribute(name) { return attributes.has(name); },
-      removeAttribute(name) { attributes.delete(name); },
-      focus() { activeElement = this; },
-      addEventListener(type, fn) { const list = this.listeners.get(type) ?? []; list.push(fn); this.listeners.set(type, list); },
-      dispatch(type, event = {}) { for (const fn of this.listeners.get(type) ?? []) fn(event); },
-      getBoundingClientRect() { return { width: 480, height: 240 }; },
-    };
-    if (tag === "input") Object.defineProperty(el, "valueAsNumber", { get() { return el.value === "" ? NaN : Number(el.value); } });
-    return el;
-  };
-  const elements = new Map([
-    ["title", makeElement("h2", "title")], ["live-badge", makeElement("span", "live-badge")],
-    ["range-editor", Object.assign(makeElement("div", "range-editor"), { hidden: true })], ["range-label", makeElement("label", "range-label")],
-    ["range-value", makeElement("output", "range-value")], ["range-input", Object.assign(makeElement("input", "range-input"), { disabled: true })],
-    ["range-min", makeElement("span", "range-min")], ["range-max", makeElement("span", "range-max")],
-    ["calculation", Object.assign(makeElement("div", "calculation"), { hidden: true })], ["calc-label", makeElement("span", "calc-label")],
-    ["calc-value", makeElement("strong", "calc-value")], ["rows", makeElement("dl", "rows")], ["status", makeElement("small", "status")],
-    ["ui-root", Object.assign(makeElement("div", "ui-root"), { hidden: true })], ["ui-notice", Object.assign(makeElement("small", "ui-notice"), { hidden: true })],
-    ["ui-share-confirm", Object.assign(makeElement("div", "ui-share-confirm"), { hidden: true })], ["ui-share-label", makeElement("label", "ui-share-label")],
-    ["ui-share-text", makeElement("textarea", "ui-share-text")], ["ui-share-send", makeElement("button", "ui-share-send")], ["ui-share-cancel", makeElement("button", "ui-share-cancel")],
-  ]);
-  const main = makeElement("main"), windowListeners = new Map(), sent = [], timers = new Set(), scheduled = new Map();
-  const parent = { postMessage(msg) { sent.push(msg); } };
-  const context = vm.createContext({
-    Intl: { ...Intl, NumberFormat: function NumberFormat(locales, options) { return new Intl.NumberFormat(locales ?? locale, options); } },
-    navigator: { language: locale, clipboard: { writeText: async () => {} } },
-    document: {
-      documentElement: { lang: "en", scrollWidth: 480, style: { setProperty() {} } },
-      get activeElement() { return activeElement; },
-      getElementById: id => elements.get(id) ?? null,
-      querySelector: selector => (selector === "main" ? main : null),
-      createElement: tag => makeElement(tag),
-      createElementNS: (_ns, tag) => makeElement(tag),
-    },
-    parent,
-    ResizeObserver: class { observe() {} },
-    addEventListener(type, fn) { const list = windowListeners.get(type) ?? []; list.push(fn); windowListeners.set(type, list); },
-    setTimeout(fn, ms) {
-      const id = globalThis.setTimeout(() => { timers.delete(id); scheduled.delete(id); fn(); }, ms);
-      timers.add(id);
-      scheduled.set(id, { fn, ms });
-      return id;
-    },
-    clearTimeout(id) { timers.delete(id); scheduled.delete(id); globalThis.clearTimeout(id); },
-  });
-  vm.runInContext(scriptMatch[1], context);
-  const init = sent.find(msg => msg.method === "ui/initialize");
-  for (const fn of windowListeners.get("message") ?? []) fn({ source: parent, data: { jsonrpc: "2.0", id: init.id, result: {} } });
-  return {
-    elements,
-    sent,
-    scheduled,
-    postFromParent(data) { for (const fn of windowListeners.get("message") ?? []) fn({ source: parent, data }); },
-    advanceTimers(ms) {
-      for (const [id, timer] of [...scheduled]) {
-        if (timer.ms === ms) {
-          globalThis.clearTimeout(id);
-          timers.delete(id);
-          scheduled.delete(id);
-          timer.fn();
-        }
-      }
-    },
-    cleanup() { for (const id of timers) globalThis.clearTimeout(id); timers.clear(); scheduled.clear(); },
-  };
-}
-
-const findAll = (root, pred) => !root ? [] : [...(pred(root) ? [root] : []), ...(root.children || []).flatMap(c => findAll(c, pred))];
-const settle = () => new Promise(resolve => setImmediate(resolve));
+const createPanelHarness = (html, opts = {}) => createBasePanelHarness(html, {
+  autoInit: true,
+  viewportWidth: 480,
+  viewportHeight: 240,
+  ...opts,
+});
 
 test("open_panel with complete: true supports ui and jsx, preserves correlatable text result, returns immediately from readWait, preserves save_state, validates inputs, and stops panel.html polling", async () => {
   const panels = createCcuiPanels();

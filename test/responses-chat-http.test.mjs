@@ -1,12 +1,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Readable } from "node:stream";
 import { clearResponseHistoryForTests } from "../src/response-history.mjs";
 import { prepareResponsesRequest, rememberResponseHistory } from "../src/responses-request.mjs";
 import { createResponsesImagePressureController } from "../src/responses-image-pressure.mjs";
 import { createGithubProvider } from "../src/providers/github.mjs";
 import { createStreamPerformanceMetrics } from "../src/stream-performance.mjs";
-import { invokeAdapter } from "../test-support/adapter.mjs";
+import { invokeAdapter, invokeHandler } from "../test-support/adapter.mjs";
 
 async function assertChatBridgeRejectsOversizedCurrentInput(stream) {
   let upstreamCalls = 0;
@@ -31,13 +30,6 @@ async function assertChatBridgeRejectsOversizedCurrentInput(stream) {
   assert.equal(error.limit_bytes, 128);
   assert.ok(error.actual_bytes > error.limit_bytes);
   assert.equal(upstreamCalls, 0);
-}
-
-function jsonRequest(body, contentEncoding, headers = {}) {
-  const req = Readable.from([body]);
-  req.headers = { ...headers };
-  if (contentEncoding) req.headers["content-encoding"] = contentEncoding;
-  return req;
 }
 
 test("HTTP Chat fallback rejects unsupported content before upstream dispatch", async () => {
@@ -358,7 +350,6 @@ test("HTTP non-stream Responses chat bridge returns structured 502 on invalid JS
 test("resolveProvider maps providerPreference auto_review_model and auto_review_effort", async () => {
   const { createResponsesHandler } = await import("../src/responses-handler.mjs");
   const { createRoutePlan } = await import("../src/route-plan.mjs");
-  const { EventEmitter } = await import("node:events");
   let upstreamBody;
   const customProvider = {
     id: "custom-test",
@@ -393,17 +384,12 @@ test("resolveProvider maps providerPreference auto_review_model and auto_review_
     streamIdleTimeoutMs: 5000,
     upstreamTimeoutMs: 5000,
   });
-  const req = Readable.from([Buffer.from(JSON.stringify({ model: "codex-auto-review", stream: false, input: "review this" }))]);
-  req.method = "POST";
-  req.url = "/v1/responses";
-  req.headers = { "content-type": "application/json" };
-  const res = new EventEmitter();
-  res.destroyed = false; res.writableEnded = false; res.headersSent = false; res.statusCode = 200;
-  res.setHeader = () => {};
-  res.writeHead = (code) => { res.statusCode = code; res.headersSent = true; return res; };
-  res.end = () => { res.writableEnded = true; res.emit("finish"); };
-  await handler(req, res);
-  assert.equal(res.statusCode, 200);
+  const result = await invokeHandler(handler, {
+    url: "/v1/responses",
+    headers: { "content-type": "application/json" },
+    body: { model: "codex-auto-review", stream: false, input: "review this" },
+  });
+  assert.equal(result.status, 200);
   assert.equal(upstreamBody.model, "gpt-review-custom");
   assert.equal(upstreamBody.reasoning?.effort, "medium");
 });

@@ -1,6 +1,5 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Readable } from "node:stream";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -12,13 +11,6 @@ import {
 } from "../src/response-history.mjs";
 import { autoReviewModelPreference, autoReviewPreference, writeAutoReviewModel } from "../src/user-settings.mjs";
 import { invokeAdapter } from "../test-support/adapter.mjs";
-
-function jsonRequest(body, contentEncoding, headers = {}) {
-  const req = Readable.from([body]);
-  req.headers = { ...headers };
-  if (contentEncoding) req.headers["content-encoding"] = contentEncoding;
-  return req;
-}
 
 test("HTTP responses route maps Codex auto-review directly to Responses", async () => {
   let upstreamBody;

@@ -1,6 +1,5 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Readable } from "node:stream";
 import {
   clearResponseHistoryForTests,
   configureResponseHistoryForTests,
@@ -11,13 +10,6 @@ import { responsesHistoricalImageStats } from "../src/responses-byte-budget.mjs"
 import { readResponsesToolOutputParts } from "../src/responses-content.mjs";
 import { createResponsesImagePressureController } from "../src/responses-image-pressure.mjs";
 import { invokeAdapter } from "../test-support/adapter.mjs";
-
-function jsonRequest(body, contentEncoding, headers = {}) {
-  const req = Readable.from([body]);
-  req.headers = { ...headers };
-  if (contentEncoding) req.headers["content-encoding"] = contentEncoding;
-  return req;
-}
 
 test("HTTP compact releases original and compatibility-retry tool caches after upstream opens", async () => {
   const output = JSON.stringify([{ type: "input_text", text: "cached compact output" }]);

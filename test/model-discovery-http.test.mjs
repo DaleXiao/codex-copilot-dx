@@ -38,13 +38,6 @@ test("a superseded account cannot publish to the model registry or answer an old
   }
 });
 
-function jsonRequest(body, contentEncoding, headers = {}) {
-  const req = Readable.from([body]);
-  req.headers = { ...headers };
-  if (contentEncoding) req.headers["content-encoding"] = contentEncoding;
-  return req;
-}
-
 test("HTTP model discovery and its fallback share a completed unique catalog", async () => {
   const models = { object: "list", data: [{ id: "gpt-shared", name: "First name" }, { id: "gpt-shared", supported_endpoints: ["/responses"] }] };
   const original = structuredClone(models), registry = {};

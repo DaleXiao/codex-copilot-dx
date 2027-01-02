@@ -3,8 +3,6 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Readable } from "node:stream";
-import { EventEmitter } from "node:events";
 import { parse } from "smol-toml";
 import { accessSettingsPath, createAccessSettingsReader, readAccessSettings, updateAccessSettings, checkedApi, defaultAccessSettings } from "../src/access-settings.mjs";
 import { createApiSecretStore } from "../src/api-secrets.mjs";
@@ -19,6 +17,7 @@ import { m365Paths, updateM365Settings } from "../src/m365-settings.mjs";
 import { transportErrorDetails } from "../src/operation-error.mjs";
 import { claudeModelEntries } from "../src/claude-models.mjs";
 import { deploymentModelId } from "../src/model-capabilities.mjs";
+import { invokeHandler } from "../test-support/adapter.mjs";
 
 process.env.CCDX_DISABLE_USAGE = "1";
 test("the access snapshot immediately observes external atomic replacement and rejects invalid settings", t => {
@@ -639,13 +638,15 @@ test("removing Microsoft 365 clears only its saved profile after disabling", asy
   assert.equal(removed.providers.find(provider => provider.id === "github").enabled, true);
 });
 
-function invoke(handler, { url = "/v1/messages", method = "POST", headers = {}, body = { model: "any-message-model", messages: [{ role: "user", content: "synthetic" }], max_tokens: 4 } } = {}) {
-  return new Promise((resolve, reject) => {
-    const req = Readable.from(method === "GET" ? [] : [Buffer.from(JSON.stringify(body))]);Object.assign(req, { url, method, headers: { host: "127.0.0.1:2026", "content-type": "application/json", ...headers }, socket: { remoteAddress: "127.0.0.1" } });
-    const res = new EventEmitter();res.headersSent = false;res.writableEnded = false;res.destroyed = false;res.statusCode = 200;let value = "";
-    res.setHeader = () => {};res.writeHead = status => { res.statusCode = status;res.headersSent = true; };res.write = chunk => { value += chunk;return true; };res.end = chunk => { value += chunk || "";res.writableEnded = true;res.emit("finish");resolve({ status: res.statusCode, body: value }); };res.destroy = reject;
-    Promise.resolve(handler(req, res)).catch(reject);
+async function invoke(handler, { url = "/v1/messages", method = "POST", headers = {}, body = { model: "any-message-model", messages: [{ role: "user", content: "synthetic" }], max_tokens: 4 } } = {}) {
+  const result = await invokeHandler(handler, {
+    method,
+    url,
+    body: method === "GET" ? undefined : body,
+    headers: { host: "127.0.0.1:2026", "content-type": "application/json", ...headers },
+    waitForFinish: true,
   });
+  return { status: result.status, body: result.text };
 }
 
 test("connections fail closed on corrupt files and validate origin, model APIs and stable IDs", t => {

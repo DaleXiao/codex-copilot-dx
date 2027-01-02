@@ -1,39 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
-import { Readable } from "node:stream";
-import { createAdapterHandler } from "../src/adapter.mjs";
 import { sendUpstreamError } from "../src/http-transport.mjs";
 import { safeUpstreamResponseHeaders, upstreamRejectionHeaders } from "../src/upstream-headers.mjs";
-
-async function invokeAdapter(options, { url = "/v1/responses", body } = {}) {
-  const req = Readable.from([Buffer.from(JSON.stringify(body))]);
-  req.headers = { "content-type": "application/json" };
-  req.method = "POST";
-  req.url = url;
-  const res = new EventEmitter();
-  res.destroyed = false;
-  res.writableEnded = false;
-  res.headersSent = false;
-  res.statusCode = 200;
-  res.headers = {};
-  const chunks = [];
-  res.setHeader = (name, value) => { res.headers[name] = value; };
-  res.writeHead = (statusCode, headers = {}) => {
-    res.statusCode = statusCode;
-    res.headers = { ...res.headers, ...headers };
-    res.headersSent = true;
-    return res;
-  };
-  res.write = (chunk) => { chunks.push(Buffer.from(chunk)); return true; };
-  res.end = (chunk) => {
-    if (chunk !== undefined) chunks.push(Buffer.from(chunk));
-    res.writableEnded = true;
-    return res;
-  };
-  await createAdapterHandler(options)(req, res);
-  return { status: res.statusCode, headers: res.headers, text: Buffer.concat(chunks).toString("utf8") };
-}
+import { createMockResponse, invokeAdapter } from "../test-support/adapter.mjs";
 
 function upstreamResponse(body, requestId) {
   return new Response(JSON.stringify(body), {
@@ -89,16 +58,7 @@ test("only native Responses can preserve an explicit true reasoning declaration;
 });
 
 test("sendUpstreamError preserves safe retry metadata without forwarding secrets", () => {
-  const result = { status: null, headers: null, body: null };
-  const res = {
-    headersSent: false,
-    writeHead(status, headers) {
-      result.status = status;
-      result.headers = headers;
-      this.headersSent = true;
-    },
-    end(body) { result.body = body; },
-  };
+  const res = createMockResponse();
   const response = new Response("rate limited", {
     status: 429,
     headers: {
@@ -110,23 +70,14 @@ test("sendUpstreamError preserves safe retry metadata without forwarding secrets
   });
 
   sendUpstreamError(res, response, "rate limited");
-  assert.equal(result.status, 429);
-  assert.equal(result.headers["Retry-After"], "4");
-  assert.equal(result.headers["X-Upstream-Request-Id"], "upstream-rate-limit");
-  assert.equal(Object.hasOwn(result.headers, "Set-Cookie"), false);
-  assert.equal(Object.hasOwn(result.headers, "x-should-retry"), false);
-  assert.equal(result.body, "rate limited");
+  assert.equal(res.statusCode, 429);
+  assert.equal(res.headers["Retry-After"], "4");
+  assert.equal(res.headers["X-Upstream-Request-Id"], "upstream-rate-limit");
+  assert.equal(Object.hasOwn(res.headers, "Set-Cookie"), false);
+  assert.equal(Object.hasOwn(res.headers, "x-should-retry"), false);
+  assert.equal(res.text(), "rate limited");
 
-  const fenced = { status: null, headers: null, body: null };
-  const fencedRes = {
-    headersSent: false,
-    writeHead(status, headers) {
-      fenced.status = status;
-      fenced.headers = headers;
-      this.headersSent = true;
-    },
-    end(body) { fenced.body = body; },
-  };
+  const fencedRes = createMockResponse();
   const upstream503 = new Response("unavailable", {
     status: 503,
     headers: {
@@ -137,12 +88,12 @@ test("sendUpstreamError preserves safe retry metadata without forwarding secrets
     },
   });
   sendUpstreamError(fencedRes, upstream503, "unavailable", { noRetry: true });
-  assert.equal(fenced.status, 503);
-  assert.equal(fenced.headers["x-should-retry"], "false");
-  assert.equal(Object.hasOwn(fenced.headers, "Retry-After"), false);
-  assert.equal(fenced.headers["X-Upstream-Request-Id"], "upstream-503");
-  assert.equal(Object.hasOwn(fenced.headers, "Set-Cookie"), false);
-  assert.equal(fenced.body, "unavailable");
+  assert.equal(fencedRes.statusCode, 503);
+  assert.equal(fencedRes.headers["x-should-retry"], "false");
+  assert.equal(Object.hasOwn(fencedRes.headers, "Retry-After"), false);
+  assert.equal(fencedRes.headers["X-Upstream-Request-Id"], "upstream-503");
+  assert.equal(Object.hasOwn(fencedRes.headers, "Set-Cookie"), false);
+  assert.equal(fencedRes.text(), "unavailable");
 });
 
 test("successful native and converted Responses replies propagate only safe metadata", async () => {

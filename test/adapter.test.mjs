@@ -4,7 +4,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
-import { EventEmitter } from "node:events";
 import { createCopilotClient } from "../src/copilot.mjs";
 import { createAdapterHandler, requestPath } from "../src/adapter.mjs";
 import {
@@ -14,7 +13,7 @@ import {
 } from "../src/response-history.mjs";
 import { prepareResponsesRequest, rememberResponseHistory } from "../src/responses-request.mjs";
 import { createStreamPerformanceMetrics } from "../src/stream-performance.mjs";
-import { invokeAdapterRequest, invokeAdapter } from "../test-support/adapter.mjs";
+import { createMockResponse, invokeAdapter, invokeAdapterRequest, jsonRequest } from "../test-support/adapter.mjs";
 
 test("HTTP diagnostics distinguish upstream refusal and local validation without changing responses", async t => {
   const upstreamBody = JSON.stringify({ error: { code: "quota_exceeded", message: "private original error" } });
@@ -43,13 +42,6 @@ test("HTTP diagnostics distinguish upstream refusal and local validation without
   assert.equal(status.http_errors.actionable_recent[0].code, "quota_exceeded");
   assert.deepEqual(status.http_errors.by_category, { inference: 2, capability: 0, protocol: 0, route: 23, other: 0 });
 });
-
-function jsonRequest(body, contentEncoding, headers = {}) {
-  const req = Readable.from([body]);
-  req.headers = { ...headers };
-  if (contentEncoding) req.headers["content-encoding"] = contentEncoding;
-  return req;
-}
 
 test("HTTP parameter diagnostics preserve upstream errors and opt into bounded prose only explicitly", async () => {
   const body = JSON.stringify({ error: { code: "unsupported_value", type: "invalid_request_error", param: "reasoning.effort", message: 'Wrong value. prompt="private prompt" Bearer private-token' } });
@@ -248,23 +240,11 @@ test("createAdapterHandler: tracks terminal activity for one business request li
   req.url = "/mcp/image";
   req.headers = {};
 
-  const res = new EventEmitter();
-  res.statusCode = 200;
-  res.headers = {};
-  res.setHeader = (name, value) => { res.headers[name] = value; };
-  res.writeHead = (statusCode) => { res.statusCode = statusCode; };
-  res.end = () => {
-    res.writableEnded = true;
-    res.writableFinished = true;
-    res.emit("finish");
-    res.emit("close");
-  };
-
-  createAdapterHandler({ terminalActivity, imageMcpHandler: (_req, response) => response.end() })(req, res);
+  createAdapterHandler({ terminalActivity, imageMcpHandler: (_req, response) => response.end() })(req, createMockResponse());
   assert.equal(started, 0, "GET discovery must not animate model activity");
   assert.equal(finished, 0);
   req.method = "POST";
-  createAdapterHandler({ terminalActivity, imageMcpHandler: (_req, response) => response.end() })(req, res);
+  createAdapterHandler({ terminalActivity, imageMcpHandler: (_req, response) => response.end() })(req, createMockResponse());
   assert.equal(started, 1);assert.equal(finished, 1);
 });
 
@@ -522,9 +502,7 @@ test("pre-header client abort records status 0 and handler.busy reflects active 
 
   const req = jsonRequest(Buffer.alloc(0), undefined, { host: "127.0.0.1:2026" });
   Object.assign(req, { url: "/v1/responses", method: "POST", socket: { remoteAddress: "127.0.0.1" } });
-  const res = new EventEmitter();
-  Object.assign(res, { destroyed: false, writableEnded: false, writableFinished: false, headersSent: false, statusCode: 200,
-    writeHead() { res.headersSent = true; return res; }, write() { return true; }, end() { res.writableEnded = true; res.writableFinished = true; res.emit("finish"); return res; } });
+  const res = createMockResponse();
   const pending = handler(req, res);
   await entered.promise;
   assert.equal(handler.busy(), true);

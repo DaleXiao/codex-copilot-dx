@@ -1,8 +1,8 @@
-# CCDX 1.8.11
+# CCDX 1.8.12
 
-- CCUI refreshes focused fields when the model updates them and saves input-method text only after composition commits.
-- Changing available options keeps CCUI controls, linked values, and shared state in sync. Panels can switch from legacy metrics to a dynamic layout even after filling the old metric budget.
-- Completed static panels stop polling. Concurrent panels finish with their own conversation.
-- Chat streaming skips error classification on ordinary chunks. Image requests reuse parsed headers and defer base64 sizing until the request exceeds its size limit.
+- Open Codex from the macOS WebUI after an in-app update. The WebUI reports pending input suggestions and native images separately and brings an existing window forward when it can.
+- Compatible macOS Codex updates can reuse existing input-suggestion trust and the saved bridge port after CCDX verifies the updated App. Native image launch recognizes changes to the App's executable name.
+- CCUI panels render updates with less repeated work. A completed panel can still show session images that arrive shortly after its initial layout, and live panels wait for changes without busy-polling.
+- CCUI keeps edited numeric text while an update arrives, then normalizes the committed value. Streamed JSX handles incomplete updates and chart or layout changes more reliably.
 
-Unverified: Interactive CCUI use in a live Codex Desktop window and physical Windows hardware.
+Unverified: Live Codex Desktop use of CCUI, input suggestions and native image generation on the shipping build, and physical Windows hardware.

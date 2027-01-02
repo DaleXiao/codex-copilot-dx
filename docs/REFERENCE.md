@@ -58,6 +58,8 @@ If Codex connection settings are interrupted during a write, the next sync check
 
 The Codex, Claude App and Antigravity pages have a primary **Open app** action. A running App is focused, not launched again. **Reopen** requires confirmation and requests a normal exit; refusal, a changed process or multiple matching Apps stops the operation. Current desktop control covers macOS Codex, Claude App and Gemini/Antigravity, plus registered Codex and Claude installations and known Antigravity App payloads on Windows. Claude Code remains a terminal client.
 
+On macOS, **Open app** can ask the system to open Codex when CCDX cannot confirm the installation or a native integration after an App update. The page identifies pending image or input-suggestion setup separately. If the existing Codex process already has the expected suggestion route, CCDX can bring it forward without restarting it. An App that opens without an integration can still use the main CCDX connection.
+
 **Open Codex when CCDX starts** is off by default. It takes effect on the next service start. `CCDX_AUTO_LAUNCH` explicitly overrides the saved preference; `0` disables and `1` enables it. `ccdx config set codex_auto_launch true --yes` also enables it. Explicit image preparation and opening remain available with automatic opening disabled.
 
 App checks read bounded integration fields, verified bundle/package identity, PID, start time and scoped loopback socket metadata. A live TCP connection alone never confirms adoption. CCDX correlates accepted existing catalog, control or inference traffic with the current process family. No synthetic model request, App restart, environment dump or binary modification is used. **Connection unconfirmed** includes inaccessible metadata or a quiet process; it does not mean a failed request. Confirmation covers only the observed local route, not every feature or model. Evidence expires after five minutes and resets after a process or relevant configuration change. Read-only checks never activate configuration. Explicit opening/sync retains field ownership and the saved automatic-sync choice.
@@ -931,12 +933,13 @@ tracks up to 64 keyed metric rows and 2,048 accepted updates per panel. Existing
 Use CCUI for interactive answers that can be opened before their data arrives.
 The panel tool supplies the response format, limits, and job key. Pass
 `complete: true` to `open_panel` when the initial `ui` or `jsx` is final. The
-panel stops polling and its controls remain usable. When CCDX can match a tool
+panel stops polling once its initial assets are ready or their wait expires. Controls remain usable. When CCDX can match a tool
 result to the observed opening call and conversation, a plain-text final answer
 can also complete a panel without an update fence.
 
-Dynamic panels can stream a full interface or patch a stable node ID. A model
-update can refresh a focused field that the user has not edited. With an input
+Dynamic panels can stream a full interface or patch a stable node ID. Live
+updates wait for a change or a bounded timeout. A model update can refresh a
+focused field that the user has not edited. With an input
 method, text is saved only after composition commits. JSON choice controls sharing
 a key must have a common option. When an option disappears, the controls,
 linked values, and shared state use a valid remaining option. The app-only `save_state`

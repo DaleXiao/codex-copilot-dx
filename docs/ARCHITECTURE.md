@@ -518,13 +518,17 @@ only, preserves company/user routing, and never treats a saved preference as
 proof of a running route or visible candidate. App compatibility is rechecked only
 when its recorded identity changes, before existing trust/port checks are reused.
 
-`native-prediction-app.mjs` owns asynchronous installation identity checks. macOS
-uses signed bundle metadata and executable stamps; Windows uses the official Store
-registration and executable stamp. Renderer files and archive layout are not
-compatibility gates. Concurrent checks share a bounded signature result cache.
-Legacy identity records are reverified on first use while keeping their certificate,
-port and profile. A Store update may change its install path only when the official
-package family and selected profile remain the same. Known configuration schemas
+`native-prediction-app.mjs` owns asynchronous installation identity checks. On
+macOS, `codex-macos-app.mjs` resolves the bundle and executable and checks the
+OpenAI signing identity. When a missing optional helper fails the full bundle
+check, a limited fallback verifies the signed resource manifest, core runtime
+files, and nested code against the parent seal. A bundle fingerprint invalidates
+reused results when the measured execution chain changes. Windows uses the
+official Store registration and executable stamp. Concurrent macOS checks share
+a bounded verification cache. Older macOS identity records are reverified on
+first use while preserving the certificate, port and profile. A Store update may
+change its install path only when the official package family and selected profile
+remain the same. Known configuration schemas
 remain the overlay boundary; unknown payloads retain the existing pass-through rules.
 The optional TLS transport has a 64 KiB header budget for requests, replies and
 upgrades, with bounded stage/target diagnostics rather than header contents.
@@ -791,7 +795,7 @@ Antigravity retains its shared body reservation while reading, decoding, masking
 
 Responses streaming drops temporary request and masked-body references when retry eligibility ends. The Chat bridge drops its temporary outbound body once the upstream attempt is final. Retained history and the response restoration map remain available for the active turn. CCUI keeps its projection through a pre-output Responses retry so it can finalize the card if the retried HTTP response fails or cannot open as SSE. The streaming proxy uses completion for card state only after it writes the terminal frame to the downstream response. An upstream completion parsed before a timeout or failed write interrupts the card.
 
-CCUI binds a local MCP App to its existing Responses projection. `ui.mjs` validates composable JSON nodes, scalar state, and expressions, while `compiler.mjs` compiles streaming `ccui-jsx` blocks (with implicit tag closure and error-boundary preservation) into a compact validated Program IR (`catalog.mjs` defines 66 components lowered onto 14 atomic primitives in `sandbox-runtime.js` and `primitives.js`). Client execution runs without `eval`/`new Function`, prototype access, or ambient network/DOM access under deterministic fuel and node budgets, gating host actions (`actions.share`/`actions.message`) to user clicks. `panels.mjs` commits validated updates, wakes long-polling `read_updates` waiters immediately, and serves session-scoped Codex generated images (`<codexHome>/generated_images/ccdx/`) through `assets.mjs` and the app-only `read_asset` tool. When both Codex Visualize and CCUI are enabled, `responses-visualize.mjs` routes interactive controls/charts/tables to CCUI and freeform Canvas/WebGL/SVG visuals to native Visualize.
+CCUI binds a local MCP App to its existing Responses projection. `ui.mjs` exposes shared validation, state normalization and expression evaluation from `shared-core.cjs` to the server. The panel loads the same rules. `compiler.mjs` compiles streaming `ccui-jsx` blocks (with implicit tag closure and error-boundary preservation) into a compact validated Program IR (`catalog.mjs` defines 66 components lowered onto 14 atomic primitives in `sandbox-runtime.js` and `primitives.js`). Client execution runs without `eval`/`new Function`, prototype access, or ambient network/DOM access under deterministic fuel and node budgets, gating host actions (`actions.share`/`actions.message`) to user clicks. `panels.mjs` commits validated updates, wakes long-polling `read_updates` waiters when revisions or completion change, and serves session-scoped Codex generated images (`<codexHome>/generated_images/ccdx/`) through `assets.mjs` and the app-only `read_asset` tool. When both Codex Visualize and CCUI are enabled, `responses-visualize.mjs` routes interactive controls/charts/tables to CCUI and freeform Canvas/WebGL/SVG visuals to native Visualize.
 
 ## Installation and release delivery
 
@@ -1294,7 +1298,7 @@ The stdio host uses a paused-source line pump only while a destination is blocke
 
 ## Shared Codex App restart and source reliability
 
-The image and input-suggestion panels share `codex-launch-control.mjs`. `codex-app-control.mjs` associates live host reports with the verified macOS App by process ancestry and checks its prediction PAC argument without treating another process's host or an unobserved chat as proof. Its AppKit control targets only the verified bundle path and PID. A restart requires an explicit user action, prepares enabled routes, asks the App to quit normally, waits for exit, applies any pending prediction display setting and then uses the existing launcher. A refusal, unknown identity, multiple Apps or timeout stops the action without force-quit. A failed post-close display write stays pending and is reported after the App is reopened. Host evidence is accepted independently of serialized settings operations so a restarting App's short-lived report is not lost behind its own restart. When Codex launches before CCDX starts, `codex-image-host.mjs` schedules bounded unreferenced retries for an undelivered `connected` report (cancelled on exit or first successful report), and later host tool events also re-establish evidence if CCDX restarted while the host remained live.
+The image and input-suggestion panels share `codex-launch-control.mjs`. On macOS the WebUI can use system bundle launch if optional integration checks fail. It tracks system launch or activation, image-host readiness and the suggestion route independently. The image path carries the verified executable into process inspection even when suggestions are disabled. `codex-app-control.mjs` associates live host reports with the verified macOS App by process ancestry and checks its prediction PAC argument without treating another process's host or an unobserved chat as proof. Its AppKit control targets only the verified bundle path and PID. A restart requires an explicit user action, prepares enabled routes, asks the App to quit normally, waits for exit, applies any pending prediction display setting and then uses the existing launcher. A refusal, unknown identity, multiple Apps or timeout stops the action without force-quit. A failed post-close display write stays pending and is reported after the App is reopened. Host evidence is accepted independently of serialized settings operations so a restarting App's short-lived report is not lost behind its own restart. When Codex launches before CCDX starts, `codex-image-host.mjs` schedules bounded unreferenced retries for an undelivered `connected` report (cancelled on exit or first successful report), and later host tool events also re-establish evidence if CCDX restarted while the host remained live.
 
 The managed Codex catalog projects explicit source input modalities ahead of native templates and checks GitHub priority eligibility against the full live source registry. Unknown modality metadata keeps the prior fallback. Source identities, selected models and routing remain unchanged.
 

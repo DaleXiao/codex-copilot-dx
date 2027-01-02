@@ -86,15 +86,16 @@ function mcpRequestSessionId(req) {
   return null;
 }
 
+const sharedCoreSrc = readFileSync(new URL("./shared-core.cjs", import.meta.url), "utf8");
+const runtimeSrc = readFileSync(new URL("./sandbox-runtime.js", import.meta.url), "utf8");
+const primitivesSrc = readFileSync(new URL("./primitives.js", import.meta.url), "utf8");
+const panelHtml = readFileSync(new URL("./panel.html", import.meta.url), "utf8")
+  .replace("/*__CCUI_SHARED_CORE__*/", () => sharedCoreSrc)
+  .replace("/*__CCUI_V2_BUNDLE__*/", () => `${runtimeSrc}\n${primitivesSrc}`);
+
 export function createCcuiMcpHandler(panels, enabled = () => false) {
-  let html;
   function loadPanelHtml() {
-    if (html) return html;
-    const raw = readFileSync(new URL("./panel.html", import.meta.url), "utf8");
-    const runtime = readFileSync(new URL("./sandbox-runtime.js", import.meta.url), "utf8");
-    const primitives = readFileSync(new URL("./primitives.js", import.meta.url), "utf8");
-    html = raw.replace("/*__CCUI_V2_BUNDLE__*/", () => `${runtime}\n${primitives}`);
-    return html;
+    return panelHtml;
   }
   async function dispatch(method, params, signal, meta) {
     switch (method) {

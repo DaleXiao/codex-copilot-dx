@@ -38,33 +38,14 @@
     if (v === undefined) return "undefined";
     return safeText(v);
   };
-  const parseDec = n => {
-    const norm = Object.is(n, -0) ? "0" : String(n).toLowerCase();
-    const [m, e] = norm.split("e"), baseExp = e ? Number(e) : 0;
-    const dot = m.indexOf("."), digits = dot < 0 ? m : m.slice(0, dot) + m.slice(dot + 1);
-    return { digits: BigInt(digits), exp: baseExp - (dot < 0 ? 0 : m.length - dot - 1) };
-  };
-  const fmtDec = (scaled, scale) => {
-    if (scaled === 0n) return 0;
-    const neg = scaled < 0n, raw = (neg ? -scaled : scaled).toString();
-    let txt;
-    if (scale >= 0) txt = raw + "0".repeat(scale);
-    else { const sh = -scale; txt = raw.length > sh ? `${raw.slice(0, raw.length - sh)}.${raw.slice(raw.length - sh)}` : `0.${"0".repeat(sh - raw.length)}${raw}`; }
-    return Number(neg ? `-${txt}` : txt);
-  };
   function snapToStepGrid(min, max, step, value) {
+    if (root.__ccuiCore?.snapToStepGrid) return root.__ccuiCore.snapToStepGrid(min, max, step, value);
     if (![min, max, step, value].every(v => typeof v === "number" && Number.isFinite(v)) || step <= 0 || min >= max) return value;
     const clamped = Math.min(max, Math.max(min, value));
-    const parts = [min, max, step, clamped].map(parseDec), nonZero = parts.filter(p => p.digits !== 0n);
-    if (!nonZero.length) return clamped;
-    const minExp = Math.min(...nonZero.map(p => p.exp)), maxExp = Math.max(...nonZero.map(p => p.exp));
-    if (!Number.isSafeInteger(minExp) || !Number.isSafeInteger(maxExp) || maxExp - minExp > 24) return clamped;
-    const [minS, maxS, stepS, valS] = parts.map(p => p.digits === 0n ? 0n : p.digits * (10n ** BigInt(p.exp - minExp)));
-    if (stepS <= 0n || minS >= maxS || stepS > maxS - minS) return clamped;
-    const maxK = (maxS - minS) / stepS, diff = valS - minS, rem = diff % stepS;
-    let k = diff / stepS + (rem * 2n >= stepS ? 1n : 0n);
-    if (k > maxK) k = maxK;
-    const snapped = fmtDec(minS + k * stepS, minExp);
+    const maxK = Math.floor((max - min) / step + 1e-12);
+    if (maxK < 1 || !Number.isFinite(maxK)) return clamped === 0 ? 0 : clamped;
+    const k = Math.min(maxK, Math.max(0, Math.round((clamped - min) / step)));
+    const snapped = Number((min + k * step).toPrecision(15));
     return Number.isFinite(snapped) ? (snapped === 0 ? 0 : snapped) : clamped;
   }
 

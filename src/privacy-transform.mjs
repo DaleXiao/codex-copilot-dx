@@ -103,13 +103,46 @@ export async function restorePrivacyMappings(entries) {
   session.count = values.size;return session;
 }
 const tokenSecretPattern = /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{25,}|xox[baprs]-[A-Za-z0-9-]{16,}|AKIA[A-Z0-9]{16}|hf_[A-Za-z0-9]{20,}|npm_[A-Za-z0-9]{20,})\b/g;
-const privateKeyPattern = /-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z]+ )?PRIVATE KEY-----/g;
+const pemMarkerSticky = /-----(BEGIN|END) ((?:[A-Z0-9-]{1,24} ){0,4}PRIVATE KEY(?: BLOCK)?|OpenVPN (?:Static key V1|tls-crypt-v2 (?:client|server) key))-----|---- (BEGIN|END) ((?:[A-Z0-9-]{1,24} ){0,4}PRIVATE KEY) ----/y;
+const pemLinePrefix = /^[ \t]*(?:(?:#|\/\/|\/\*|\*|--|;|>|│|\|)[ \t]*)*["'`]?[ \t]*/;
+const pemLineSuffix = /(?:[ \t]*(?:\\r)?(?:\\n)?["'`][ \t]*(?:[}\])+,;\\]|\*\/)*|[ \t]+(?:[+,;\\]|\*\/)|[ \t]*(?:\\r)?(?:\\n)|[ \t]*(?:[,;]|\*\/)|[ \t]+)[ \t]*$/;
+const pemHeaderLine = /^(?:Proc-Type|DEK-Info|Comment|Subject|Version|Hash|Charset):/i;
+const pemB64FullLine = /^[A-Za-z0-9+/]{40,}={0,2}$/;
+const pemB64TailLine = /^[A-Za-z0-9+/]{4,76}={0,2}$/;
+const openVpnHexLine = /^[0-9a-fA-F]{32}$/;
+const openVpnHexTailLine = /^[0-9a-fA-F]{8,31}$/;
 const emailPattern = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi;
 const exampleEmailPattern = /@(?:example\.(?:com|org|net)|[^@]*\.(?:test|invalid))$/i;
 const SKIPPED_BLOCK_TYPES = new Set(["thinking", "redacted_thinking", "reasoning"]);
 const TEXT_BLOCK_TYPES = new Set(["text", "input_text", "output_text"]);
 const TOOL_USE_BLOCK_TYPES = new Set(["tool_use", "server_tool_use", "mcp_tool_use"]);
-const secretField = /(?:["']?\b(?:password|passwd|api_key|apikey|access_token|refresh_token|client_secret|secret_key|auth_token|db_password)\b["']?\s*(?::|=(?![=>]))\s*)(?:"((?:\\.|[^"\\\r\n])*)"|'((?:\\.|[^'\\\r\n])*)'|`((?:\\.|[^`\\])*)`|(?!["'])([^\s,;\r\n}\]]+))/gdi;
+const secretFieldPrefilter = /pass|pwd|key|token|secret/i;
+const secretField = /(?:\b(?:password|passwd|pwd|api_key|apikey|access_token|refresh_token|client_secret|secret_key|auth_token|db_password)\b["']?\s*(?::|=(?![=>]))\s*)(?:"((?:\\.|[^"\\\r\n])*)"|'((?:\\.|[^'\\\r\n])*)'|`((?:\\.|[^`\\])*)`|(?!["'])([^\s,;\r\n}\]]+))/gdi;
+const pwdPathPattern = /^(?:\/|\.{1,2}(?:\/|\\|$)|~\/|[A-Za-z]:[\\/]|\\\\)/;
+const pwdPlaceholderValues = new Set([
+  "null", "undefined", "true", "false",
+  "pass", "password", "passwd", "pwd", "secret",
+  "placeholder", "changeme", "redacted", "none", "example", "sample", "dummy",
+]);
+const pwdUnquotedVarPattern = /^(?:\$[A-Za-z_][A-Za-z0-9_]*|[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+)$/;
+const pwdCallExprPattern = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\([\w$.()]*\)$/;
+const authSchemePrefilter = /bearer|basic/i;
+const authSchemePattern = /\b(Bearer|Basic)[ \t]+([A-Za-z0-9._~+/=-]{12,})(?=$|[\s"'`,;)\]}<>\\])/gi;
+const authPlaceholderPrefix = /^(?:your[_-]|example[_-]|sample[_-]|dummy[_-]|placeholder[_-]|replace[_-]|insert[_-]|test[_-]|fake[_-]|mock[_-]|redacted|xxxx+|token[_-]?here|bearer[_-]?token|my[_-](?:api[_-]?)?token)/i;
+const allAlphaWord = /^[A-Za-z]+$/;
+const alphaWordPhrase = /^(?:[a-z]+|[A-Z]+|[A-Z][a-z]+)(?:[_-](?:[a-z]+|[A-Z]+|[A-Z][a-z]+))+$/;
+const basicB64Pattern = /^[A-Za-z0-9+/_-]+={0,2}$/;
+const URL_CREDENTIAL_PLACEHOLDERS = new Set([
+  "pass", "password", "passwd", "pwd",
+  "placeholder", "changeme", "change_me", "change-me",
+  "redacted", "masked", "hidden", "example", "sample", "dummy", "none", "null", "undefined",
+  "your_password", "your-password", "your_pass", "your-pass",
+  "your_secret", "your-secret", "your_token", "your-token",
+  "my_password", "my-password", "db_password", "db-password",
+]);
+const urlPlaceholderChars = /^[*xX._-]+$/;
+const urlEnvVarPlaceholder = /^(?:\$[A-Za-z_][A-Za-z0-9_]*|%[A-Za-z_][A-Za-z0-9_]*%)$/;
+const EMPTY_RULE_SPANS = Object.freeze([]);
 const personalKinds = new Set(["email", "phone", "account", "payment_card", "private_address", "private_date", "private_person"]);
 const secretKeyPattern = /^(?:password|passwd|api_key|apikey|access_token|refresh_token|client_secret|secret_key|auth_token|db_password|credential|secret|token)$/i;
 const kept = new Set(["model", "id", "type", "role", "name", "namespace", "server_label", "server_name", "call_id", "tool_use_id", "item_id", "signature", "encrypted_content", "thought_signature", "thoughtSignature", "data", "url", "file_id", "previous_response_id", "prompt_cache_key", "media_type", "mime_type", "stop_reason", "finish_reason", "status", "object", "event"]);
@@ -808,46 +841,459 @@ function requestTexts(body, protocol) {
   if (protocol === "search") leaves(body.commands, step(null, "commands"), add);
   return { items, nested };
 }
+function extractPemLineCore(text, lineStart, lineEnd) {
+  if (lineEnd <= lineStart || lineEnd - lineStart > 2048) return { core: "", start: lineStart, end: lineStart };
+  const line = text.slice(lineStart, lineEnd);
+  const lead = pemLinePrefix.exec(line)?.[0].length ?? 0;
+  const trail = pemLineSuffix.exec(line.slice(lead))?.[0].length ?? 0;
+  const start = lineStart + lead;
+  const end = lineEnd - trail;
+  return { core: end > start ? text.slice(start, end) : "", start, end };
+}
+
+function isFullPemBodyLine(core, isOpenVpnStatic) {
+  return isOpenVpnStatic ? openVpnHexLine.test(core) : pemB64FullLine.test(core);
+}
+
+function isShortPemTailLine(core, isOpenVpnStatic, backward) {
+  if (isOpenVpnStatic) {
+    return !backward && openVpnHexTailLine.test(core) && /[0-9]/.test(core) && /[a-fA-F]/.test(core);
+  }
+  if (!pemB64TailLine.test(core)) return false;
+  if (backward) return true;
+  return core.endsWith("=") || (core.length >= 8 && /[0-9+/]/.test(core) && /[A-Za-z]/.test(core));
+}
+
+function scanTruncatedPemForward(text, marker, maxEnd) {
+  const isOpenVpnStatic = marker.family === "openvpn-static";
+  const limit = Math.min(text.length, maxEnd);
+  const pos = marker.end;
+  // Mode 1: single-line escaped newlines inside raw JSON/code string literals ("-----BEGIN ...-----\nMIIE...")
+  const escStep = text.startsWith("\\r\\n", pos) ? 4 : text.startsWith("\\n", pos) ? 2 : 0;
+  if (escStep && pos + escStep < limit) {
+    const nextCh = text[pos + escStep];
+    if (nextCh !== "\"" && nextCh !== "'" && nextCh !== "\r" && nextCh !== "\n") {
+      let cur = pos + escStep;
+      let bodyLines = 0, lastBodyEnd = -1, sawHeader = false, sawBlankAfterHeader = false;
+      while (cur < limit) {
+        let segEnd = cur;
+        let delimLen = 0;
+        while (segEnd < limit) {
+          const ch = text.charCodeAt(segEnd);
+          if (ch === 10 || ch === 13 || ch === 34 || ch === 39) break;
+          if (ch === 92 /* \ */) {
+            if (text.startsWith("\\r\\n", segEnd)) { delimLen = 4; break; }
+            if (text.startsWith("\\n", segEnd)) { delimLen = 2; break; }
+            break;
+          }
+          segEnd++;
+        }
+        const core = text.slice(cur, segEnd).trim();
+        if (!core) {
+          if (bodyLines === 0 && sawHeader && !sawBlankAfterHeader && delimLen) {
+            sawBlankAfterHeader = true;
+            cur = segEnd + delimLen;
+            continue;
+          }
+          break;
+        }
+        if (bodyLines === 0 && pemHeaderLine.test(core)) {
+          sawHeader = true;
+          if (!delimLen) break;
+          cur = segEnd + delimLen;
+          continue;
+        }
+        if (isFullPemBodyLine(core, isOpenVpnStatic)) {
+          bodyLines++;
+          lastBodyEnd = segEnd;
+          if (!delimLen) break;
+          cur = segEnd + delimLen;
+          continue;
+        }
+        if (bodyLines >= 1 && isShortPemTailLine(core, isOpenVpnStatic, false)) {
+          lastBodyEnd = segEnd;
+        }
+        break;
+      }
+      if (bodyLines >= 1 && lastBodyEnd > marker.start) return { start: marker.start, end: lastBodyEnd, kind: "secret" };
+    }
+  }
+  // Mode 2: real lines (plain multiline PEM, comments, blockquotes, concatenated string literals)
+  const nl = text.indexOf("\n", pos);
+  if (nl < 0 || nl >= limit) {
+    const rest = text.slice(pos, limit).trim();
+    if (isFullPemBodyLine(rest, isOpenVpnStatic)) {
+      const startRest = text.indexOf(rest, pos);
+      return { start: marker.start, end: startRest + rest.length, kind: "secret" };
+    }
+    return null;
+  }
+  let cur = nl + 1;
+  let bodyLines = 0, lastBodyEnd = -1, sawHeader = false, sawBlankAfterHeader = false;
+  while (cur < limit) {
+    const nextNl = text.indexOf("\n", cur);
+    const rawEnd = nextNl >= 0 && nextNl < limit ? nextNl : limit;
+    const lineEnd = rawEnd > cur && text.charCodeAt(rawEnd - 1) === 13 ? rawEnd - 1 : rawEnd;
+    const { core, end: coreEnd } = extractPemLineCore(text, cur, lineEnd);
+    if (!core) {
+      if (bodyLines === 0 && sawHeader && !sawBlankAfterHeader && nextNl >= 0) {
+        sawBlankAfterHeader = true;
+        cur = nextNl + 1;
+        continue;
+      }
+      break;
+    }
+    if (bodyLines === 0 && pemHeaderLine.test(core)) {
+      sawHeader = true;
+      if (nextNl < 0) break;
+      cur = nextNl + 1;
+      continue;
+    }
+    if (isFullPemBodyLine(core, isOpenVpnStatic)) {
+      bodyLines++;
+      lastBodyEnd = coreEnd;
+      if (nextNl < 0) break;
+      cur = nextNl + 1;
+      continue;
+    }
+    if (bodyLines >= 1 && isShortPemTailLine(core, isOpenVpnStatic, false)) {
+      lastBodyEnd = coreEnd;
+    }
+    break;
+  }
+  return bodyLines >= 1 && lastBodyEnd > marker.start ? { start: marker.start, end: lastBodyEnd, kind: "secret" } : null;
+}
+
+function scanTruncatedPemBackward(text, marker, minStart) {
+  const isOpenVpnStatic = marker.family === "openvpn-static";
+  const floor = Math.max(0, minStart);
+  const pos = marker.start;
+  // Mode 1: single-line escaped newlines inside raw JSON/code string literals ("...\nMIIE...\n-----END ...-----")
+  const escStep = pos >= floor + 4 && text.slice(pos - 4, pos) === "\\r\\n" ? 4
+    : pos >= floor + 2 && text.slice(pos - 2, pos) === "\\n" ? 2 : 0;
+  if (escStep) {
+    let cur = pos - escStep;
+    let bodyLines = 0, earliestStart = -1, sawShortTail = false;
+    while (cur > floor) {
+      let segStart = cur;
+      let prevDelim = 0;
+      while (segStart > floor) {
+        const ch = text.charCodeAt(segStart - 1);
+        if (ch === 10 || ch === 13 || ch === 34 || ch === 39) break;
+        if (ch === 110 /* n */ && segStart - 2 >= floor && text.charCodeAt(segStart - 2) === 92 /* \ */) {
+          prevDelim = segStart - 4 >= floor && text.slice(segStart - 4, segStart) === "\\r\\n" ? 4 : 2;
+          break;
+        }
+        segStart--;
+      }
+      const rawSeg = text.slice(segStart, cur);
+      const leadWs = rawSeg.length - rawSeg.trimStart().length;
+      const core = rawSeg.trim();
+      if (!core) break;
+      if (isFullPemBodyLine(core, isOpenVpnStatic)) {
+        bodyLines++;
+        earliestStart = segStart + leadWs;
+        if (!prevDelim) break;
+        cur = segStart - prevDelim;
+        continue;
+      }
+      if (bodyLines === 0 && !sawShortTail && isShortPemTailLine(core, isOpenVpnStatic, true)) {
+        sawShortTail = true;
+        earliestStart = segStart + leadWs;
+        if (!prevDelim) break;
+        cur = segStart - prevDelim;
+        continue;
+      }
+      if (bodyLines >= 1 && pemHeaderLine.test(core)) {
+        earliestStart = segStart + leadWs;
+        if (!prevDelim) break;
+        cur = segStart - prevDelim;
+        continue;
+      }
+      break;
+    }
+    if (bodyLines >= 1 && earliestStart >= floor) return { start: earliestStart, end: marker.end, kind: "secret" };
+  }
+  // Mode 2: real lines
+  const curLineStart = text.lastIndexOf("\n", pos - 1);
+  if (curLineStart < floor) return null;
+  let lineEndIdx = curLineStart;
+  let bodyLines = 0, earliestStart = -1, sawShortTail = false, sawBlankAfterBody = false;
+  while (lineEndIdx > floor) {
+    const prevNl = text.lastIndexOf("\n", lineEndIdx - 1);
+    const lineStart = prevNl >= floor ? prevNl + 1 : floor;
+    const lineEnd = lineEndIdx > lineStart && text.charCodeAt(lineEndIdx - 1) === 13 ? lineEndIdx - 1 : lineEndIdx;
+    const { core, start: coreStart } = extractPemLineCore(text, lineStart, lineEnd);
+    if (!core) {
+      if (bodyLines >= 1 && !sawBlankAfterBody && prevNl >= floor) {
+        sawBlankAfterBody = true;
+        lineEndIdx = prevNl;
+        continue;
+      }
+      break;
+    }
+    if (!sawBlankAfterBody && isFullPemBodyLine(core, isOpenVpnStatic)) {
+      bodyLines++;
+      earliestStart = coreStart;
+      if (prevNl < floor) break;
+      lineEndIdx = prevNl;
+      continue;
+    }
+    if (bodyLines === 0 && !sawShortTail && isShortPemTailLine(core, isOpenVpnStatic, true)) {
+      sawShortTail = true;
+      earliestStart = coreStart;
+      if (prevNl < floor) break;
+      lineEndIdx = prevNl;
+      continue;
+    }
+    if (bodyLines >= 1 && pemHeaderLine.test(core)) {
+      earliestStart = coreStart;
+      sawBlankAfterBody = false;
+      if (prevNl < floor) break;
+      lineEndIdx = prevNl;
+      continue;
+    }
+    break;
+  }
+  return bodyLines >= 1 && earliestStart >= floor ? { start: earliestStart, end: marker.end, kind: "secret" } : null;
+}
+
+function findPrivateKeySpans(text, spans) {
+  const markers = [];
+  let pos = 0;
+  while (pos < text.length) {
+    const idx = text.indexOf("----", pos);
+    if (idx < 0) break;
+    pemMarkerSticky.lastIndex = idx;
+    const m = pemMarkerSticky.exec(text);
+    if (m) {
+      const isSsh = Boolean(m[3]);
+      const kind = (m[1] || m[3]) === "BEGIN" ? "begin" : "end";
+      const label = m[2] || m[4];
+      const family = isSsh ? "ssh" : label === "OpenVPN Static key V1" ? "openvpn-static" : label.startsWith("OpenVPN ") ? "openvpn" : "pem";
+      markers.push({ kind, family, label, start: idx, end: pemMarkerSticky.lastIndex });
+      pos = pemMarkerSticky.lastIndex;
+    } else {
+      pos = idx + 4;
+    }
+  }
+  if (!markers.length) return;
+  const paired = [];
+  const unpairedBegins = [];
+  const unpairedEnds = [];
+  for (const marker of markers) {
+    if (marker.kind === "begin") {
+      unpairedBegins.push(marker);
+    } else {
+      let matchIdx = -1;
+      for (let i = unpairedBegins.length - 1; i >= 0; i--) {
+        if (unpairedBegins[i].family === marker.family && unpairedBegins[i].label === marker.label) {
+          matchIdx = i;
+          break;
+        }
+      }
+      if (matchIdx >= 0) {
+        const begin = unpairedBegins.splice(matchIdx, 1)[0];
+        paired.push({ start: begin.start, end: marker.end, kind: "secret" });
+      } else {
+        unpairedEnds.push(marker);
+      }
+    }
+  }
+  paired.sort((a, b) => a.start - b.start || b.end - a.end);
+  const mergedPaired = [];
+  for (const s of paired) {
+    const prev = mergedPaired.at(-1);
+    if (prev && s.start <= prev.end) {
+      if (s.end > prev.end) prev.end = s.end;
+    } else {
+      mergedPaired.push(s);
+    }
+  }
+  for (const s of mergedPaired) spans.push(s);
+  let pIdx = 0;
+  for (const begin of unpairedBegins) {
+    while (pIdx < mergedPaired.length && mergedPaired[pIdx].end <= begin.start) pIdx++;
+    if (pIdx < mergedPaired.length && begin.start >= mergedPaired[pIdx].start) continue;
+    const maxEnd = pIdx < mergedPaired.length ? mergedPaired[pIdx].start : text.length;
+    const truncated = scanTruncatedPemForward(text, begin, maxEnd);
+    if (truncated) spans.push(truncated);
+  }
+  pIdx = 0;
+  for (const endMarker of unpairedEnds) {
+    while (pIdx < mergedPaired.length && mergedPaired[pIdx].end <= endMarker.start) pIdx++;
+    if (pIdx < mergedPaired.length && endMarker.start >= mergedPaired[pIdx].start) continue;
+    const minStart = pIdx > 0 ? mergedPaired[pIdx - 1].end : 0;
+    const truncated = scanTruncatedPemBackward(text, endMarker, minStart);
+    if (truncated) spans.push(truncated);
+  }
+}
+
+function isLikelyBearerToken(tok) {
+  if (tok.length < 16 || tok.includes("...")) return false;
+  if (allAlphaWord.test(tok) || uuidSpan.test(tok) || authPlaceholderPrefix.test(tok) || alphaWordPhrase.test(tok)) return false;
+  if (!/[A-Za-z0-9]/.test(tok) || urlPlaceholderChars.test(tok)) return false;
+  if (tok.includes("/") && !/[0-9A-Z+=]/.test(tok)) return false;
+  return true;
+}
+
+function isLikelyBasicToken(tok, text, matchIndex) {
+  if (tok.length < 12 || tok.length % 4 === 1 || !basicB64Pattern.test(tok)) return false;
+  if (tok.includes("...") || uuidSpan.test(tok) || authPlaceholderPrefix.test(tok)) return false;
+  const norm = tok.includes("-") || tok.includes("_") ? tok.replace(/-/g, "+").replace(/_/g, "/") : tok;
+  const decoded = Buffer.from(norm, "base64");
+  if (decoded.length >= 4) {
+    const colon = decoded.indexOf(0x3a);
+    if (colon >= 0 && colon < decoded.length - 1) {
+      let printable = true;
+      for (let i = 0; i < decoded.length; i++) {
+        const b = decoded[i];
+        if (b < 0x20 || b === 0x7f) { printable = false; break; }
+      }
+      if (printable && !decoded.toString("utf8").includes("\uFFFD")) {
+        const stripped = norm.replace(/=+$/, "");
+        const reencoded = decoded.toString("base64").replace(/=+$/, "");
+        if (stripped === reencoded) return true;
+      }
+    }
+  }
+  if (allAlphaWord.test(tok) || alphaWordPhrase.test(tok) || !/[0-9+/=]/.test(tok)) return false;
+  const lineStart = text.lastIndexOf("\n", matchIndex - 1) + 1;
+  const ctx = text.slice(Math.max(lineStart, matchIndex - 48), matchIndex);
+  return /authorization/i.test(ctx);
+}
+
+function findAuthSchemeSpans(text, spans) {
+  authSchemePattern.lastIndex = 0;
+  let match;
+  while ((match = authSchemePattern.exec(text))) {
+    const scheme = match[1];
+    const tok = match[2];
+    const isBearer = (scheme.charCodeAt(1) | 32) === 101;
+    const ok = isBearer ? isLikelyBearerToken(tok) : isLikelyBasicToken(tok, text, match.index);
+    if (!ok) continue;
+    const end = match.index + match[0].length;
+    spans.push({ start: end - tok.length, end, kind: "secret" });
+  }
+}
+
+function findUrlCredentialSpans(text, spans) {
+  let urlAtSet = null;
+  let pos = 0;
+  const len = text.length;
+  while (pos < len) {
+    const sep = text.indexOf("://", pos);
+    if (sep < 0) break;
+    pos = sep + 3;
+    let schemeStart = sep;
+    while (schemeStart > 0 && sep - schemeStart < 32) {
+      const c = text.charCodeAt(schemeStart - 1);
+      if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c === 43 || c === 45 || c === 46) {
+        schemeStart--;
+      } else break;
+    }
+    if (sep - schemeStart < 2) continue;
+    const first = text.charCodeAt(schemeStart);
+    if (!((first >= 65 && first <= 90) || (first >= 97 && first <= 122))) continue;
+    if (schemeStart > 0) {
+      const prev = text.charCodeAt(schemeStart - 1);
+      if ((prev >= 65 && prev <= 90) || (prev >= 97 && prev <= 122) || (prev >= 48 && prev <= 57) || prev === 95) continue;
+    }
+    const authStart = sep + 3;
+    let i = authStart;
+    let atPos = -1;
+    while (i < len) {
+      const c = text.charCodeAt(i);
+      if (c <= 32 || c === 47 || c === 63 || c === 35 || c === 34 || c === 39 || c === 96
+        || c === 60 || c === 62 || c === 123 || c === 125 || c === 40 || c === 41 || c === 44 || c === 59 || c === 92) {
+        break;
+      }
+      if ((c === 91 || c === 93) && atPos < 0) break;
+      if (c === 64 /* @ */) atPos = i;
+      i++;
+    }
+    pos = i;
+    if (atPos < 0 || atPos >= i - 1) continue;
+    const hostFirst = text.charCodeAt(atPos + 1);
+    const validHostStart = (hostFirst >= 65 && hostFirst <= 90) || (hostFirst >= 97 && hostFirst <= 122)
+      || (hostFirst >= 48 && hostFirst <= 57) || hostFirst === 91;
+    if (!validHostStart) continue;
+    (urlAtSet ??= new Set()).add(atPos);
+    const colonPos = text.indexOf(":", authStart);
+    if (colonPos < 0 || colonPos >= atPos) continue;
+    const passStart = colonPos + 1;
+    const passEnd = atPos;
+    if (passEnd - passStart < 3) continue;
+    const pass = text.slice(passStart, passEnd);
+    if (urlPlaceholderChars.test(pass) || urlEnvVarPlaceholder.test(pass)) continue;
+    if (URL_CREDENTIAL_PLACEHOLDERS.has(pass.toLowerCase())) continue;
+    spans.push({ start: passStart, end: passEnd, kind: "secret" });
+  }
+  return urlAtSet;
+}
+
 function ruleSpans(text, personal) {
   const spans = [];
   let match;
-  if (text.length >= 19) {
+  if (text.length >= 19 && (text.includes("_") || text.includes("-") || text.includes("AIza") || text.includes("AKIA"))) {
     tokenSecretPattern.lastIndex = 0;
     while ((match = tokenSecretPattern.exec(text))) spans.push({ start: match.index, end: match.index + match[0].length, kind: "secret" });
   }
-  if (text.includes("PRIVATE KEY")) {
-    privateKeyPattern.lastIndex = 0;
-    while ((match = privateKeyPattern.exec(text))) spans.push({ start: match.index, end: match.index + match[0].length, kind: "secret" });
+  if (text.includes("----") && (text.includes("PRIVATE KEY") || text.includes("OpenVPN "))) {
+    findPrivateKeySpans(text, spans);
   }
-  if (text.length >= 8 && (text.includes(":") || text.includes("="))) {
+  if (text.length >= 8 && (text.includes(":") || text.includes("=")) && secretFieldPrefilter.test(text)) {
     secretField.lastIndex = 0;
     while ((match = secretField.exec(text))) {
       const raw = match.indices[1] || match.indices[2] || match.indices[3] || match.indices[4];
       if (raw[0] === raw[1]) continue;
       let [start, end] = raw;
-      if (match.indices[4]) {
-      // Trim trailing unmatched closing parentheses from call wrappers like fn(password=secret).
-      let depth = 0;
-      for (let i = start; i < end; i++) {
-        if (text[i] === "(") depth++;
-        else if (text[i] === ")") depth--;
+      const isUnquoted = Boolean(match.indices[4]);
+      if (isUnquoted) {
+        // Trim trailing unmatched closing parentheses from call wrappers like fn(password=secret).
+        let depth = 0;
+        for (let i = start; i < end; i++) {
+          if (text[i] === "(") depth++;
+          else if (text[i] === ")") depth--;
+        }
+        while (depth < 0 && end > start && text[end - 1] === ")") { end--;depth++; }
+        if (end === start) continue;
+        const expression = text.slice(start, end);
+        // An empty unquoted value followed by another assignment belongs to the
+        // next field. Restart there so its own secret field is still checked.
+        if (/\s/.test(text[start - 1] || "") && /^[A-Za-z_][\w.-]*=(?=\S)/.test(expression)) {
+          secretField.lastIndex = start;continue;
+        }
+        if (hasSourceCallExpression(text, match.index, [start, end])) continue;
       }
-      while (depth < 0 && end > start && text[end - 1] === ")") { end--;depth++; }
-      if (end === start) continue;
-      const expression = text.slice(start, end);
-      // An empty unquoted value followed by another assignment belongs to the
-      // next field. Restart there so its own secret field is still checked.
-      if (/\s/.test(text[start - 1] || "") && /^[A-Za-z_][\w.-]*=(?=\S)/.test(expression)) {
-        secretField.lastIndex = start;continue;
+      if (text.charCodeAt(start) === 123 && (wholeTokenPattern.test(text.slice(start, end))
+        || (isUnquoted && end - start === 31 && wholeTokenPattern.test(text.slice(start, start + 33))))) continue;
+      const isPwdKey = ((text.charCodeAt(match.index) | 32) === 112)
+        && ((text.charCodeAt(match.index + 1) | 32) === 119)
+        && ((text.charCodeAt(match.index + 2) | 32) === 100);
+      if (isPwdKey) {
+        if (end - start < 4) continue;
+        const val = text.slice(start, end);
+        if (pwdPathPattern.test(val) || val.includes("${") || val.includes("{{")
+          || (val.startsWith("<") && val.endsWith(">")) || urlPlaceholderChars.test(val)
+          || pwdPlaceholderValues.has(val.toLowerCase())) continue;
+        if (isUnquoted && (pwdUnquotedVarPattern.test(val) || pwdCallExprPattern.test(val))) continue;
       }
-      if (hasSourceCallExpression(text, match.index, [start, end])) continue;
-    }
-    spans.push({ start, end, kind: "secret" });
+      spans.push({ start, end, kind: "secret" });
     }
   }
-  if (personal && text.includes("@")) {
+  if (text.length >= 18 && (text.includes(" ") || text.includes("\t")) && authSchemePrefilter.test(text)) {
+    findAuthSchemeSpans(text, spans);
+  }
+  const hasAt = (personal || text.length >= 10) && text.includes("@");
+  let urlAtSet = null;
+  if (hasAt && text.length >= 10 && text.includes("://")) {
+    urlAtSet = findUrlCredentialSpans(text, spans);
+  }
+  if (personal && hasAt) {
     emailPattern.lastIndex = 0;
     while ((match = emailPattern.exec(text))) {
+      if (urlAtSet && urlAtSet.has(match.index + match[0].indexOf("@"))) continue;
       if (!exampleEmailPattern.test(match[0])) spans.push({ start: match.index, end: match.index + match[0].length, kind: "email" });
     }
   }
@@ -874,11 +1320,12 @@ export function createPrivacyRuleCache({ maxBytes = 1024 * 1024, maxEntries = 20
       const entry = entries.get(key);
       if (entry !== undefined) {
         entries.delete(key);entries.set(key, entry);hits++;
-        return entry.spans.length ? entry.spans.map(span => ({ ...span })) : [];
+        return entry.spans;
       }
       scans++;const spans = ruleSpans(text, personal), cost = spans.length ? Buffer.byteLength(JSON.stringify(spans)) + 128 : 130;
       if (cost <= maxBytes) {
-        entries.set(key, { spans: spans.length ? spans.map(span => ({ ...span })) : [], cost });bytes += cost;
+        const cached = spans.length ? Object.freeze(spans.map(span => Object.freeze({ ...span }))) : EMPTY_RULE_SPANS;
+        entries.set(key, { spans: cached, cost });bytes += cost;
         while (entries.size > maxEntries || bytes > maxBytes) { const oldest = entries.keys().next().value;bytes -= entries.get(oldest).cost;entries.delete(oldest); }
       }
       return spans;
@@ -1046,10 +1493,24 @@ function trimSpanToValue(text, origStart, origEnd, kind) {
   return end > start ? { start, end } : { start: origStart, end: origEnd };
 }
 
+function isSortedDisjointSpans(spans) {
+  for (let i = 1; i < spans.length; i++) {
+    if (spans[i].start < spans[i - 1].end) return false;
+  }
+  return true;
+}
+
 export function collectPrivacyTextSpans(text, modelSpans, { personal = false, rules = ruleSpans, forceSecret = false, valueOnly = false, cursorTokenField = false } = {}) {
-  const spans = rules(text, personal);
+  const ruleFound = rules(text, personal);
+  const hasModelSpans = Boolean(modelSpans && modelSpans.length);
+  if (!forceSecret && !hasModelSpans) {
+    if (!ruleFound.length) return [];
+    if (ruleFound.length === 1 || isSortedDisjointSpans(ruleFound)) return ruleFound;
+  }
+  const spans = [];
+  for (let i = 0; i < ruleFound.length; i++) spans.push(ruleFound[i]);
   if (forceSecret && text) spans.push({ start: 0, end: text.length, kind: "secret" });
-  if (modelSpans && modelSpans.length) {
+  if (hasModelSpans) {
     const preconverted = modelSpans[PRIVACY_UTF16_SPANS];
     if (preconverted) {
       for (const span of preconverted) {

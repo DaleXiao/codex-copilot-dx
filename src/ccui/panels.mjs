@@ -8,6 +8,7 @@ const lifetimeMs = 30 * 60_000;
 const maxPanels = 64;
 export const CCUI_MAX_KEYS = 64;
 export const CCUI_MAX_TOTAL_UPDATES = 2048;
+export const CCUI_MAX_WAITERS_PER_PANEL = 16;
 const maxTotalUpdates = CCUI_MAX_TOTAL_UPDATES;
 export const CCUI_VALUE_LIMIT = 1e12;
 export const CCUI_LABEL_LIMIT = 100;
@@ -220,6 +221,33 @@ function applyNormalizedState(panel, value, bump = true) {
 
 function changedState(panel, value, bump = true) {
   return applyNormalizedState(panel, normalizePanelState(panel, value), bump);
+}
+
+const isScalarMetricValue = value => typeof value === "boolean" || numeric(value) || typeof value === "string";
+
+function syncUiMetricLiterals(nodes, prevNodes, candidate, prevState, explicitStateSet) {
+  let changed = false;
+  const interactive = interactiveUiKeys(nodes);
+  const visit = list => {
+    if (!Array.isArray(list)) return;
+    for (const node of list) {
+      if (node?.type === "metric" && isCcuiStateKey(node.key)
+        && !interactive.has(node.key)
+        && !explicitStateSet.has(node.key)
+        && isScalarMetricValue(node.value)) {
+        const prevNode = findCcuiNodeById(prevNodes, node.id);
+        const unchangedLiteral = Boolean(prevNode?.type === "metric" && prevNode.key === node.key && Object.is(prevNode.value, node.value));
+        if (!unchangedLiteral) {
+          const updated = changedState(candidate, { [node.key]: node.value }, false);
+          const prevHad = Boolean(prevState && Object.hasOwn(prevState, node.key));
+          if (updated || !prevHad || !ccuiStateValueEqual(prevState[node.key], candidate.state[node.key])) changed = true;
+        }
+      }
+      if (Array.isArray(node?.children)) visit(node.children);
+    }
+  };
+  visit(nodes);
+  return changed;
 }
 
 function findCcuiNodeById(nodes, id) {
@@ -557,10 +585,30 @@ export function createCcuiPanels(now = Date.now, options = {}) {
       const restored = Object.fromEntries(Object.entries(base.state || {}).map(([k, v]) => [k, cloneCcuiStateValue(v)]));
       if (panel.state && base.stateKeys) {
         for (const [k, v] of Object.entries(panel.state)) {
-          if (base.stateKeys.has(k)) restored[k] = cloneCcuiStateValue(v);
+          if (!base.stateKeys.has(k)) continue;
+          if (Array.isArray(base.ui)) {
+            try {
+              const valid = validateCcuiState({ [k]: v });
+              const normalized = normalizeCcuiState(base.ui, valid);
+              const checked = reconcileCcuiChoiceState(base.ui, normalized, { reconcileAbsent: false });
+              if (checked[k] === normalized[k]) restored[k] = normalized[k];
+            } catch { /* ignore JSX-only or invalid values when restoring JSON UI baseline */ }
+          } else {
+            try {
+              const valid = validateCcuiState({ [k]: v }, null, { allowLists: true });
+              const normalized = base.program?.ranges?.length ? normalizeCcuiRanges(base.program.ranges, valid) : valid;
+              restored[k] = cloneCcuiStateValue(normalized[k]);
+            } catch { /* ignore values incompatible with baseline JSX ranges */ }
+          }
         }
       }
-      panel.state = restored;
+      if (Array.isArray(base.ui)) {
+        const finalRestored = normalizeCcuiState(base.ui, reconcileCcuiChoiceState(base.ui, restored));
+        for (const k of Object.keys(finalRestored)) panel.stateKeys?.add(k);
+        panel.state = finalRestored;
+      } else {
+        panel.state = restored;
+      }
       if (panel.revision > base.revision) {
         panel.revision += 1;
         if (panel.program) panel.programRevision = panel.revision;
@@ -703,8 +751,7 @@ export function createCcuiPanels(now = Date.now, options = {}) {
         if (!pruned) { prune(); pruned = true; }
         const currentTime = now();
         const existing = pendingOpenCalls.get(callId);
-        if (existing && existing.expires > currentTime && existing.claimedPanelJob !== null
-          && (existing.sourceScope !== reqSource || existing.sessionId !== reqSession)) {
+        if (existing && existing.expires > currentTime && existing.claimedPanelJob !== null) {
           continue;
         }
         if (existing) pendingOpenCalls.delete(callId);
@@ -759,6 +806,11 @@ export function createCcuiPanels(now = Date.now, options = {}) {
         };
         const timer = setTimeout(done, timeout);
         timer.unref?.();
+        while (panel.waiters.size >= CCUI_MAX_WAITERS_PER_PANEL) {
+          const oldest = panel.waiters.values().next().value;
+          if (!oldest) break;
+          oldest();
+        }
         panel.waiters.add(done);
         signal?.addEventListener?.("abort", done, { once: true });
       });
@@ -1053,8 +1105,11 @@ export function createCcuiPanels(now = Date.now, options = {}) {
               const explicitStateKeys = raw.state && typeof raw.state === "object" && !Array.isArray(raw.state)
                 ? Object.keys(raw.state)
                 : [];
+              const explicitStateSet = new Set(explicitStateKeys);
               if (raw.ui !== undefined) {
                 const validated = validateCcuiUi(raw.ui);
+                const prevUi = Array.isArray(candidate.ui) ? candidate.ui : null;
+                const prevState = candidate.state;
                 if (candidate.program) {
                   const scalarState = Object.fromEntries(
                     Object.entries(candidate.state || {}).filter(([k, v]) => isCcuiStateKey(k)
@@ -1097,6 +1152,16 @@ export function createCcuiPanels(now = Date.now, options = {}) {
                 }
                 if (switchedFromProgram || JSON.stringify(candidate.ui) !== JSON.stringify(validated.nodes)) {
                   if (mergeUi(candidate, validated, { preferredKeys: explicitStateKeys, reconcileAbsent: raw.state === undefined })) stateChanged = true;
+                  if (syncUiMetricLiterals(validated.nodes, prevUi, candidate, prevState, explicitStateSet)) {
+                    stateChanged = true;
+                    if (raw.state === undefined) {
+                      const reconciled = reconcileCcuiChoiceState(validated.nodes, candidate.state || {});
+                      if (stateChangedFrom(candidate.state, reconciled)) {
+                        for (const name of Object.keys(reconciled)) candidate.stateKeys.add(name);
+                        candidate.state = reconciled;
+                      }
+                    }
+                  }
                   uiChanged = true;
                 }
               }
@@ -1109,11 +1174,21 @@ export function createCcuiPanels(now = Date.now, options = {}) {
                 if (raw.patch?.set && Object.hasOwn(raw.patch.set, "value")) {
                   const patchedNode = findCcuiNodeById(validated.nodes, raw.patch.id);
                   if (patchedNode?.type === "metric" && isCcuiStateKey(patchedNode.key)
+                    && !explicitStateSet.has(patchedNode.key)
                     && !hasInteractiveUiKey(validated.nodes, patchedNode.key)
-                    && (typeof patchedNode.value === "boolean" || numeric(patchedNode.value) || typeof patchedNode.value === "string")) {
+                    && isScalarMetricValue(patchedNode.value)) {
                     const changed = changedState(candidate, { [patchedNode.key]: patchedNode.value }, false);
                     const prevHad = Boolean(prevState && Object.hasOwn(prevState, patchedNode.key));
-                    if (changed || !prevHad || !ccuiStateValueEqual(prevState[patchedNode.key], candidate.state[patchedNode.key])) stateChanged = true;
+                    if (changed || !prevHad || !ccuiStateValueEqual(prevState[patchedNode.key], candidate.state[patchedNode.key])) {
+                      stateChanged = true;
+                      if (raw.state === undefined) {
+                        const reconciled = reconcileCcuiChoiceState(validated.nodes, candidate.state || {});
+                        if (stateChangedFrom(candidate.state, reconciled)) {
+                          for (const name of Object.keys(reconciled)) candidate.stateKeys.add(name);
+                          candidate.state = reconciled;
+                        }
+                      }
+                    }
                   }
                 }
               }
@@ -1240,7 +1315,13 @@ export function createCcuiPanels(now = Date.now, options = {}) {
           for (const panel of claimed.values()) {
             if (panel.owner === owner) panel.owner = null;
             if (panel.status !== "live") continue;
-            if (status === "retry") continue;
+            if (status === "retry") {
+              if (panel.jsxFenceActive) {
+                rollbackJsxFence(panel);
+                notifyWaiters(panel);
+              }
+              continue;
+            }
             panel.jsxFenceActive = false;
             panel.jsxBaseline = null;
             if (status === "live") {

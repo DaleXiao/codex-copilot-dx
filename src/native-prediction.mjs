@@ -14,6 +14,7 @@ import { formatPredictionEnvironment } from "./native-prediction-state.mjs";
 import { servicePreferences, userSettingsPath, writeServicePreference } from "./user-settings.mjs";
 import { predictionDisplayPreference, writePredictionDisplayPreference } from "./prediction-preference.mjs";
 import { atomicWriteFileSync } from "./atomic-file.mjs";
+import { CODEX_BUNDLE_ID, isAllowedCodexAppPath } from "./codex-macos-app.mjs";
 
 function hasAnyCredentialFile(directory) {
   for (const name of ["bridge.key", "bridge.pem", "ca.pem"]) {
@@ -87,7 +88,7 @@ async function runPredictionCommandUnlocked({ action = "status", env = process.e
     output(`Native prediction preference: ${settings.enabled ? "on" : "off"} (new integrations: on)`);
     if (settings.enabled && !servicePreferences(opts).prediction_enabled) output("Prediction configuration adaptation: paused by the WebUI preference; trust and route are retained.");
     output("Uses the conversation's model.");
-    if (settings.enabled && !predictionAppMatches(settings.app)) output("Codex App changed; bridge startup will recheck compatibility. Unsupported changes still require explicit setup.");
+    if (settings.enabled && !predictionAppMatches(settings.app, { platform })) output("Codex App changed; bridge startup will recheck compatibility. Unsupported changes still require explicit setup.");
     if (settings.enabled && ["darwin", "win32"].includes(platform)) {
       try {
         const paths = predictionPaths({ ...opts, app: settings.app });
@@ -313,6 +314,43 @@ async function runPredictionCommandUnlocked({ action = "status", env = process.e
   return committed;
 }
 
+function isSamePredictionApp(current, saved, { platform, home, applicationsRoot }) {
+  if (!current?.app) return false;
+  if (current.app === saved?.app) return platform !== "win32" || current.profile === saved?.profile;
+  if (platform === "win32") return Boolean(current.family && current.family === saved?.family && current.profile === saved?.profile);
+  // On macOS, verified com.openai.codex bundles (e.g. ChatGPT.app <-> Codex.app
+  // or /Applications <-> ~/Applications) share the same Chromium profile store.
+  const locationOpts = { home, ...(applicationsRoot ? { applicationsRoot } : {}) };
+  return current.bundleId === CODEX_BUNDLE_ID
+    && (!saved?.bundleId || saved.bundleId === CODEX_BUNDLE_ID)
+    && isAllowedCodexAppPath(current.app, { ...locationOpts, verified: true })
+    && isAllowedCodexAppPath(saved?.app, { ...locationOpts, verified: saved?.bundleId === CODEX_BUNDLE_ID });
+}
+
+async function recheckPredictionApp({ settings, opts, platform, resolveApp, warning, expectedApp = null }) {
+  if (predictionAppMatches(settings.app, { platform }) && (!expectedApp || settings.app?.app === expectedApp)) {
+    return { changed: false, app: settings.app };
+  }
+  const current = await (resolveApp || installedPredictionApp)({ ...opts,
+    ...(platform === "win32" && settings.app?.profile ? { preferredProfile: settings.app.profile } : {}) });
+  if (!isSamePredictionApp(current, settings.app, { platform, home: opts.home, applicationsRoot: opts.applicationsRoot })) {
+    throw new Error("Codex App identity/profile changed; run ccdx app codex prediction setup after quitting it to recheck compatibility");
+  }
+  const nextPaths = predictionPaths({ ...opts, app: current });
+  if (settings.store && (settings.store !== nextPaths.store || !fs.existsSync(nextPaths.store))) {
+    throw new Error("Prediction profile trust is unavailable; run ccdx app codex prediction setup after quitting Codex");
+  }
+  const settingsFile = predictionPaths(opts).settings;
+  await withFileLock(`${settingsFile}.lock`, () => {
+    const latest = readPredictionSettings(opts);
+    if (JSON.stringify(latest) !== JSON.stringify(settings)) throw new Error("Prediction setup changed during App compatibility recheck");
+    writePredictionSettings({ ...latest, app: current }, opts);
+  }, { timeoutMs: 2000 });
+  settings.app = current;
+  warning("Codex App compatibility rechecked; prediction port and trust were preserved");
+  return { changed: true, app: current };
+}
+
 export async function startNativePrediction({ env = process.env, platform = process.platform,
   warning = () => {}, state, ...options } = {}) {
   const opts = { ...options, env, platform };
@@ -339,21 +377,8 @@ export async function startNativePrediction({ env = process.env, platform = proc
     throw new Error("Saved prediction bridge port is invalid; no route was replaced");
   }
   if (options.expectedPort !== undefined && settings.bridgePort !== options.expectedPort) throw new Error("Prediction route changed; automatic recovery was skipped");
-  if (!predictionAppMatches(settings.app)) {
-    const current = await (options.resolveApp || installedPredictionApp)({ ...opts,
-      ...(platform === "win32" && settings.app?.profile ? { preferredProfile: settings.app.profile } : {}) });
-    const sameApp = current.app === settings.app?.app || platform === "win32" && current.family && current.family === settings.app?.family;
-    if (!sameApp || (platform === "win32" && current.profile !== settings.app?.profile)) {
-      throw new Error("Codex App identity/profile changed; run ccdx app codex prediction setup after quitting it to recheck compatibility");
-    }
-    const settingsFile = predictionPaths(opts).settings;
-    await withFileLock(`${settingsFile}.lock`, () => {
-      const latest = readPredictionSettings(opts);
-      if (JSON.stringify(latest) !== JSON.stringify(settings)) throw new Error("Prediction setup changed during App compatibility recheck");
-      writePredictionSettings({ ...latest, app: current }, opts);
-    }, { timeoutMs: 2000 });
-    settings.app = current;
-    warning("Codex App compatibility rechecked; prediction port and trust were preserved");
+  if (!predictionAppMatches(settings.app, { platform })) {
+    await recheckPredictionApp({ settings, opts, platform, resolveApp: options.resolveApp, warning });
   }
   const paths = predictionPaths({ ...opts, app: settings.app });
   if (settings.store !== paths.store || !fs.existsSync(paths.store)) throw new Error("Prediction profile trust is unavailable; run ccdx app codex prediction setup after quitting Codex");
@@ -436,7 +461,8 @@ export async function startNativePrediction({ env = process.env, platform = proc
           || (current.bridgePort !== undefined && current.bridgePort !== transport.port)) {
           throw new Error("Prediction setup changed during startup; no saved route was replaced");
         }
-        writePredictionSettings({ ...current, bridgePort: transport.port }, opts);
+        settings = { ...current, bridgePort: transport.port };
+        writePredictionSettings(settings, opts);
       }, { timeoutMs: 2000 });
     }
   } catch (error) {
@@ -449,12 +475,23 @@ export async function startNativePrediction({ env = process.env, platform = proc
   state?.running(windowsNetwork ? { source: "system", type: "auto", bypass_rules: null, proxy_credentials: false } : networkRouteSnapshot(networkRoute));
   let routeProcessId = null;
   return {
-    app: settings.app.app,
+    get app() { return settings.app.app; },
+    get executable() { return settings.app.executable; },
     ...(platform === "win32" ? { profile: paths.profile } : {}),
     pacUrl: transport.pacUrl,
     enabled() { return enabled; },
     setActive(value) { enabled = value === true && readPredictionSettings(opts).enabled;return enabled; },
-    appCurrent() { return predictionAppMatches(settings.app); },
+    appCurrent() { return predictionAppMatches(settings.app, { platform }); },
+    async refreshApp({ expectedApp = null } = {}) {
+      const baseline = readPredictionSettings(opts);
+      if (!baseline.enabled || baseline.certificateHash !== settings.certificateHash || baseline.store !== settings.store
+        || (baseline.bridgePort !== undefined && baseline.bridgePort !== transport.port)) {
+        throw new Error("Prediction setup changed; automatic App refresh was skipped");
+      }
+      const result = await recheckPredictionApp({ settings: baseline, opts, platform, resolveApp: options.resolveApp, warning, expectedApp });
+      settings = baseline;
+      return result;
+    },
     inspectEnvironment() {
       const next = inspectPredictionEnvironment(environmentOptions(opts));
       return { changed: next.networkKey !== environment.networkKey, requiresServiceRestart: next.trustKey !== environment.trustKey, next };
@@ -464,7 +501,7 @@ export async function startNativePrediction({ env = process.env, platform = proc
     async inspectRoute() {
       const inspect = options.inspectAppProcesses || (platform === "win32" ? windowsPredictionAppProcesses
         : (await import("./launcher.mjs")).macPredictionAppProcesses);
-      const rows = inspect(settings.app.app, opts);
+      const rows = inspect(settings.app.app, { ...opts, executable: settings.app.executable });
       routeProcessId = rows.length === 1 && rows[0].readable ? rows[0].pid : null;
       const route = rows.length === 0 ? "closed" : rows.length !== 1 || !rows[0].readable ? "unverified"
         : rows[0].route === transport.pacUrl ? "verified" : "missing";

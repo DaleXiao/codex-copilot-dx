@@ -44,6 +44,58 @@ test("manual repair starts a previously unavailable bridge once and is idempoten
   await client.fix();assert.equal(counts.starts, 2);assert.equal(counts.closes, 0);
 });
 
+test("opening after an App update refreshes Prediction on the same port and clears old route evidence", async t => {
+  const { client, counts } = integration(t);
+  await client.start();
+  client.launched("verified");
+  await client.start({ autoSetup: false, recheckApp: true });
+  assert.equal(counts.starts, 1);
+  assert.equal(counts.closes, 0);
+  assert.equal(client.snapshot().prediction.launch_route, "unknown");
+  counts.current = false;
+  await client.start({ autoSetup: false, recheckApp: true });
+  assert.equal(counts.starts, 2);
+  assert.equal(counts.closes, 1);
+  assert.equal(client.pacUrl(), "http://127.0.0.1:23456/proxy.pac");
+});
+
+test("recheckApp refreshes a running bridge in place without closing it and preserves it on transient failure", async t => {
+  let current = true, appPath = "/Applications/ChatGPT.app", failRefresh = false, starts = 0, closes = 0, refreshes = 0;
+  const client = createClientIntegration({ startPrediction: async ({ state }) => {
+    starts++; state.configure(true); state.running({ type: "direct" });
+    return {
+      get app() { return appPath; },
+      pacUrl: "http://127.0.0.1:23456/proxy.pac",
+      enabled: () => true,
+      healthy: () => true,
+      appCurrent: () => current,
+      refreshApp: async ({ expectedApp } = {}) => {
+        refreshes++;
+        if (failRefresh) throw new Error("installer copy in progress");
+        appPath = expectedApp || "/Applications/Codex.app";
+        current = true;
+        return { changed: true, app: { app: appPath } };
+      },
+      inspectRoute: async () => "verified",
+      prepareRoute: async () => ({ status: "installed" }),
+      close: async () => { closes++; state.stopped(); },
+    };
+  } });
+  t.after(() => client.close());
+  await client.start();
+  current = false;
+  const updated = await client.start({ autoSetup: false, recheckApp: true, expectedApp: "/Applications/Codex.app" });
+  assert.equal(updated.app, "/Applications/Codex.app");
+  assert.equal(refreshes, 1); assert.equal(starts, 1); assert.equal(closes, 0);
+
+  // Transient refresh failure preserves the healthy running bridge instead of tearing it down.
+  current = false; failRefresh = true;
+  const preserved = await client.start({ autoSetup: false, recheckApp: true });
+  assert.equal(preserved.healthy(), true);
+  assert.equal(client.snapshot().prediction.bridge, "running");
+  assert.equal(closes, 0);
+});
+
 test("observed prediction traffic remains valid route evidence without a command-line PAC flag", async t => {
   const client = createClientIntegration({ startPrediction: async ({ state }) => {
     state.configure(true);state.running({ type: "direct" });

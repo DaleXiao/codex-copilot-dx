@@ -8,7 +8,7 @@
     const label = (id, key) => localize(el(id), key);
     const needsReload = state => state?.needs_reload || route() === "antigravity" && antigravityCatalogPending;
     const buttonKey = state => state?.status === "running" ? needsReload(state) ? "application_reopen" : "application_focus"
-      : state?.status === "starting" ? "application_opening" : state?.status === "stopped" ? "application_open" : "application_check";
+      : state?.status === "starting" ? "application_opening" : state?.status === "stopped" || state?.can_open ? "application_open" : "application_check";
     function showMenu(open) {
       menu.hidden = !open;
       toggle.setAttribute("aria-expanded", String(open));
@@ -19,7 +19,8 @@
       const antigravity = id === "antigravity", intro = launch.closest(".intro"), status = el("application-state");
       launch.hidden = !id;
       toggle.hidden = !antigravity;
-      const launchDisabled = pending || isBusy() || ["starting", "unsupported", "not_installed", "multiple"].includes(state?.status);
+      const launchDisabled = pending || isBusy() || ["starting", "unsupported", "multiple"].includes(state?.status)
+        || state?.status === "not_installed" && !state.can_open;
       toggle.disabled = launchDisabled;
       const mode = state?.status === "running" ? state.launch_mode : launchPreference;
       for (const [index, option] of options.entries()) {
@@ -40,7 +41,7 @@
         state.launch_mode === "gateway_chat" ? state.connection === "observed" ? "antigravity_chat_gateway_connected" : "antigravity_chat_gateway_pending" :
         state.launch_mode === "gateway" ? state.connection === "observed" ? "antigravity_gateway_connected" : "antigravity_gateway_pending" :
         state.connection === "observed" ? "application_connected" : "application_pending"
-        : state?.status === "stopped" ? "application_stopped" : state?.status === "starting" ? "application_opening" : "application_" + (state?.status || "unknown")));
+        : state?.status === "stopped" ? "application_stopped" : state?.status === "starting" ? "application_opening" : "application_" + (state?.can_open ? "unknown" : state?.status || "unknown")));
       if (!pending) {
         el("codex-auto-launch").checked = data?.effective?.codex_auto_launch?.value === true;
         el("codex-auto-launch").disabled = isBusy() || data?.effective?.codex_auto_launch?.locked === true || !data;
@@ -53,7 +54,7 @@
       for (const [id, state] of Object.entries(data?.applications || {})) if ((state.inspection || 0) > (applications[id]?.inspection || 0)) applications[id] = state;
       data = { ...next, applications };render();
     }
-    async function check(fresh = false) {
+    async function check(fresh = false, { keepNote = false } = {}) {
       const id = route();if (!id || pending) return;
       if (id === "antigravity") {
         // The Antigravity view publishes this same application snapshot.
@@ -65,8 +66,9 @@
         const response = await fetch(`/_ccdx/ui/settings?application=${id}${fresh ? "&fresh=1" : ""}`, { cache: "no-store", headers: { "X-CCDX-Dashboard": "1" }, signal: AbortSignal.timeout(15000) });
         const next = await response.json();if (!response.ok) throw Error("check failed");
         if (version !== sequence || route() !== id) return;
-        note = null;sync({ ...data, applications: next.applications });
-      } catch { if (version === sequence) { note = "application_unknown";render(); } }
+        if (!keepNote) note = null;
+        sync({ ...data, applications: next.applications });
+      } catch { if (version === sequence) { if (!keepNote || !note) note = "application_unknown";render(); } }
     }
     async function act(operation, expected, mode) {
       const id = route();if (!id || pending) return;
@@ -91,8 +93,12 @@
           result = next.last_operation?.feature === "application" ? next.last_operation.result : null;
         }
         if (["opened", "opening"].includes(result?.status)) for (const delay of [1000, 10500]) setTimeout(() => { if (route() === id && document.visibilityState === "visible") {
-          void check(true);if (id === "antigravity") void globalThis.ccdxAntigravity?.refreshStatus();
+          void check(true, { keepNote: id === "codex" });if (id === "antigravity") void globalThis.ccdxAntigravity?.refreshStatus();
         } }, delay);
+        if (id === "codex" && result?.status === "opened" && (result.prediction_pending || result.image_pending)) {
+          note = result.prediction_pending && result.image_pending ? "codex_action_both_pending"
+            : result.prediction_pending ? "codex_action_prediction_pending" : "codex_action_image_pending";
+        }
         if (result && !["opened", "opening", "focused", "checked"].includes(result.status)) {
           const direct = { unknown: "application_unknown", app_check_failed: "application_unknown", not_installed: "application_not_installed", multiple: "application_multiple", multiple_apps: "application_multiple", unsupported: "application_unsupported", app_not_running: "application_stopped", app_route_conflict: "application_action_route_conflict",
             launch_choice_required: "antigravity_launch_choice", gateway_models_required: "antigravity_gateway_models_required" };
@@ -108,7 +114,7 @@
       const id = route(), state = data?.applications?.[id];
       if (state?.status === "running" && needsReload(state)) { confirmation = { id, pid: state.pid, started: state.started };render(); }
       else if (state?.status === "running") void act("focus");
-      else if (state?.status === "stopped") void act("open");
+      else if (state?.status === "stopped" || state?.can_open) void act("open");
       else void check(true);
     }
     el("application-open").addEventListener("click", openCurrent);

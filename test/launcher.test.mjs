@@ -25,29 +25,84 @@ test("autoLaunchEnabled defaults off and preserves explicit opt-in", () => {
 
 test("image host launch uses only the verified App and composes with prediction arguments", async () => {
   const args = ["/Applications/ChatGPT.app", "--env", "CODEX_CLI_PATH=/owned/image-host", "--env", "CCDX_IMAGE_HOST_SOURCE=ccdx_launch", "--args", "--proxy-pac-url=http://127.0.0.1:12345/proxy.pac"];
-  const { spawnImpl, calls } = fakeSpawn({ [JSON.stringify(args)]: 0 });let inspections = 0;
+  const { spawnImpl, calls } = fakeSpawn({ [JSON.stringify(args)]: 0 });let inspections = 0, imageState = null, routeState = null, opened = 0;
   assert.equal(await openCodex({ env: { CCDX_AUTO_LAUNCH: "1" }, platform: "darwin", spawnImpl, log() {},
     imageHost: { app: "/Applications/ChatGPT.app", env: { CODEX_CLI_PATH: "/owned/image-host" } },
     predictionPacUrl: "http://127.0.0.1:12345/proxy.pac", predictionApp: "/Applications/ChatGPT.app",
+    onAppOpened: () => { opened++; },
+    onImageHost: value => { imageState = value; },
+    onPredictionRoute: value => { routeState = value; },
     macAppProcesses: () => ++inspections === 1 ? [] : [{ pid: 123, readable: true, route: "http://127.0.0.1:12345/proxy.pac" }] }), true);
   assert.deepEqual(calls, [args]);
+  assert.equal(opened, 1);
+  assert.equal(imageState, "applied");
+  assert.equal(routeState, "verified");
 });
 
 test("an already running App is not relaunched and reports how to activate a missing image tool", async () => {
   const imageHost = { app: "/Applications/ChatGPT.app", env: { CODEX_CLI_PATH: "/owned/image-host" } };
   const args = [imageHost.app, "--env", "CODEX_CLI_PATH=/owned/image-host", "--env", "CCDX_IMAGE_HOST_SOURCE=ccdx_launch"], attempt = fakeSpawn({ [JSON.stringify(args)]: 0 }), logs = [];
   const running = () => [{ pid: 123, readable: true, route: "http://127.0.0.1:12345/proxy.pac" }];
-  assert.equal(await openCodex({ env: { CCDX_AUTO_LAUNCH: "1" }, platform: "darwin", imageHost, spawnImpl: attempt.spawnImpl, macAppProcesses: running, log: value => logs.push(value) }), true);
+  let imageState = null, routeState = null, opened = 0;
+  assert.equal(await openCodex({ env: { CCDX_AUTO_LAUNCH: "1" }, platform: "darwin", imageHost, spawnImpl: attempt.spawnImpl, macAppProcesses: running, log: value => logs.push(value),
+    onImageHost: value => { imageState = value; } }), true);
   assert.deepEqual(attempt.calls, [args]);assert.match(logs.join("\n"), /already running.*fully quit/i);
-  logs.length = 0;
+  assert.equal(imageState, "existing_app");
+  logs.length = 0; imageState = null; routeState = null; opened = 0;
+  let existing = null;
   assert.equal(await openCodex({ env: { CCDX_AUTO_LAUNCH: "1" }, platform: "darwin", imageHost, macAppProcesses: running,
     predictionApp: imageHost.app, predictionPacUrl: "http://127.0.0.1:12345/proxy.pac", log: value => logs.push(value),
+    onAppOpened: () => { opened++; },
+    onExistingApp: value => { existing = value; },
+    onImageHost: value => { imageState = value; },
+    onPredictionRoute: value => { routeState = value; },
     spawnImpl() { assert.fail("the running App must not be restarted"); } }), true);
   assert.match(logs.join("\n"), /already running.*fully quit/i);
-  logs.length = 0;
+  assert.equal(opened, 0);
+  assert.deepEqual(existing, { app: imageHost.app, pid: 123 });
+  assert.equal(routeState, "verified");
+  assert.equal(imageState, "existing_app");
+  logs.length = 0; imageState = null;
   assert.equal(await openCodex({ env: { CCDX_AUTO_LAUNCH: "1" }, platform: "darwin", imageHost, spawnImpl: attempt.spawnImpl,
+    onImageHost: value => { imageState = value; },
     macAppProcesses() { throw new Error("process access unavailable"); }, log: value => logs.push(value) }), true);
   assert.match(logs.join("\n"), /could not check.*running Codex App/i);
+  assert.equal(imageState, "unverified");
+  logs.length = 0; imageState = null;
+  assert.equal(await openCodex({ env: { CCDX_AUTO_LAUNCH: "1" }, platform: "darwin", imageHost, spawnImpl: attempt.spawnImpl,
+    onImageHost: value => { imageState = value; },
+    macAppProcesses: () => [], log: value => logs.push(value) }), true);
+  assert.equal(imageState, "applied");
+
+  // Images-only launch forwards imageHost.executable so a custom CFBundleExecutable is detected as running.
+  const customApp = "/Applications/Codex.app";
+  const customExecutable = `${customApp}/Contents/MacOS/CodexDesktop`;
+  const customHost = { app: customApp, executable: customExecutable, env: { CODEX_CLI_PATH: "/owned/image-host" } };
+  const customArgs = [customApp, "--env", "CODEX_CLI_PATH=/owned/image-host", "--env", "CCDX_IMAGE_HOST_SOURCE=ccdx_launch"];
+  const customAttempt = fakeSpawn({ [JSON.stringify(customArgs)]: 0 });
+  let customImageState = null, customExisting = null, seenProbeOpts = null;
+  assert.equal(await openCodex({
+    env: { CCDX_AUTO_LAUNCH: "1" },
+    platform: "darwin",
+    imageHost: customHost,
+    spawnImpl: customAttempt.spawnImpl,
+    log() {},
+    onExistingApp: value => { customExisting = value; },
+    onImageHost: value => { customImageState = value; },
+    macAppProcesses: (appPath, opts) => {
+      seenProbeOpts = { appPath, opts };
+      return macPredictionAppProcesses(appPath, {
+        ...opts,
+        exec(_cmd, psArgs) {
+          return psArgs[0] === "-axo" ? `4242 ${customExecutable}\n` : customExecutable;
+        },
+      });
+    },
+  }), true);
+  assert.equal(seenProbeOpts.appPath, customApp);
+  assert.equal(seenProbeOpts.opts?.executable, customExecutable);
+  assert.equal(customImageState, "existing_app");
+  assert.deepEqual(customExisting, { app: customApp, pid: 4242 });
 });
 
 test("autoLaunchEnabled honors disabling values", () => {
@@ -75,6 +130,37 @@ test("openCodex falls back to app path when bundle id fails", async () => {
   assert.equal(ok, true);
   // bundle id + Codex.app both fail, ChatGPT.app succeeds
   assert.equal(calls.length, 3);
+});
+
+test("ordinary WebUI fallback delegates only the bundle ID to macOS", async () => {
+  const calls = [];
+  let openedCount = 0;
+  const ok = await openCodex({ env: { CCDX_AUTO_LAUNCH: "1" }, platform: "darwin",
+    bundleOnly: true, predictionPacUrl: "http://127.0.0.1:12345/proxy.pac", predictionApp: "/Applications/ChatGPT.app",
+    imageHost: { app: "/Applications/ChatGPT.app", env: { CODEX_CLI_PATH: "/owned/image-host" } },
+    onAppOpened: () => { openedCount++; },
+    macAppProcesses: () => assert.fail("system open does not inspect an optional integration"),
+    spawnImpl(command, args) {
+      calls.push([command, args]);
+      const child = new EventEmitter();
+      queueMicrotask(() => child.emit("exit", 1));
+      return child;
+    },
+  });
+  assert.equal(ok, false);
+  assert.equal(openedCount, 0);
+  assert.deepEqual(calls, [["/usr/bin/open", ["-b", "com.openai.codex"]]]);
+
+  const okAccepted = await openCodex({ env: { CCDX_AUTO_LAUNCH: "1" }, platform: "darwin",
+    bundleOnly: true, onAppOpened: () => { openedCount++; },
+    spawnImpl() {
+      const child = new EventEmitter();
+      queueMicrotask(() => child.emit("exit", 0));
+      return child;
+    },
+  });
+  assert.equal(okAccepted, true);
+  assert.equal(openedCount, 1);
 });
 
 test("openCodex returns false when nothing launches", async () => {
@@ -166,9 +252,13 @@ test("macOS prediction launch does not report success when the active App drops 
   const pac = "http://127.0.0.1:12345/proxy.pac";
   const args = ["/Applications/ChatGPT.app", "--args", `--proxy-pac-url=${pac}`];
   const { spawnImpl } = fakeSpawn({ [JSON.stringify(args)]: 0 });let inspections = 0;
+  let accepted = 0, route;
   assert.equal(await openCodex({ env: { CCDX_AUTO_LAUNCH: "1" }, platform: "darwin", spawnImpl, predictionApp: args[0], predictionPacUrl: pac,
+    onAppOpened: () => { accepted++; }, onPredictionRoute: value => { route = value; },
     macAppProcesses: () => ++inspections === 1 ? [] : [{ pid: 123, readable: true, route: null }] }), false);
   assert.equal(inspections, 2, "an observed wrong route fails immediately rather than waiting or relaunching");
+  assert.equal(accepted, 1, "macOS accepted launch is reported separately from the unconfirmed PAC route");
+  assert.equal(route, "unverified");
 });
 
 test("a persisted App preference is reuse evidence, not a verified launch route or permission to restart", async () => {

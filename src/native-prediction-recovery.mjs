@@ -32,11 +32,14 @@ export function supervisePrediction({ native, restart, state, warning = () => {}
   timer.unref?.();
   return {
     ...native,
+    get app() { return current.app; },
+    get executable() { return current.executable; },
     check,
     healthy() { return !closed && current.healthy(); },
     enabled() { return !closed && current.enabled?.() !== false; },
     setActive(value) { return !closed && (current.setActive?.(value) ?? false); },
     appCurrent() { return current.appCurrent?.() !== false; },
+    ...(typeof native.refreshApp === "function" ? { refreshApp(options) { return current.refreshApp?.(options); } } : {}),
     inspectEnvironment() { return current.inspectEnvironment?.(); },
     routeProcessId() { return current.routeProcessId?.(); },
     inspectRoute() { return current.inspectRoute?.(); },

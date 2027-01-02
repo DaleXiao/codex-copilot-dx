@@ -10,6 +10,7 @@ import { resolveNetworkRoute } from "./network-route.mjs";
 import { codexPaths } from "./codex-paths.mjs";
 import { assertWindowsCodexClosed, windowsPrivatePredictionPath } from "./native-prediction-windows.mjs";
 import { windowsPredictionCertificate } from "./windows-prediction-certificate.mjs";
+import { isSafeBundleExecutableName } from "./codex-macos-app.mjs";
 export { installedPredictionApp, predictionAppMatches } from "./native-prediction-app.mjs";
 
 export const PREDICTION_CERT_VALIDITY_DAYS = 365;
@@ -69,7 +70,12 @@ export function assertCodexClosed({ exec = execFileSync, platform = process.plat
     try { return assertWindowsCodexClosed({ ...options, exec }); }
     catch (error) { if (/Quit Codex/.test(error.message)) error.code = "ccdx_prediction_app_open";throw error; }
   }
-  for (const name of ["ChatGPT", "Codex"]) {
+  const names = new Set(["ChatGPT", "Codex"]);
+  if (typeof options.app?.executable === "string") {
+    const base = path.basename(options.app.executable);
+    if (isSafeBundleExecutableName(base)) names.add(base);
+  }
+  for (const name of names) {
     try {
       exec("/usr/bin/pgrep", ["-x", name], { stdio: "pipe", timeout: 2000 });
     } catch (error) {

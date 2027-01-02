@@ -15,6 +15,7 @@ import { SOURCE_HTTP_CLIENT } from "./source-response.mjs";
 import { abortError, waitForSingleflight } from "./async-signal.mjs";
 
 const TOKEN_REFRESH_ERROR = Symbol("copilot token refresh error");
+const LARGE_WIRE_BODY_CHARS = 65536;
 
 export function createCopilotClientRuntime({
   profile = "codex",
@@ -99,12 +100,15 @@ export function createCopilotClientRuntime({
       vision: computeVision(messages),
       interactionId,
     });
-    const bodyBytes = Buffer.byteLength(serializedBody);
+    const wireBody = serializedBody.length >= LARGE_WIRE_BODY_CHARS
+      ? Buffer.from(serializedBody, "utf8")
+      : serializedBody;
+    const bodyBytes = typeof wireBody === "string" ? Buffer.byteLength(wireBody) : wireBody.byteLength;
     headers["Content-Length"] = String(bodyBytes);
     const args = [`${tokenSession.getApiBase()}/chat/completions`, {
       method: "POST",
       headers,
-      body: serializedBody,
+      body: wireBody,
       signal,
     }, { fetchImpl, ...retryOptions, observeBodyWrite, onBodySent, observeStream: upstreamReq.stream === true }];
     return sourceTransport({ ...sourceOptions, signal, onUpstreamStart }, { send: fetchCopilotUpstream, model: upstreamReq.model, bodyBytes, stream: upstreamReq.stream === true, observe: true,
@@ -202,13 +206,16 @@ export function createCopilotClientRuntime({
       const context = currentRequestContext();
       if (context) context.requestOptions = requestOptionsEvidence(reqBody);
       const endpointPath = responsesEndpointPath();
+      const wireBody = bodyText.length >= LARGE_WIRE_BODY_CHARS
+        ? Buffer.from(bodyText, "utf8")
+        : bodyText;
       const args = [`${tokenSession.getApiBase()}${endpointPath}`, {
         method: "POST",
         headers,
-        body: bodyText,
+        body: wireBody,
         signal,
       }, { fetchImpl, ...retryOptions, observeBodyWrite: true, observeStream: reqBody.stream === true }];
-      return await sourceTransport({ ...sourceOptions, signal, onUpstreamStart }, { send: fetchCopilotUpstream, model: reqBody.model, bodyText, stream: reqBody.stream === true, observe: true,
+      return await sourceTransport({ ...sourceOptions, signal, onUpstreamStart }, { send: fetchCopilotUpstream, model: reqBody.model, bodyBytes, stream: reqBody.stream === true, observe: true,
         prepare: prepareFreshAuthorization(headers, args, endpointPath, signal), args });
     } catch (error) {
       if (error.sourceQueue || error.origin === "source_admission" || error[TOKEN_REFRESH_ERROR]) throw error;

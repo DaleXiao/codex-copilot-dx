@@ -1029,3 +1029,493 @@ test("rejected saveState preserves state, revision, key quota, and retired keys 
   assert.equal(afterStream.ignored, 1);
   projection.finish("complete");
 });
+
+test("B2: tabPanel nodes do not overwrite tabs default state on backend or frontend", async () => {
+  const ui = [
+    { id: "tabs", type: "tabs", key: "tab", label: "View", options: ["a", "b"], value: "a" },
+    { id: "panelA", type: "tabPanel", key: "tab", value: "a", children: [{ id: "txtA", type: "text", text: "Panel A" }] },
+    { id: "panelB", type: "tabPanel", key: "tab", value: "b", children: [{ id: "txtB", type: "text", text: "Panel B" }, { id: "childIn", type: "input", key: "note", label: "Note", value: "hello" }] },
+  ];
+  const panels = createCcuiPanels();
+  const opened = panels.open({ title: "Tabs Default", ui });
+  assert.equal(opened.state.tab, "a", "explicit tabs value must not be overwritten by later tabPanel");
+  assert.equal(opened.state.note, "hello", "child defaults inside tabPanel must still seed");
+
+  const implicitFirst = panels.open({
+    title: "Tabs Implicit First",
+    ui: [
+      { id: "tabs", type: "tabs", key: "tab", label: "View", options: ["a", "b"] },
+      ui[1],
+      ui[2],
+    ],
+  });
+  assert.equal(implicitFirst.state.tab, "a", "implicit first option must not be overwritten by later tabPanel");
+
+  const standalone = panels.open({
+    title: "Standalone TabPanel",
+    ui: [ui[2]],
+  });
+  assert.equal(Object.hasOwn(standalone.state, "tab"), false, "standalone tabPanel must not seed state");
+  assert.equal(standalone.state.note, "hello");
+  assert.doesNotThrow(() => panels.saveState(standalone.job, { tab: "b" }), "standalone tabPanel key remains declared");
+
+  const html = await panelHtml();
+  const harness = await mountDynamic(html, { job: "00000000-0000-0000-0000-000000000b02", title: "Tabs FE", ui });
+  try {
+    const root = harness.elements.get("ui-root");
+    assert.equal(harness.api.getState().tab, "a");
+    assert.equal(findAll(root, n => n.getAttribute("data-ui-id") === "panelA").length, 1);
+    assert.equal(findAll(root, n => n.getAttribute("data-ui-id") === "panelB").length, 0);
+    const tabBtns = findAll(root, n => n.tagName === "BUTTON" && n.getAttribute("role") === "tab");
+    assert.equal(tabBtns[0].getAttribute("aria-selected"), "true");
+    assert.equal(tabBtns[1].getAttribute("aria-selected"), "false");
+
+    tabBtns[1].dispatch("click");
+    assert.equal(harness.api.getState().tab, "b");
+    assert.equal(findAll(root, n => n.getAttribute("data-ui-id") === "panelA").length, 0);
+    assert.equal(findAll(root, n => n.getAttribute("data-ui-id") === "panelB").length, 1);
+  } finally {
+    harness.cleanup();
+  }
+
+  const prev = await previewHarness(html);
+  try {
+    preview(prev, { title: "Preview Tabs", ui });
+    assert.equal(prev.api.getState().tab, "a");
+    assert.equal(findAll(prev.elements.get("ui-root"), n => n.getAttribute("data-ui-id") === "panelA").length, 1);
+    assert.equal(findAll(prev.elements.get("ui-root"), n => n.getAttribute("data-ui-id") === "panelB").length, 0);
+  } finally {
+    prev.cleanup();
+  }
+});
+
+test("B3: keys referenced only in visible expressions are collected, retained, and validated in preview", async () => {
+  const html = await panelHtml();
+  const ui = [
+    { id: "always", type: "heading", text: "Always" },
+    { id: "banner", type: "text", text: "Secret Banner", visible: { ref: "showSecret" } },
+    { id: "combo", type: "text", text: "Combo Banner", visible: { op: "and", args: [{ ref: "flagA" }, { op: "gt", args: [{ ref: "countB" }, 0] }] } },
+  ];
+  const panels = createCcuiPanels();
+  const opened = panels.open({ title: "Visible Keys", ui, state: { showSecret: false, flagA: false, countB: 0 } });
+  const projection = panels.projection();
+
+  const harness = await mountDynamic(html, opened);
+  try {
+    const allowed = harness.api.getAllowed();
+    assert.ok(allowed.includes("showSecret"));
+    assert.ok(allowed.includes("flagA"));
+    assert.ok(allowed.includes("countB"));
+    const root = harness.elements.get("ui-root");
+    assert.equal(findAll(root, n => n.getAttribute("data-ui-id") === "banner").length, 0);
+
+    publish(projection, opened.job, { state: { showSecret: true, flagA: true, countB: 3 } });
+    const read1 = hostCall(harness, "read_updates");
+    hostReply(harness, read1, panels.read(opened.job, read1.params.arguments.since));
+    await settle();
+    assert.equal(harness.api.getState().showSecret, true);
+    assert.equal(findAll(root, n => n.getAttribute("data-ui-id") === "banner").length, 1);
+    assert.equal(findAll(root, n => n.getAttribute("data-ui-id") === "combo").length, 1);
+
+    publish(projection, opened.job, { ui: [ui[0], ui[1]], state: { showSecret: true } });
+    harness.advanceTimers(300);
+    await settle();
+    const read2 = hostCall(harness, "read_updates");
+    hostReply(harness, read2, panels.read(opened.job, read2.params.arguments.since));
+    await settle();
+    assert.ok(harness.api.getAllowed().includes("showSecret"));
+    assert.equal(harness.api.getState().showSecret, true);
+    assert.equal(findAll(root, n => n.getAttribute("data-ui-id") === "banner").length, 1);
+  } finally {
+    harness.cleanup();
+  }
+
+  const prev = await previewHarness(html);
+  try {
+    const good = [{ id: "ok", type: "heading", text: "OK" }];
+    preview(prev, { title: "Good", ui: good, state: { keep: 1 } });
+    for (const badVisible of [{ op: "eval", args: [] }, { ref: "constructor" }, [1, 2]]) {
+      preview(prev, { title: "Bad Visible", ui: [{ id: "v", type: "text", text: "X", visible: badVisible }], state: { keep: 2 } });
+      assert.equal(prev.elements.get("ui-root").children[0].textContent, "OK");
+      assert.equal(prev.api.getState().keep, 1);
+    }
+    const sixtyFourVisible = Array.from({ length: 64 }, (_, i) => ({
+      id: `n${i}`, type: "text", text: `T${i}`, visible: { ref: `vk${i}` },
+    }));
+    preview(prev, { title: "Overflow Visible", ui: sixtyFourVisible, state: { extra65: true } });
+    assert.equal(prev.elements.get("ui-root").children[0].textContent, "OK", "65 keys including visible-only keys must be rejected");
+  } finally {
+    prev.cleanup();
+  }
+});
+
+test("B7: delegated JSON UI chart supports key selection, signature caching, and kind switching back to bar/line; auto-layout diagram caches unchanged SVG", async () => {
+  const html = await panelHtml();
+  const panels = createCcuiPanels();
+  const ui = [
+    { id: "other", type: "slider", key: "other", label: "Other", min: 0, max: 10, step: 1, value: 2 },
+    {
+      id: "chart1",
+      type: "chart",
+      kind: "pie",
+      key: "selectedPoint",
+      label: "Breakdown",
+      labels: ["Alpha", "Beta"],
+      series: [{ label: "S1", values: [30, 70] }, { label: "S2", values: [10, 20] }],
+    },
+    { id: "selMetric", type: "metric", label: "Selected", value: { ref: "selectedPoint" } },
+    {
+      id: "diag1",
+      type: "diagram",
+      label: "Flow",
+      direction: "LR",
+      nodes: [{ id: "a", label: "API" }, { id: "b", label: "DB" }],
+      edges: [{ from: "a", to: "b", label: "SQL" }],
+    },
+  ];
+  const opened = panels.open({ title: "Delegated Widgets", ui });
+  const projection = panels.projection();
+  const harness = await mountDynamic(html, opened);
+  try {
+    const first = hostCall(harness, "read_updates");
+    hostReply(harness, first, panels.read(opened.job, first.params.arguments.since));
+    await settle();
+
+    const root = harness.elements.get("ui-root");
+    const byUiId = id => findAll(root, n => n.getAttribute("data-ui-id") === id)[0];
+
+    const chartWrap = byUiId("chart1");
+    const slices = findAll(chartWrap, n => n.tagName === "PATH" && n.getAttribute("role") === "button");
+    assert.equal(slices.length, 2);
+    const svgBefore = findAll(chartWrap, n => n.tagName === "SVG")[0];
+    const legendBtns = findAll(chartWrap, n => n.className === "ui-chart-legend-btn");
+    assert.equal(legendBtns.length, 2);
+    legendBtns[1].dispatch("click");
+    assert.equal(legendBtns[1].dataset.muted, "true");
+    const details = findAll(chartWrap, n => n.tagName === "DETAILS")[0];
+    details.open = true;
+
+    slices[1].dispatch("click", { isTrusted: true });
+    assert.equal(harness.api.getState().selectedPoint, 1);
+    assert.equal(findAll(byUiId("selMetric"), n => n.className === "ui-metric-value")[0].textContent, "1");
+
+    const diagEl = byUiId("diag1");
+    assert.ok(diagEl.getAttribute("viewBox"), "auto-layout diagram sets viewBox");
+    const diagChildBefore = diagEl.children[0];
+    harness.api.uiSetState("other", 5);
+    assert.strictEqual(findAll(chartWrap, n => n.tagName === "SVG")[0], svgBefore, "unchanged delegated chart must skip rebuild");
+    assert.equal(legendBtns[1].dataset.muted, "true", "legend mute state preserved across unrelated renders");
+    assert.equal(details.open, true, "details open state preserved across unrelated renders");
+    assert.strictEqual(diagEl.children[0], diagChildBefore, "unchanged auto-layout diagram must skip rebuild");
+
+    publish(projection, opened.job, { patch: { id: "diag1", set: { direction: "TB" } } });
+    harness.advanceTimers(300);
+    await settle();
+    const readDiag = hostCall(harness, "read_updates");
+    hostReply(harness, readDiag, panels.read(opened.job, readDiag.params.arguments.since));
+    await settle();
+    assert.notStrictEqual(diagEl.children[0], diagChildBefore, "changed diagram direction must rebuild SVG");
+
+    publish(projection, opened.job, { patch: { id: "chart1", set: { kind: "bar" } } });
+    harness.advanceTimers(300);
+    await settle();
+    const readBar = hostCall(harness, "read_updates");
+    hostReply(harness, readBar, panels.read(opened.job, readBar.params.arguments.since));
+    await settle();
+    const barPoints = findAll(chartWrap, n => n.tagName === "G" && n.getAttribute("role") === "button");
+    assert.equal(barPoints.length, 4, "bar chart must render all 2x2 interactive bars in live DOM");
+    barPoints[0].dispatch("click");
+    assert.equal(harness.api.getState().selectedPoint, 0, "switched bar chart click still updates node.key");
+
+    publish(projection, opened.job, { patch: { id: "chart1", set: { kind: "horizontalBar" } } });
+    harness.advanceTimers(300);
+    await settle();
+    const readHBar = hostCall(harness, "read_updates");
+    hostReply(harness, readHBar, panels.read(opened.job, readHBar.params.arguments.since));
+    await settle();
+    const hBars = findAll(chartWrap, n => n.tagName === "RECT" && n.getAttribute("fill")?.startsWith("var(--ui-series-"));
+    assert.equal(hBars.length, 4);
+    hBars[2].dispatch("click", { isTrusted: true });
+    assert.equal(harness.api.getState().selectedPoint, 1);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("B14: JSON UI table delegates searchable and sortable controls to primitives, caches unchanged renders, switches back cleanly, and validates preview booleans", async () => {
+  const html = await panelHtml();
+  const panels = createCcuiPanels();
+  const ui = [
+    { id: "qty", type: "slider", key: "qty", label: "Qty", min: 1, max: 10, step: 1, value: 1 },
+    {
+      id: "tbl",
+      type: "table",
+      label: "Items",
+      searchable: true,
+      sortable: true,
+      columns: [{ key: "name", label: "Name" }, { key: "score", label: "Score" }],
+      rows: [
+        { name: "Beta", score: 20 },
+        { name: "Alpha", score: 100 },
+        { name: "Gamma", score: 5 },
+      ],
+    },
+  ];
+  const opened = panels.open({ title: "Interactive Table", ui });
+  const projection = panels.projection();
+  const harness = await mountDynamic(html, opened);
+  try {
+    const first = hostCall(harness, "read_updates");
+    hostReply(harness, first, panels.read(opened.job, first.params.arguments.since));
+    await settle();
+
+    const root = harness.elements.get("ui-root");
+    const tblWrap = findAll(root, n => n.getAttribute("data-ui-id") === "tbl")[0];
+    assert.equal(tblWrap.className, "ui-node ui-table-block");
+
+    const sortBtns = findAll(tblWrap, n => n.className === "ui-sort-btn");
+    assert.equal(sortBtns.length, 2);
+    sortBtns[1].dispatch("click");
+    const rowNames = () => findAll(tblWrap, n => n.tagName === "TBODY")[0].children.map(tr => tr.children[0].textContent);
+    assert.deepEqual(rowNames(), ["Gamma", "Beta", "Alpha"]);
+    sortBtns[1].dispatch("click");
+    assert.deepEqual(rowNames(), ["Alpha", "Beta", "Gamma"]);
+
+    const search = findAll(tblWrap, n => n.className === "ui-table-search")[0];
+    assert.ok(search);
+    search.value = "alp";
+    search.dispatch("input");
+    assert.deepEqual(rowNames(), ["Alpha"]);
+
+    harness.api.uiSetState("qty", 5);
+    assert.strictEqual(findAll(tblWrap, n => n.className === "ui-table-search")[0], search);
+    assert.deepEqual(rowNames(), ["Alpha"]);
+
+    publish(projection, opened.job, { patch: { id: "tbl", set: { searchable: false, sortable: false } } });
+    harness.advanceTimers(300);
+    await settle();
+    const readPlain = hostCall(harness, "read_updates");
+    hostReply(harness, readPlain, panels.read(opened.job, readPlain.params.arguments.since));
+    await settle();
+    assert.equal(tblWrap.className, "ui-node ui-table-wrap");
+    assert.equal(findAll(tblWrap, n => n.className === "ui-table-search").length, 0);
+    assert.equal(findAll(tblWrap, n => n.className === "ui-sort-btn").length, 0);
+    assert.deepEqual(rowNames(), ["Beta", "Alpha", "Gamma"]);
+  } finally {
+    harness.cleanup();
+  }
+
+  const prev = await previewHarness(html);
+  try {
+    preview(prev, { title: "Good", ui: [{ id: "ok", type: "heading", text: "Good" }], state: { keep: 1 } });
+    const baseTable = { id: "t", type: "table", columns: [{ key: "a", label: "A" }], rows: [{ a: 1 }] };
+    for (const bad of [{ ...baseTable, searchable: "yes" }, { ...baseTable, sortable: 1 }]) {
+      preview(prev, { title: "Bad Table", ui: [bad], state: { keep: 2 } });
+      assert.equal(prev.elements.get("ui-root").children[0].textContent, "Good");
+      assert.equal(prev.api.getState().keep, 1);
+    }
+    preview(prev, { title: "Good Table", ui: [{ ...baseTable, searchable: true, sortable: true }], state: { keep: 3 } });
+    assert.equal(prev.api.getState().keep, 3);
+    assert.equal(findAll(prev.elements.get("ui-root"), n => n.className === "ui-table-search").length, 1);
+    assert.equal(findAll(prev.elements.get("ui-root"), n => n.className === "ui-sort-btn").length, 1);
+  } finally {
+    prev.cleanup();
+  }
+});
+
+test("delegated JSON widgets integrate with render pipeline: rAF batching, zero hot-path stringify, staticNode transitions, and zero v2 sandbox invocation", async () => {
+  const html = await panelHtml();
+  const panels = createCcuiPanels();
+  const ui = [
+    { id: "qty", type: "slider", key: "qty", label: "Qty", min: 1, max: 10, step: 1, value: 2 },
+    {
+      id: "chart1",
+      type: "chart",
+      kind: "pie",
+      key: "selectedPoint",
+      label: "Share",
+      labels: ["A", "B"],
+      series: [{ label: "S1", values: [25, 75] }],
+    },
+    { id: "selMetric", type: "metric", label: "Picked", value: { ref: "selectedPoint" } },
+    {
+      id: "tbl",
+      type: "table",
+      label: "Records",
+      searchable: true,
+      sortable: true,
+      columns: [{ key: "name", label: "Name" }, { key: "score", label: "Score" }],
+      rows: [
+        { name: "Beta", score: 20 },
+        { name: "Alpha", score: 90 },
+      ],
+    },
+    {
+      id: "diag1",
+      type: "diagram",
+      label: "Pipeline",
+      direction: "LR",
+      nodes: [{ id: "a", label: "Ingest" }, { id: "b", label: "Store" }],
+      edges: [{ from: "a", to: "b", label: "write" }],
+    },
+  ];
+  const opened = panels.open({ title: "Delegated Pipeline", ui });
+  const projection = panels.projection();
+  const harness = await mountDynamic(html, opened, { withRaf: true, trackStringify: true });
+  try {
+    let v2SandboxCreates = 0;
+    const origSandbox = harness.context.__ccuiSandbox;
+    if (origSandbox?.createInstance) {
+      const origCreate = origSandbox.createInstance.bind(origSandbox);
+      origSandbox.createInstance = (...args) => {
+        v2SandboxCreates++;
+        return origCreate(...args);
+      };
+    }
+
+    const first = hostCall(harness, "read_updates");
+    hostReply(harness, first, panels.read(opened.job, first.params.arguments.since));
+    await settle();
+    harness.flushRaf();
+
+    const root = harness.elements.get("ui-root");
+    const byUiId = id => findAll(root, n => n.getAttribute("data-ui-id") === id)[0];
+    const chartWrap = byUiId("chart1");
+    const tblWrap = byUiId("tbl");
+    const diagEl = byUiId("diag1");
+
+    // Auto-layout diagram carries label, role, aria-label, and viewBox via uiPrimitivesHost
+    assert.equal(diagEl.getAttribute("role"), "img");
+    assert.equal(diagEl.getAttribute("aria-label"), "Pipeline");
+    assert.ok(diagEl.getAttribute("viewBox"));
+    assert.ok(findAll(diagEl, n => n.tagName === "TEXT" && n.textContent === "Pipeline").length >= 1);
+
+    // Delegated table search + sort work locally without invoking v2 sandbox
+    const search = findAll(tblWrap, n => n.className === "ui-table-search")[0];
+    const sortBtns = findAll(tblWrap, n => n.className === "ui-sort-btn");
+    sortBtns[1].dispatch("click");
+    search.value = "alp";
+    search.dispatch("input");
+    const rowNames = () => findAll(tblWrap, n => n.tagName === "TBODY")[0].children.map(tr => tr.children[0].textContent);
+    assert.deepEqual(rowNames(), ["Alpha"]);
+
+    // Delegated chart onSelect batches render into rAF, skips v2 sandbox, and avoids hot-path stringify & static rebuilds
+    const chartReplacesBefore = chartWrap.replaceChildrenCount;
+    const tblReplacesBefore = tblWrap.replaceChildrenCount;
+    const diagReplacesBefore = diagEl.replaceChildrenCount;
+    harness.resetStringifyCalls();
+
+    const slices = findAll(chartWrap, n => n.tagName === "PATH" && n.getAttribute("role") === "button");
+    assert.equal(slices.length, 2);
+    slices[1].dispatch("click", { isTrusted: true });
+    assert.equal(harness.api.getState().selectedPoint, 1);
+    assert.equal(harness.api.isRenderPending(), true, "delegated chart onSelect should coalesce render into rAF");
+    assert.equal(v2SandboxCreates, 0, "JSON UI delegated chart onSelect must never instantiate v2 sandbox");
+
+    harness.api.uiSetState("qty", 7);
+    assert.equal(harness.flushRaf(), 1, "chart onSelect + slider state update coalesce into 1 rAF");
+    assert.equal(harness.getStringifyCalls(), 0, "hot-path renders of delegated JSON widgets must perform 0 JSON.stringify calls");
+    assert.equal(findAll(byUiId("selMetric"), n => n.className === "ui-metric-value")[0].textContent, "1");
+    assert.equal(chartWrap.replaceChildrenCount, chartReplacesBefore, "static delegated chart must hit staticNode cache");
+    assert.equal(tblWrap.replaceChildrenCount, tblReplacesBefore, "static delegated table must hit staticNode cache");
+    assert.equal(diagEl.replaceChildrenCount, diagReplacesBefore, "static auto-layout diagram must hit staticNode cache");
+    assert.strictEqual(findAll(tblWrap, n => n.className === "ui-table-search")[0], search);
+    assert.deepEqual(rowNames(), ["Alpha"]);
+
+    // Delegated chart transitions: pie -> gauge (with unit update) -> bar -> horizontalBar
+    publish(projection, opened.job, { patch: { id: "chart1", set: { kind: "gauge", unit: "pts" } } });
+    harness.advanceTimers(300);
+    await settle();
+    const readGauge = hostCall(harness, "read_updates");
+    hostReply(harness, readGauge, panels.read(opened.job, readGauge.params.arguments.since));
+    await settle();
+    assert.ok(findAll(chartWrap, n => n.tagName === "TEXT" && n.textContent.includes("25 pts")).length >= 1);
+
+    publish(projection, opened.job, { patch: { id: "chart1", set: { kind: "bar" } } });
+    harness.advanceTimers(300);
+    await settle();
+    const readBar = hostCall(harness, "read_updates");
+    hostReply(harness, readBar, panels.read(opened.job, readBar.params.arguments.since));
+    await settle();
+    const barPoints = findAll(chartWrap, n => n.tagName === "G" && n.getAttribute("role") === "button");
+    assert.equal(barPoints.length, 2, "delegated -> bar chart switch must rebuild native SVG bars");
+    barPoints[0].dispatch("click");
+    assert.equal(harness.api.getState().selectedPoint, 0);
+    harness.flushRaf();
+
+    publish(projection, opened.job, { patch: { id: "chart1", set: { kind: "horizontalBar" } } });
+    harness.advanceTimers(300);
+    await settle();
+    const readHBar = hostCall(harness, "read_updates");
+    hostReply(harness, readHBar, panels.read(opened.job, readHBar.params.arguments.since));
+    await settle();
+    const hBars = findAll(chartWrap, n => n.tagName === "RECT" && n.getAttribute("fill")?.startsWith("var(--ui-series-"));
+    assert.equal(hBars.length, 2);
+    hBars[1].dispatch("click", { isTrusted: true });
+    assert.equal(harness.api.getState().selectedPoint, 1);
+    assert.equal(harness.api.isRenderPending(), true);
+    harness.flushRaf();
+    assert.equal(findAll(byUiId("selMetric"), n => n.className === "ui-metric-value")[0].textContent, "1");
+
+    // Table transitions: delegated -> plain -> staticNode fast-path -> delegated again
+    publish(projection, opened.job, { patch: { id: "tbl", set: { searchable: false, sortable: false } } });
+    harness.advanceTimers(300);
+    await settle();
+    const readPlainTbl = hostCall(harness, "read_updates");
+    hostReply(harness, readPlainTbl, panels.read(opened.job, readPlainTbl.params.arguments.since));
+    await settle();
+    assert.equal(tblWrap.className, "ui-node ui-table-wrap");
+    assert.deepEqual(rowNames(), ["Beta", "Alpha"]);
+
+    const plainBodyReplaces = findAll(tblWrap, n => n.tagName === "TBODY")[0].replaceChildrenCount;
+    harness.resetStringifyCalls();
+    harness.api.uiSetState("qty", 8);
+    harness.flushRaf();
+    assert.equal(harness.getStringifyCalls(), 0);
+    assert.equal(findAll(tblWrap, n => n.tagName === "TBODY")[0].replaceChildrenCount, plainBodyReplaces, "plain table after switch-back must hit staticNode cache");
+
+    publish(projection, opened.job, { patch: { id: "tbl", set: { sortable: true } } });
+    harness.advanceTimers(300);
+    await settle();
+    const readDelegatedAgain = hostCall(harness, "read_updates");
+    hostReply(harness, readDelegatedAgain, panels.read(opened.job, readDelegatedAgain.params.arguments.since));
+    await settle();
+    assert.equal(tblWrap.className, "ui-node ui-table-block");
+    assert.equal(findAll(tblWrap, n => n.className === "ui-sort-btn").length, 2);
+
+    // Diagram transitions: auto-layout -> explicit x/y -> auto-layout again
+    publish(projection, opened.job, {
+      patch: {
+        id: "diag1",
+        set: { nodes: [{ id: "a", label: "Ingest", x: 100, y: 80 }, { id: "b", label: "Store", x: 320, y: 80 }] },
+      },
+    });
+    harness.advanceTimers(300);
+    await settle();
+    const readExplicitDiag = hostCall(harness, "read_updates");
+    hostReply(harness, readExplicitDiag, panels.read(opened.job, readExplicitDiag.params.arguments.since));
+    await settle();
+    assert.equal(diagEl.getAttribute("role"), "img");
+    assert.equal(diagEl.getAttribute("aria-label"), "Pipeline");
+    assert.ok(findAll(diagEl, n => n.tagName === "LINE").length >= 1, "explicit coordinate diagram uses native line edges");
+
+    publish(projection, opened.job, {
+      patch: {
+        id: "diag1",
+        set: { nodes: [{ id: "a", label: "Ingest" }, { id: "b", label: "Store" }] },
+      },
+    });
+    harness.advanceTimers(300);
+    await settle();
+    const readAutoDiagAgain = hostCall(harness, "read_updates");
+    hostReply(harness, readAutoDiagAgain, panels.read(opened.job, readAutoDiagAgain.params.arguments.since));
+    await settle();
+    assert.equal(diagEl.getAttribute("role"), "img");
+    assert.equal(diagEl.getAttribute("aria-label"), "Pipeline");
+    assert.ok(findAll(diagEl, n => n.tagName === "DEFS").length >= 1, "switched-back auto-layout diagram uses primitives renderer");
+
+    assert.equal(v2SandboxCreates, 0, "entire JSON UI delegated lifecycle must never instantiate v2 sandbox");
+  } finally {
+    harness.cleanup();
+  }
+});

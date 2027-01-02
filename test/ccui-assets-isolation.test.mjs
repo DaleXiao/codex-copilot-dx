@@ -27,6 +27,16 @@ import {
 import { createImageHostBridge } from "../src/codex-image-host.mjs";
 import { clearResponseHistoryForTests } from "../src/response-history.mjs";
 import { invokeAdapterRequest } from "../test-support/adapter.mjs";
+import {
+  createPanelHarness,
+  findAll,
+  hostCall,
+  hostCalls,
+  hostReply,
+  loadPanelHtml as panelHtml,
+  mountDynamic,
+  settle,
+} from "../test-support/ccui-harness.mjs";
 
 const PNG_1X1 = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+X2ZcAAAAASUVORK5CYII=",
@@ -928,4 +938,737 @@ test("end-to-end responses-handler + native image host registers same-thread rec
   assert.ok(!JSON.stringify(readB.program).includes(home));
   const readAssetB = await mcpCall("read_asset", { job: jobB, asset: fileA });
   assert.equal(readAssetB.isError, true);
+});
+
+async function mountCompleteWithLongPoll(html, data, options = {}) {
+  const harness = createPanelHarness(html, options);
+  harness.context.window = harness.context;
+  const init = harness.sent.find(msg => msg.method === "ui/initialize");
+  harness.postFromParent({ jsonrpc: "2.0", id: init.id, result: {} });
+  await Promise.resolve();
+  harness.postFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: data } });
+  await settle();
+  return harness;
+}
+
+test("B8: JSON UI image.asset strips paths on open, rewrites to img_* on patch, and registers assets for complete: true panels", async t => {
+  const { home, generatedRoot } = setupTempCodexHome(t);
+  const { filePath: imgA1 } = await writeThreadImageWithReceipt(generatedRoot, "thread-json-A", "call_ja1", "ja1.png", PNG_1X1);
+  const { filePath: imgA2 } = await writeThreadImageWithReceipt(generatedRoot, "thread-json-A", "call_ja2", "ja2.png", PNG_1X1_ALT);
+  const { filePath: unreceiptedA } = writeThreadImage(generatedRoot, "thread-json-A", "ja-unreceipted.png", PNG_1X1);
+  const store = createCcuiAssetStore({ home, env: {} });
+  const panels = createCcuiPanels(Date.now, { assetStore: store });
+
+  const contA = extractCcuiRequestContinuation({
+    sourceScope: "codex",
+    sessionId: "session:thread-json-A",
+    input: [
+      { type: "function_call", namespace: "ccdx_images", name: "imagegen", call_id: "call_ja1", arguments: "{}" },
+      { type: "function_call_output", call_id: "call_ja1", output: JSON.stringify({ savedPath: imgA1 }) },
+      { type: "function_call", namespace: "ccdx_images", name: "imagegen", call_id: "call_ja2", arguments: "{}" },
+      { type: "function_call_output", call_id: "call_ja2", output: JSON.stringify({ savedPath: imgA2 }) },
+      { type: "function_call", namespace: "ccdx_images", name: "imagegen", call_id: "call_ja_no_rcpt", arguments: "{}" },
+      { type: "function_call_output", call_id: "call_ja_no_rcpt", output: JSON.stringify({ savedPath: unreceiptedA }) },
+    ],
+  });
+  const contB = extractCcuiRequestContinuation({
+    sourceScope: "codex",
+    sessionId: "session:thread-json-B",
+    input: [
+      { type: "function_call", namespace: "ccdx_images", name: "imagegen", call_id: "call_ja1", arguments: "{}" },
+      { type: "function_call_output", call_id: "call_ja1", output: JSON.stringify({ savedPath: imgA1 }) },
+    ],
+  });
+
+  // 1. open({ ui }) must NEVER leak raw host paths, and unrelated/container patches must still work after stripping
+  {
+    const opened = panels.open({
+      title: "Open JSON UI",
+      ui: [
+        { id: "hdr", type: "heading", text: "Before" },
+        {
+          id: "box",
+          type: "stack",
+          gap: 8,
+          children: [{ id: "pic", type: "image", asset: unreceiptedA, alt: "No Leak" }],
+        },
+      ],
+    });
+    assert.equal(opened.ui[1].children[0].asset, "", "open({ ui }) must strip unresolved image.asset");
+    assert.ok(!JSON.stringify(opened.ui).includes(home), "host path must not appear in open result");
+    assert.equal(panels.read(opened.job, 0).ui[1].children[0].asset, "");
+    await assert.rejects(() => panels.readAsset(opened.job, unreceiptedA), /not found/i);
+
+    const proj = panels.projection(contA);
+    proj.event("response.output_text.delta", {
+      delta: `\`\`\`ccui ${opened.job}\n${JSON.stringify({ patch: { id: "hdr", set: { text: "After" } } })}\n\`\`\`\n`,
+    });
+    assert.equal(panels.read(opened.job, 0).ui[0].text, "After", "unrelated patch must succeed with stripped image node");
+    assert.equal(panels.read(opened.job, 0).ui[1].children[0].asset, "");
+
+    // Patching a parent container's non-children field while it holds a stripped image child must succeed
+    proj.event("response.output_text.delta", {
+      delta: `\`\`\`ccui ${opened.job}\n${JSON.stringify({ patch: { id: "box", set: { gap: 16 } } })}\n\`\`\`\n`,
+    });
+    assert.equal(panels.read(opened.job, 0).ui[1].gap, 16);
+    assert.equal(panels.read(opened.job, 0).ui[1].children[0].asset, "");
+
+    // Patching image.asset to a verified same-thread asset rewrites to opaque img_* token
+    proj.event("response.output_text.delta", {
+      delta: `\`\`\`ccui ${opened.job}\n${JSON.stringify({ patch: { id: "pic", set: { asset: imgA1 } } })}\n\`\`\`\n`,
+    });
+    const readPatched = panels.read(opened.job, 0);
+    assert.match(readPatched.ui[1].children[0].asset, /^img_[0-9a-f]{12}$/);
+    assert.ok(!JSON.stringify(readPatched.ui).includes(home));
+    const assetData = await panels.readAsset(opened.job, readPatched.ui[1].children[0].asset);
+    assert.match(assetData.dataUrl, /^data:image\/png;base64,/);
+
+    // Patching another field keeps the existing img_* token intact
+    proj.event("response.output_text.delta", {
+      delta: `\`\`\`ccui ${opened.job}\n${JSON.stringify({ patch: { id: "pic", set: { alt: "Verified" } } })}\n\`\`\`\n`,
+    });
+    assert.equal(panels.read(opened.job, 0).ui[1].children[0].asset, readPatched.ui[1].children[0].asset);
+    assert.equal(panels.read(opened.job, 0).ui[1].children[0].alt, "Verified");
+
+    // Replacing ui with verified + unreceipted images rewrites verified to img_* and strips unreceipted to ""
+    proj.event("response.output_text.delta", {
+      delta: `\`\`\`ccui ${opened.job}\n${JSON.stringify({
+        ui: [
+          { id: "ok", type: "image", asset: imgA2, alt: "OK2" },
+          { id: "bad", type: "image", asset: unreceiptedA, alt: "Bad" },
+        ],
+      })}\n\`\`\`\n`,
+    });
+    proj.finish("complete");
+    const readUi = panels.read(opened.job, 0);
+    assert.match(readUi.ui[0].asset, /^img_[0-9a-f]{12}$/);
+    assert.equal(readUi.ui[1].asset, "");
+    assert.ok(!JSON.stringify(readUi.ui).includes(home));
+    assert.match((await panels.readAsset(opened.job, readUi.ui[0].asset)).dataUrl, /^data:image\/png;base64,/);
+    await assert.rejects(() => panels.readAsset(opened.job, unreceiptedA), /not found/i);
+  }
+
+  // 2. Cross-thread JSON UI stream must strip Thread A's path and refuse readAsset
+  {
+    const { job } = panels.open({ title: "Cross Thread JSON UI" });
+    const projB = panels.projection(contB);
+    projB.event("response.output_text.delta", {
+      delta: `\`\`\`ccui ${job}\n${JSON.stringify({ ui: [{ id: "stolen", type: "image", asset: imgA1, alt: "Stolen" }] })}\n\`\`\`\n`,
+    });
+    projB.finish("complete");
+    const readB = panels.read(job, 0);
+    assert.equal(readB.ui[0].asset, "");
+    assert.ok(!JSON.stringify(readB.ui).includes(home));
+    await assert.rejects(() => panels.readAsset(job, imgA1), /not found/i);
+  }
+
+  // 3. complete: true panel stays live until projection() resolves same-thread assets, then transitions to complete
+  {
+    const completeUiArgs = {
+      title: "Complete JSON Asset",
+      ui: [{ id: "pic", type: "image", asset: imgA1, alt: "Done" }],
+      complete: true,
+    };
+    panels.observeResponse(
+      { sourceScope: "codex", sessionId: "session:thread-json-A" },
+      {
+        id: "resp_complete_open_1",
+        status: "completed",
+        output: [{ type: "function_call", namespace: "ccui", name: "open_panel", call_id: "call_open_complete_1", arguments: JSON.stringify(completeUiArgs) }],
+      },
+    );
+    const openedComplete = panels.open(completeUiArgs);
+    assert.equal(openedComplete.ui[0].asset, "", "open_panel complete: true must not leak raw path before scope verification");
+    assert.ok(!JSON.stringify(openedComplete.ui).includes(home));
+    await assert.rejects(() => panels.readAsset(openedComplete.job, imgA1), /not found/i);
+
+    const beforeCont = panels.read(openedComplete.job, 0);
+    assert.equal(beforeCont.status, "live", "complete: true panel with pending asset must report live before continuation");
+    assert.equal(beforeCont.ui[0].asset, "");
+
+    const contCompleteA = extractCcuiRequestContinuation({
+      sourceScope: "codex",
+      sessionId: "session:thread-json-A",
+      input: [
+        { type: "function_call", namespace: "ccdx_images", name: "imagegen", call_id: "call_ja1", arguments: "{}" },
+        { type: "function_call_output", call_id: "call_ja1", output: JSON.stringify({ savedPath: imgA1 }) },
+        { type: "function_call_output", call_id: "call_open_complete_1", output: JSON.stringify(openedComplete) },
+      ],
+    });
+    panels.projection(contCompleteA);
+    assert.equal(openedComplete.ui[0].asset, "", "earlier open() return object must remain unmutated");
+    const readComplete = panels.read(openedComplete.job, 0);
+    assert.equal(readComplete.status, "complete");
+    assert.match(readComplete.ui[0].asset, /^img_[0-9a-f]{12}$/);
+    assert.ok(!JSON.stringify(readComplete.ui).includes(home));
+    const completeAsset = await panels.readAsset(openedComplete.job, readComplete.ui[0].asset);
+    assert.match(completeAsset.dataUrl, /^data:image\/png;base64,/);
+
+    // Cross-thread complete: true panel must fail closed and finish cleanly as complete
+    const crossArgs = {
+      title: "Cross Thread Complete",
+      ui: [{ id: "pic", type: "image", asset: imgA1, alt: "No" }],
+      complete: true,
+    };
+    const openedCross = panels.open(crossArgs);
+    const contCompleteB = extractCcuiRequestContinuation({
+      sourceScope: "codex",
+      sessionId: "session:thread-json-B",
+      input: [
+        { type: "function_call", namespace: "ccdx_images", name: "imagegen", call_id: "call_ja1", arguments: "{}" },
+        { type: "function_call_output", call_id: "call_ja1", output: JSON.stringify({ savedPath: imgA1 }) },
+        { type: "function_call", namespace: "ccui", name: "open_panel", call_id: "call_open_cross_b", arguments: JSON.stringify(crossArgs) },
+        { type: "function_call_output", call_id: "call_open_cross_b", output: JSON.stringify(openedCross) },
+      ],
+    });
+    panels.projection(contCompleteB);
+    const readCross = panels.read(openedCross.job, 0);
+    assert.equal(readCross.status, "complete");
+    assert.equal(readCross.ui[0].asset, "");
+    assert.ok(!JSON.stringify(readCross.ui).includes(home));
+    await assert.rejects(() => panels.readAsset(openedCross.job, imgA1), /not found/i);
+
+    // Isolated single-turn complete: true JSX panel registers & resolves verified same-thread asset
+    const completeJsxArgs = {
+      title: "Complete JSX Asset",
+      jsx: `<Image asset=${JSON.stringify(imgA2)} alt="JSX Done" />`,
+      complete: true,
+    };
+    const openedJsx = panels.open(completeJsxArgs);
+    assert.deepEqual(openedJsx.program.assets, []);
+    assert.ok(!JSON.stringify(openedJsx.program).includes(home));
+    const contCompleteJsxA = extractCcuiRequestContinuation({
+      sourceScope: "codex",
+      sessionId: "session:thread-json-A",
+      input: [
+        { type: "function_call", namespace: "ccdx_images", name: "imagegen", call_id: "call_ja2", arguments: "{}" },
+        { type: "function_call_output", call_id: "call_ja2", output: JSON.stringify({ savedPath: imgA2 }) },
+        { type: "function_call", namespace: "ccui", name: "open_panel", call_id: "call_open_jsx_a", arguments: JSON.stringify(completeJsxArgs) },
+        { type: "function_call_output", call_id: "call_open_jsx_a", output: JSON.stringify(openedJsx) },
+      ],
+    });
+    panels.projection(contCompleteJsxA);
+    const readJsxComplete = panels.read(openedJsx.job, 0);
+    assert.equal(readJsxComplete.status, "complete");
+    assert.equal(readJsxComplete.program.assets.length, 1);
+    assert.match(readJsxComplete.program.assets[0], /^img_[0-9a-f]{12}$/);
+    assert.ok(!JSON.stringify(readJsxComplete.program).includes(home));
+    assert.match((await panels.readAsset(openedJsx.job, readJsxComplete.program.assets[0])).dataUrl, /^data:image\/png;base64,/);
+  }
+});
+
+test("B8 lifecycle (mounted panel): complete: true JSON UI and JSX panels reading before Responses continuation receive same-thread opaque asset and promptly stop polling", async t => {
+  const { home, generatedRoot } = setupTempCodexHome(t);
+  const { filePath: imgA1 } = await writeThreadImageWithReceipt(generatedRoot, "thread-mount-A", "call_ma1", "ma1.png", PNG_1X1);
+  const { filePath: imgA2 } = await writeThreadImageWithReceipt(generatedRoot, "thread-mount-A", "call_ma2", "ma2.png", PNG_1X1_ALT);
+  const html = await panelHtml();
+  const store = createCcuiAssetStore({ home, env: {} });
+  const panels = createCcuiPanels(Date.now, { assetStore: store });
+
+  // 1. Long-poll mounted JSON UI panel reads BEFORE Responses continuation (and resists cross-thread hijack)
+  {
+    const args = {
+      title: "Mounted Complete JSON",
+      ui: [{ id: "pic", type: "image", asset: imgA1, alt: "Mounted JSON" }],
+      complete: true,
+    };
+    panels.observeResponse(
+      { sourceScope: "codex", sessionId: "session:thread-mount-A" },
+      {
+        id: "resp_mount_open_1",
+        status: "completed",
+        output: [{ type: "function_call", namespace: "ccui", name: "open_panel", call_id: "call_mount_open_1", arguments: JSON.stringify(args) }],
+      },
+    );
+    const opened = panels.open(args);
+    assert.equal(opened.ui[0].asset, "");
+    assert.ok(!JSON.stringify(opened).includes(home));
+
+    const harness = await mountCompleteWithLongPoll(html, opened);
+    try {
+      const root = harness.elements.get("ui-root");
+      const img = findAll(root, n => n.getAttribute("data-ui-id") === "pic")[0];
+      assert.ok(img);
+      assert.equal(img.getAttribute("src"), null, "initial stripped mount must not set src");
+
+      const firstPoll = hostCall(harness, "read_updates");
+      assert.ok(firstPoll);
+      assert.equal(firstPoll.params.arguments.since, 0);
+      assert.equal(firstPoll.params.arguments.waitMs, 12000);
+
+      let waitSettled = false;
+      const waitPromise = panels.readWait(
+        firstPoll.params.arguments.job,
+        firstPoll.params.arguments.since,
+        firstPoll.params.arguments.waitMs,
+      ).then(res => {
+        waitSettled = true;
+        return res;
+      });
+      await settle();
+      assert.equal(waitSettled, false, "read_updates before continuation must stay pending instead of completing early");
+
+      // Forged wrong-thread continuation referencing Thread A's job must NOT resolve or cancel Thread A's wait
+      const hijackCont = extractCcuiRequestContinuation({
+        sourceScope: "codex",
+        sessionId: "session:thread-mount-B",
+        input: [
+          { type: "function_call", namespace: "ccdx_images", name: "imagegen", call_id: "call_ma1", arguments: "{}" },
+          { type: "function_call_output", call_id: "call_ma1", output: JSON.stringify({ savedPath: imgA1 }) },
+          { type: "function_call_output", call_id: "call_mount_open_1", output: JSON.stringify(opened) },
+        ],
+      });
+      panels.projection(hijackCont);
+      await settle();
+      assert.equal(waitSettled, false, "wrong-thread projection must not prematurely terminate pending asset wait");
+
+      // Same-thread Responses continuation resolves ownership & registers opaque img_* asset
+      const contA = extractCcuiRequestContinuation({
+        sourceScope: "codex",
+        sessionId: "session:thread-mount-A",
+        input: [
+          { type: "function_call", namespace: "ccdx_images", name: "imagegen", call_id: "call_ma1", arguments: "{}" },
+          { type: "function_call_output", call_id: "call_ma1", output: JSON.stringify({ savedPath: imgA1 }) },
+          { type: "function_call_output", call_id: "call_mount_open_1", output: JSON.stringify(opened) },
+        ],
+      });
+      panels.projection(contA);
+      const resolvedUpdate = await waitPromise;
+      assert.equal(resolvedUpdate.status, "complete");
+      assert.equal(resolvedUpdate.revision, 1);
+      assert.match(resolvedUpdate.ui[0].asset, /^img_[0-9a-f]{12}$/);
+      assert.ok(!JSON.stringify(resolvedUpdate).includes(home));
+
+      hostReply(harness, firstPoll, resolvedUpdate);
+      await settle();
+
+      const assetReq = hostCall(harness, "read_asset");
+      assert.ok(assetReq, "mounted panel must fetch resolved opaque asset");
+      assert.equal(assetReq.params.arguments.asset, resolvedUpdate.ui[0].asset);
+      const assetData = await panels.readAsset(assetReq.params.arguments.job, assetReq.params.arguments.asset);
+      hostReply(harness, assetReq, assetData);
+      await settle();
+
+      assert.match(img.getAttribute("src") || "", /^data:image\/png;base64,/);
+      assert.equal(harness.elements.get("live-badge").textContent, "Complete");
+      assert.equal(harness.api.getRevision(), 1);
+
+      // Prompt termination: advancing polling timers must NOT trigger any further read_updates
+      harness.advanceTimers(50);
+      harness.advanceTimers(300);
+      await settle();
+      assert.equal(hostCalls(harness, "read_updates").length, 1, "polling must terminate immediately once resolved and complete");
+    } finally {
+      harness.cleanup();
+    }
+  }
+
+  // 2. Non-long-poll mounted JSON UI panel (read) stays alive before continuation, then resolves and stops polling
+  {
+    const args = {
+      title: "Mounted Non-Long-Poll JSON",
+      ui: [{ id: "pic", type: "image", asset: imgA1, alt: "Non Long Poll" }],
+      complete: true,
+    };
+    panels.observeResponse(
+      { sourceScope: "codex", sessionId: "session:thread-mount-A" },
+      {
+        id: "resp_mount_open_2",
+        status: "completed",
+        output: [{ type: "function_call", namespace: "ccui", name: "open_panel", call_id: "call_mount_open_2", arguments: JSON.stringify(args) }],
+      },
+    );
+    const opened = panels.open(args);
+    const harness = await mountDynamic(html, opened);
+    try {
+      const poll1 = hostCall(harness, "read_updates");
+      const before = panels.read(poll1.params.arguments.job, poll1.params.arguments.since);
+      assert.equal(before.status, "live");
+      assert.equal(before.ui[0].asset, "");
+      hostReply(harness, poll1, before);
+      await settle();
+
+      assert.ok(harness.scheduledMs().includes(300), "non-long-poll follow() must stay alive and schedule next poll");
+      harness.advanceTimers(300);
+      await settle();
+      assert.equal(hostCalls(harness, "read_updates").length, 2);
+
+      const contA = extractCcuiRequestContinuation({
+        sourceScope: "codex",
+        sessionId: "session:thread-mount-A",
+        input: [
+          { type: "function_call", namespace: "ccdx_images", name: "imagegen", call_id: "call_ma1", arguments: "{}" },
+          { type: "function_call_output", call_id: "call_ma1", output: JSON.stringify({ savedPath: imgA1 }) },
+          { type: "function_call_output", call_id: "call_mount_open_2", output: JSON.stringify(opened) },
+        ],
+      });
+      panels.projection(contA);
+
+      const poll2 = hostCall(harness, "read_updates");
+      const after = panels.read(poll2.params.arguments.job, poll2.params.arguments.since);
+      assert.equal(after.status, "complete");
+      assert.match(after.ui[0].asset, /^img_[0-9a-f]{12}$/);
+      hostReply(harness, poll2, after);
+      await settle();
+
+      const assetReq = hostCall(harness, "read_asset");
+      assert.ok(assetReq);
+      hostReply(harness, assetReq, await panels.readAsset(assetReq.params.arguments.job, assetReq.params.arguments.asset));
+      await settle();
+
+      const img = findAll(harness.elements.get("ui-root"), n => n.getAttribute("data-ui-id") === "pic")[0];
+      assert.match(img.getAttribute("src") || "", /^data:image\/png;base64,/);
+      assert.equal(harness.elements.get("live-badge").textContent, "Complete");
+
+      harness.advanceTimers(300);
+      await settle();
+      assert.equal(hostCalls(harness, "read_updates").length, 2, "non-long-poll loop must stop cleanly after resolution");
+    } finally {
+      harness.cleanup();
+    }
+  }
+
+  // 3. Long-poll mounted JSX v2 complete: true panel reads BEFORE continuation, then renders resolved <Image> and stops polling
+  {
+    const jsxArgs = {
+      title: "Mounted Complete JSX",
+      jsx: `<Image asset=${JSON.stringify(imgA2)} alt="Mounted JSX" />`,
+      complete: true,
+    };
+    panels.observeResponse(
+      { sourceScope: "codex", sessionId: "session:thread-mount-A" },
+      {
+        id: "resp_mount_jsx_1",
+        status: "completed",
+        output: [{ type: "function_call", namespace: "ccui", name: "open_panel", call_id: "call_mount_jsx_1", arguments: JSON.stringify(jsxArgs) }],
+      },
+    );
+    const openedJsx = panels.open(jsxArgs);
+    assert.deepEqual(openedJsx.program.assets, []);
+    assert.ok(!JSON.stringify(openedJsx).includes(home));
+
+    const harness = await mountCompleteWithLongPoll(html, openedJsx);
+    try {
+      const root = harness.elements.get("ui-root");
+      const img = findAll(root, n => n.tagName === "IMG")[0];
+      assert.ok(img);
+      assert.equal(img.getAttribute("src"), null);
+
+      const firstPoll = hostCall(harness, "read_updates");
+      let waitSettled = false;
+      const waitPromise = panels.readWait(
+        firstPoll.params.arguments.job,
+        firstPoll.params.arguments.since,
+        firstPoll.params.arguments.waitMs,
+      ).then(res => {
+        waitSettled = true;
+        return res;
+      });
+      await settle();
+      assert.equal(waitSettled, false, "JSX complete: true panel must wait for continuation before exiting");
+
+      const contJsxA = extractCcuiRequestContinuation({
+        sourceScope: "codex",
+        sessionId: "session:thread-mount-A",
+        input: [
+          { type: "function_call", namespace: "ccdx_images", name: "imagegen", call_id: "call_ma2", arguments: "{}" },
+          { type: "function_call_output", call_id: "call_ma2", output: JSON.stringify({ savedPath: imgA2 }) },
+          { type: "function_call_output", call_id: "call_mount_jsx_1", output: JSON.stringify(openedJsx) },
+        ],
+      });
+      panels.projection(contJsxA);
+      const resolvedUpdate = await waitPromise;
+      assert.equal(resolvedUpdate.status, "complete");
+      assert.equal(resolvedUpdate.revision, 1);
+      assert.equal(resolvedUpdate.program.assets.length, 1);
+      assert.match(resolvedUpdate.program.assets[0], /^img_[0-9a-f]{12}$/);
+      assert.ok(!JSON.stringify(resolvedUpdate).includes(home));
+
+      hostReply(harness, firstPoll, resolvedUpdate);
+      await settle();
+
+      const assetReq = hostCall(harness, "read_asset");
+      assert.ok(assetReq);
+      assert.equal(assetReq.params.arguments.asset, resolvedUpdate.program.assets[0]);
+      hostReply(harness, assetReq, await panels.readAsset(assetReq.params.arguments.job, assetReq.params.arguments.asset));
+      await settle();
+
+      assert.match(img.getAttribute("src") || "", /^data:image\/png;base64,/);
+      assert.equal(harness.elements.get("live-badge").textContent, "Complete");
+
+      harness.advanceTimers(50);
+      harness.advanceTimers(300);
+      await settle();
+      assert.equal(hostCalls(harness, "read_updates").length, 1, "JSX panel polling must stop promptly after resolution");
+    } finally {
+      harness.cleanup();
+    }
+  }
+});
+
+test("B8 lifecycle (bounded terminal outcomes): complete: true panel terminates promptly on rejected asset, pending deadline, no-asset fast path, and handles concurrent save_state", async t => {
+  const { home, generatedRoot } = setupTempCodexHome(t);
+  const { filePath: imgA1 } = await writeThreadImageWithReceipt(generatedRoot, "thread-term-A", "call_ta1", "ta1.png", PNG_1X1);
+  const { filePath: unreceiptedA } = writeThreadImage(generatedRoot, "thread-term-A", "ta-unreceipted.png", PNG_1X1);
+  const html = await panelHtml();
+  const store = createCcuiAssetStore({ home, env: {} });
+
+  // 1. Rejected/unreceipted asset wakes waiting read_updates IMMEDIATELY with complete + empty asset and stops polling
+  {
+    const panels = createCcuiPanels(Date.now, { assetStore: store });
+    const args = {
+      title: "Rejected Complete Asset",
+      ui: [{ id: "pic", type: "image", asset: unreceiptedA, alt: "No Receipt" }],
+      complete: true,
+    };
+    panels.observeResponse(
+      { sourceScope: "codex", sessionId: "session:thread-term-A" },
+      {
+        id: "resp_reject_1",
+        status: "completed",
+        output: [{ type: "function_call", namespace: "ccui", name: "open_panel", call_id: "call_reject_1", arguments: JSON.stringify(args) }],
+      },
+    );
+    const opened = panels.open(args);
+    const harness = await mountCompleteWithLongPoll(html, opened);
+    try {
+      const firstPoll = hostCall(harness, "read_updates");
+      const waitPromise = panels.readWait(
+        firstPoll.params.arguments.job,
+        firstPoll.params.arguments.since,
+        firstPoll.params.arguments.waitMs,
+      );
+      await settle();
+
+      const contRejected = extractCcuiRequestContinuation({
+        sourceScope: "codex",
+        sessionId: "session:thread-term-A",
+        input: [
+          { type: "function_call", namespace: "ccdx_images", name: "imagegen", call_id: "call_unrcpt", arguments: "{}" },
+          { type: "function_call_output", call_id: "call_unrcpt", output: JSON.stringify({ savedPath: unreceiptedA }) },
+          { type: "function_call_output", call_id: "call_reject_1", output: JSON.stringify(opened) },
+        ],
+      });
+      const started = Date.now();
+      panels.projection(contRejected);
+      const reply = await waitPromise;
+      assert.ok(Date.now() - started < 1000, "rejected asset continuation must wake waiter immediately without waiting full timeout");
+      assert.equal(reply.status, "complete");
+      assert.equal(reply.ui[0].asset, "");
+      assert.ok(!JSON.stringify(reply).includes(home));
+
+      hostReply(harness, firstPoll, reply);
+      await settle();
+
+      const img = findAll(harness.elements.get("ui-root"), n => n.getAttribute("data-ui-id") === "pic")[0];
+      assert.equal(img.getAttribute("src"), null);
+      assert.equal(hostCalls(harness, "read_asset").length, 0);
+      assert.equal(harness.elements.get("live-badge").textContent, "Complete");
+
+      harness.advanceTimers(50);
+      harness.advanceTimers(300);
+      await settle();
+      assert.equal(hostCalls(harness, "read_updates").length, 1, "polling must exit immediately on rejected asset");
+    } finally {
+      harness.cleanup();
+    }
+  }
+
+  // 2. Missing continuation (abandoned turn) terminates cleanly at bounded pendingAssetTimeoutMs deadline
+  {
+    let nowMs = 1_700_000_000_000;
+    const panels = createCcuiPanels(() => nowMs, { assetStore: store, pendingAssetTimeoutMs: 60 });
+    const opened = panels.open({
+      title: "Abandoned Complete Asset",
+      ui: [{ id: "pic", type: "image", asset: imgA1, alt: "Abandoned" }],
+      complete: true,
+    });
+    const harness = await mountCompleteWithLongPoll(html, opened);
+    // Test-owned ref'ed keepalive keeps Node's event loop alive (especially Node 22)
+    // while awaiting panels.readWait()'s production unref'ed deadline timer.
+    const keepalive = setInterval(() => {}, 20);
+    try {
+      const firstPoll = hostCall(harness, "read_updates");
+      const beforeDeadline = panels.read(opened.job, 0);
+      assert.equal(beforeDeadline.status, "live", "before deadline, read() must still report live");
+      assert.equal(beforeDeadline.ui[0].asset, "");
+
+      let waitSettled = false;
+      const started = Date.now();
+      const waitPromise = panels.readWait(
+        firstPoll.params.arguments.job,
+        firstPoll.params.arguments.since,
+        firstPoll.params.arguments.waitMs,
+      ).then(res => {
+        waitSettled = true;
+        return res;
+      });
+
+      // Still strictly before pendingAssetsDeadline: read() stays live and readWait() stays pending.
+      nowMs += 30;
+      assert.equal(panels.read(opened.job, 0).status, "live");
+      await Promise.resolve();
+      assert.equal(waitSettled, false, "readWait() must remain pending before pendingAssetsDeadline");
+
+      // Advance deterministic clock past pendingAssetsDeadline before the unref'ed readWait timer fires
+      // (without calling panels.read(), so settlement comes strictly from the production unref'ed timer).
+      nowMs += 30;
+      const reply = await waitPromise;
+      const elapsed = Date.now() - started;
+      assert.ok(elapsed < 5000, `pending asset deadline should settle promptly well before long-poll timeout (got ${elapsed}ms)`);
+      assert.equal(reply.status, "complete");
+      assert.equal(reply.ui[0].asset, "");
+      assert.ok(!JSON.stringify(reply).includes(home));
+
+      hostReply(harness, firstPoll, reply);
+      await settle();
+
+      assert.equal(harness.elements.get("live-badge").textContent, "Complete");
+      assert.equal(hostCalls(harness, "read_asset").length, 0);
+      harness.advanceTimers(50);
+      harness.advanceTimers(300);
+      await settle();
+      assert.equal(hostCalls(harness, "read_updates").length, 1, "polling must exit cleanly after pending asset deadline");
+    } finally {
+      clearInterval(keepalive);
+      harness.cleanup();
+    }
+  }
+
+  // 3. Concurrent save_state before Turn 2 continuation preserves user state and still delivers resolved asset
+  {
+    const panels = createCcuiPanels(Date.now, { assetStore: store });
+    const args = {
+      title: "Interactive Complete Asset",
+      ui: [
+        { id: "chk", type: "checkbox", key: "agree", label: "Agree" },
+        { id: "pic", type: "image", asset: imgA1, alt: "Interactive" },
+      ],
+      complete: true,
+    };
+    panels.observeResponse(
+      { sourceScope: "codex", sessionId: "session:thread-term-A" },
+      {
+        id: "resp_interactive_1",
+        status: "completed",
+        output: [{ type: "function_call", namespace: "ccui", name: "open_panel", call_id: "call_interactive_1", arguments: JSON.stringify(args) }],
+      },
+    );
+    const opened = panels.open(args);
+    const harness = await mountCompleteWithLongPoll(html, opened);
+    try {
+      const poll1 = hostCall(harness, "read_updates");
+      const wait1 = panels.readWait(poll1.params.arguments.job, poll1.params.arguments.since, poll1.params.arguments.waitMs);
+      await settle();
+
+      // User toggles checkbox and saves state BEFORE Responses Turn 2 arrives
+      const saved = panels.saveState(opened.job, { agree: true });
+      assert.equal(saved.status, "live");
+      assert.equal(saved.revision, 1);
+
+      const update1 = await wait1;
+      assert.equal(update1.status, "live");
+      assert.equal(update1.revision, 1);
+      assert.equal(update1.state.agree, true);
+      hostReply(harness, poll1, update1);
+      await settle();
+
+      harness.advanceTimers(50);
+      await settle();
+      const poll2 = hostCall(harness, "read_updates");
+      assert.equal(poll2.params.arguments.since, 1);
+      const wait2 = panels.readWait(poll2.params.arguments.job, poll2.params.arguments.since, poll2.params.arguments.waitMs);
+      await settle();
+
+      const contA = extractCcuiRequestContinuation({
+        sourceScope: "codex",
+        sessionId: "session:thread-term-A",
+        input: [
+          { type: "function_call", namespace: "ccdx_images", name: "imagegen", call_id: "call_ta1", arguments: "{}" },
+          { type: "function_call_output", call_id: "call_ta1", output: JSON.stringify({ savedPath: imgA1 }) },
+          { type: "function_call_output", call_id: "call_interactive_1", output: JSON.stringify(opened) },
+        ],
+      });
+      panels.projection(contA);
+      const update2 = await wait2;
+      assert.equal(update2.status, "complete");
+      assert.equal(update2.revision, 2);
+      assert.match(update2.ui[1].asset, /^img_[0-9a-f]{12}$/);
+      assert.equal(update2.state, undefined, "unchanged state is omitted on delta since=1");
+      assert.equal(panels.read(opened.job, 0).state.agree, true);
+
+      hostReply(harness, poll2, update2);
+      await settle();
+
+      const assetReq = hostCall(harness, "read_asset");
+      assert.ok(assetReq);
+      hostReply(harness, assetReq, await panels.readAsset(assetReq.params.arguments.job, assetReq.params.arguments.asset));
+      await settle();
+
+      const img = findAll(harness.elements.get("ui-root"), n => n.getAttribute("data-ui-id") === "pic")[0];
+      assert.match(img.getAttribute("src") || "", /^data:image\/png;base64,/);
+      assert.equal(harness.api.getState().agree, true);
+      assert.equal(harness.elements.get("live-badge").textContent, "Complete");
+
+      harness.advanceTimers(50);
+      harness.advanceTimers(300);
+      await settle();
+      assert.equal(hostCalls(harness, "read_updates").length, 2);
+    } finally {
+      harness.cleanup();
+    }
+  }
+
+  // 4. Server-side mcp_call complete: true panel resolves immediately via observeResponse when request carries sessionImageClaims
+  {
+    const panels = createCcuiPanels(Date.now, { assetStore: store });
+    const args = {
+      title: "Server MCP Call Complete",
+      ui: [{ id: "pic", type: "image", asset: imgA1, alt: "MCP" }],
+      complete: true,
+    };
+    const opened = panels.open(args);
+    const waitPromise = panels.readWait(opened.job, 0, 12000);
+    await settle();
+    const cont = extractCcuiRequestContinuation({
+      sourceScope: "codex",
+      sessionId: "session:thread-term-A",
+      input: [
+        { type: "function_call", namespace: "ccdx_images", name: "imagegen", call_id: "call_ta1", arguments: "{}" },
+        { type: "function_call_output", call_id: "call_ta1", output: JSON.stringify({ savedPath: imgA1 }) },
+      ],
+    });
+    panels.observeResponse(cont, {
+      id: "resp_mcp_call_complete",
+      status: "completed",
+      output: [{
+        type: "mcp_call",
+        id: "mcp_1",
+        server_label: "ccui",
+        name: "open_panel",
+        arguments: JSON.stringify(args),
+        output: JSON.stringify(opened),
+      }],
+    });
+    const res = await waitPromise;
+    assert.equal(res.status, "complete");
+    assert.match(res.ui[0].asset, /^img_[0-9a-f]{12}$/);
+    assert.match((await panels.readAsset(opened.job, res.ui[0].asset)).dataUrl, /^data:image\/png;base64,/);
+  }
+
+  // 5. complete: true panel WITHOUT pending assets (text or inline data: src) completes immediately with zero wait
+  {
+    const panels = createCcuiPanels(Date.now, { assetStore: store });
+    const inlineSrc = `data:image/png;base64,${PNG_1X1.toString("base64")}`;
+    const opened = panels.open({
+      title: "Inline Complete",
+      ui: [{ id: "inlinePic", type: "image", src: inlineSrc, alt: "Inline" }],
+      complete: true,
+    });
+    const started = Date.now();
+    const res = await panels.readWait(opened.job, 0, 12000);
+    assert.ok(Date.now() - started < 200, "complete: true panel without pending assets must return immediately");
+    assert.equal(res.status, "complete");
+    assert.equal(res.ui[0].src, inlineSrc);
+  }
 });

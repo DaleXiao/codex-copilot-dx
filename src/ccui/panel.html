@@ -911,28 +911,54 @@
   }
 
   function uiTable(entry, node) {
-    if (entry.staticNode === node) return;
+    const delegated = Boolean((node.searchable || node.sortable) && globalThis.__ccuiPrimitives?.renderTable);
+    if (entry.staticNode === node && Boolean(entry.delegated) === delegated) return;
     const columns = Array.isArray(node.columns) ? node.columns.slice(0, 12).map(item => typeof item === "string" ? { key: item, label: item } : item).filter(Boolean).map(item => ({ key: item.key, label: uiValue(item.label) })) : [];
     const rows = Array.isArray(node.rows) ? node.rows.slice(0, 64).map(row => Array.isArray(row) ? row.map(value => uiValue(value)) : row && typeof row === "object" ? Object.fromEntries(Object.entries(row).map(([key, value]) => [key, uiValue(value)])) : {}) : [];
-    const snap = [columns, rows, node.label, uiValue(node.label)];
+    const label = node.label !== undefined ? uiText(uiValue(node.label)) : undefined;
+    if (delegated) {
+      const snap = ["delegated-table", columns, rows, label, Boolean(node.searchable), Boolean(node.sortable)];
+      if (entry.delegated && uiStructEqual(entry.signature, snap)) { if (uiNodeIsStatic(node)) entry.staticNode = node; return; }
+      entry.delegated = true;
+      entry.signature = snap;
+      entry.staticNode = uiNodeIsStatic(node) ? node : null;
+      entry.element.className = "ui-node ui-table-block";
+      const rendered = globalThis.__ccuiPrimitives.renderTable({
+        label,
+        columns: columns.map(column => ({ key: column.key, label: uiText(column.label) })),
+        rows,
+        searchable: Boolean(node.searchable),
+        sortable: Boolean(node.sortable),
+      }, uiPrimitivesHost);
+      entry.element.replaceChildren(...rendered.children);
+      return;
+    }
+    if (entry.delegated) {
+      entry.delegated = false;
+      entry.signature = null;
+      entry.staticNode = null;
+      entry.element.className = "ui-node ui-table-wrap";
+      entry.element.replaceChildren(entry.parts.table);
+    }
+    const snap = ["table", columns, rows, node.label, label];
     if (uiStructEqual(entry.signature, snap)) { if (uiNodeIsStatic(node)) entry.staticNode = node; return; }
     entry.signature = snap;entry.staticNode = uiNodeIsStatic(node) ? node : null;
     const head = entry.parts.head, body = entry.parts.body;
-    uiAttr(entry.parts.table, "aria-label", node.label || (zh ? "表格" : "Table"));
+    uiAttr(entry.parts.table, "aria-label", label || (zh ? "表格" : "Table"));
     if (node.label) {
       entry.parts.caption ||= uiElement("caption", "ui-table-caption");
-      uiSetText(entry.parts.caption, uiValue(node.label));
+      uiSetText(entry.parts.caption, label);
       if ((entry.parts.caption.parentNode ?? entry.parts.caption.parent) !== entry.parts.table) entry.parts.table.insertBefore(entry.parts.caption, head);
     } else if (entry.parts.caption) entry.parts.caption.remove?.();
     head.replaceChildren();body.replaceChildren();
     const heading = uiElement("tr");
-    for (const column of columns) heading.append(uiElement("th", "", uiText(uiValue(column.label))));
+    for (const column of columns) heading.append(uiElement("th", "", uiText(column.label)));
     head.append(heading);
     for (const row of rows) {
       const tr = uiElement("tr");
       for (const [index, column] of columns.entries()) {
         const value = Array.isArray(row) ? row[index] : row?.[column.key];
-        tr.append(uiElement("td", "", uiText(uiValue(value))));
+        tr.append(uiElement("td", "", uiText(value)));
       }
       body.append(tr);
     }
@@ -1151,7 +1177,7 @@
         element.addEventListener("toggle", () => { const key = uiKey(entry.node.key) ? entry.node.key : id;if (uiState.get(key) !== element.open) uiSetState(key, element.open); });
       } else if (type === "image") element = uiElement("img", "ui-node ui-image");
       else return null;
-      entry = { element, type, parts, node, signature: null, rawOptions: null, staticNode: null, grid: null, composing: false, deferredSync: false, preCompValue: "", lastCompCommitValue: null, hasLastBound: false, lastBoundValue: undefined, forceSync: false };
+      entry = { element, type, parts, node, signature: null, delegated: false, rawOptions: null, staticNode: null, grid: null, composing: false, deferredSync: false, preCompValue: "", lastCompCommitValue: null, hasLastBound: false, lastBoundValue: undefined, forceSync: false };
       uiEntries.set(id, entry);
     }
     entry.node = node;uiSeen.add(id);
@@ -1263,20 +1289,42 @@
     }
     if (type === "button") { uiSetText(element, uiValue(node.label));uiAttr(element, "data-variant", uiVariants.has(node.variant) ? node.variant : "secondary");element.disabled = uiValue(node.disabled) === true; }
     if (type === "chart") {
-      if (node.kind && node.kind !== "line" && node.kind !== "bar" && globalThis.__ccuiPrimitives?.renderChart) {
-        if (entry.staticNode !== node) {
-          const evaluatedLabel = uiText(uiValue(node.label));
+      const delegated = Boolean(node.kind && node.kind !== "line" && node.kind !== "bar" && globalThis.__ccuiPrimitives?.renderChart);
+      if (delegated) {
+        if (!entry.delegated || entry.staticNode !== node) {
+          const label = uiText(uiValue(node.label));
           const evaluatedSeries = Array.isArray(node.series) ? node.series.map(s => ({ label: uiText(s.label), values: (s.values || []).map(v => uiValue(v)) })) : undefined;
           const evaluatedData = Array.isArray(node.data) ? node.data.map(d => ({ label: uiText(d.label), value: uiValue(d.value) })) : undefined;
-          const snap = ["v2-chart", node.kind, evaluatedLabel, node.labels, evaluatedSeries, evaluatedData, node.height, node.unit, node.max];
-          if (!uiStructEqual(entry.signature, snap)) {
+          const hasKey = uiKey(node.key);
+          const snap = ["delegated-chart", node.kind, label, node.labels, evaluatedSeries, evaluatedData, node.height, node.unit, node.max, hasKey ? node.key : null];
+          if (!entry.delegated || !uiStructEqual(entry.signature, snap)) {
+            entry.delegated = true;
             entry.signature = snap;
-            const rendered = globalThis.__ccuiPrimitives.renderChart({ ...node, label: evaluatedLabel, series: evaluatedSeries, data: evaluatedData }, v2Host);
+            const onSelect = hasKey
+              ? info => {
+                const key = uiKey(entry.node?.key) ? entry.node.key : null;
+                if (key && typeof info?.pointIndex === "number" && Number.isFinite(info.pointIndex)) {
+                  uiSetState(key, info.pointIndex);
+                }
+              }
+              : undefined;
+            const rendered = globalThis.__ccuiPrimitives.renderChart(
+              { ...node, label, series: evaluatedSeries, data: evaluatedData, onSelect },
+              uiPrimitivesHost,
+            );
             element.replaceChildren(...rendered.children);
           }
           entry.staticNode = uiNodeIsStatic(node) ? node : null;
         }
-      } else uiChart(entry, node);
+      } else {
+        if (entry.delegated) {
+          entry.delegated = false;
+          entry.signature = null;
+          entry.staticNode = null;
+          element.replaceChildren(parts.svg, parts.legend, parts.tooltip, parts.data);
+        }
+        uiChart(entry, node);
+      }
     }
     if (type === "table") uiTable(entry, node);
     if (type === "progress") { const value = uiNumber(uiValue(node.value)) ?? 0, max = uiNumber(uiValue(node.max)) ?? 100;uiSetText(parts.label, uiValue(node.label));parts.field.max = Math.max(1, max);parts.field.value = Math.min(max, Math.max(0, value));uiSetText(parts.value, formatNumber(max ? value / max * 100 : 0) + "%"); }
@@ -1285,39 +1333,52 @@
     if (type === "image") {
       const src = uiText(uiValue(node.src));
       const asset = uiText(uiValue(node.asset));
-      const mediaSig = `${src}|${asset}`;
+      const mediaSig = `${panel?.job || ""}|${src}|${asset}`;
       if (entry.signature !== mediaSig) {
         entry.signature = mediaSig;
         entry.assetSeq = (entry.assetSeq || 0) + 1;
         const seq = entry.assetSeq;
         entry.activeAsset = null;
-        if (/^data:image\/(?:png|jpeg|webp|gif);base64,[a-z0-9+/=]+$/i.test(src) && src.length <= 300000) uiAttr(element, "src", src);
+        const safeImg = /^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/;
+        if (safeImg.test(src) && src.length <= 300000) uiAttr(element, "src", src);
         else if (asset) {
           entry.activeAsset = asset;
           const cached = resolveV2Asset(asset, url => {
             if (entry.assetSeq !== seq || entry.activeAsset !== asset) return;
-            if (url) uiAttr(element, "src", url);
+            if (url && safeImg.test(url)) uiAttr(element, "src", url);
           });
-          if (cached) uiAttr(element, "src", cached);
+          if (cached && safeImg.test(cached)) uiAttr(element, "src", cached);
           else if (element.hasAttribute?.("src")) element.removeAttribute("src");
         } else if (element.hasAttribute?.("src")) element.removeAttribute("src");
       }
       uiAttr(element, "alt", uiText(uiValue(node.alt ?? node.label)));
     }
-    if (type === "diagram") {
+    if (type === "diagram" && uiDiagramValid(node)) {
       const autoLayout = Array.isArray(node.nodes) && node.nodes.some(n => n.x === undefined || n.y === undefined);
-      if (autoLayout && globalThis.__ccuiPrimitives?.renderDiagram) {
-        if (entry.staticNode !== node) {
-          const snap = ["v2-diagram", node.label, uiValue(node.label), node.direction, node.nodes, node.edges];
-          if (!uiStructEqual(entry.signature, snap)) {
+      const delegated = Boolean(autoLayout && globalThis.__ccuiPrimitives?.renderDiagram);
+      if (delegated) {
+        if (!entry.delegated || entry.staticNode !== node) {
+          const label = uiText(uiValue(node.label));
+          const snap = ["auto-diagram", node.label, label, node.direction, node.nodes, node.edges];
+          if (!entry.delegated || !uiStructEqual(entry.signature, snap)) {
+            entry.delegated = true;
             entry.signature = snap;
-            const rendered = globalThis.__ccuiPrimitives.renderDiagram(node, v2Host);
+            const rendered = globalThis.__ccuiPrimitives.renderDiagram({ ...node, label }, uiPrimitivesHost);
             element.replaceChildren(...rendered.children);
-            uiAttr(element, "viewBox", rendered.getAttribute("viewBox"));
+            uiAttr(element, "viewBox", rendered.getAttribute?.("viewBox"));
+            uiAttr(element, "role", rendered.getAttribute?.("role") || "img");
+            uiAttr(element, "aria-label", rendered.getAttribute?.("aria-label"));
           }
           entry.staticNode = uiNodeIsStatic(node) ? node : null;
         }
-      } else uiDiagram(entry, node);
+      } else {
+        if (entry.delegated) {
+          entry.delegated = false;
+          entry.signature = null;
+          entry.staticNode = null;
+        }
+        uiDiagram(entry, node);
+      }
     }
     return entry;
   }
@@ -1339,17 +1400,20 @@
     }).catch(() => {}).finally(() => v2AssetPending.delete(assetId));
     return null;
   }
-  const v2Host = {
+  const uiPrimitivesHost = {
     zh,
     formatNumber,
     resolveAsset: resolveV2Asset,
+    hasPendingRender: () => uiRenderPending,
+    flushRender() { if (uiRenderPending) renderDynamic(); },
+  };
+  const v2Host = {
+    ...uiPrimitivesHost,
     runEvent(fn, ...args) {
       v2EventSeq++;
       return ensureV2Sandbox()?.runEvent?.(fn, ...args);
     },
-    hasPendingRender: () => uiRenderPending,
     getEventSeq: () => v2EventSeq,
-    flushRender() { if (uiRenderPending) renderDynamic(); },
   };
   function ensureV2Sandbox() {
     if (v2Sandbox || !globalThis.__ccuiSandbox) return v2Sandbox;
@@ -1435,7 +1499,7 @@
     if (!Array.isArray(panel?.ui)) return;
     const focused = document.activeElement;
     uiSeen = new Set();uiChildren(uiRoot, panel.ui, "root");
-    for (const [id, entry] of uiEntries) if (!uiSeen.has(id)) { entry.element.remove?.();uiEntries.delete(id); }
+    for (const [id, entry] of uiEntries) if (!uiSeen.has(id)) { entry.assetSeq = (entry.assetSeq || 0) + 1;entry.activeAsset = null;entry.element.remove?.();uiEntries.delete(id); }
     if (focused && focused !== document.activeElement && uiRoot.contains?.(focused)) focused.focus?.({ preventScroll: true });
     uiRoot.hidden = false;
   }

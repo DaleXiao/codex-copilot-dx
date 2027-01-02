@@ -583,7 +583,7 @@
     } catch { return false; }
   }
 
-  function validateCcuiUi(value) {
+  function validateCcuiUi(value, { allowEmptyAssetIds = null } = {}) {
     if (!Array.isArray(value) || value.length > CCUI_LIMITS.nodes || jsonUtf8ByteLength(value, CCUI_LIMITS.bytes) > CCUI_LIMITS.bytes) {
       fail("CCUI interface exceeds its node or byte limit.");
     }
@@ -666,7 +666,7 @@
       if (item.type === "button" && !next.label) fail("CCUI buttons require a label.");
       if (item.type === "chart" && !next.series && !next.data) fail("CCUI charts require series or data.");
       if (item.type === "table" && !next.columns) fail("CCUI tables require columns.");
-      if (item.type === "image" && !next.src && !next.asset) fail("CCUI images require embedded data or an asset reference.");
+      if (item.type === "image" && !next.src && !next.asset && !(next.asset === "" && allowEmptyAssetIds?.has(next.id))) fail("CCUI images require embedded data or an asset reference.");
       if (item.type === "diagram" && !next.nodes) fail("CCUI diagrams require nodes.");
       return next;
     }
@@ -712,17 +712,27 @@
     if (!isPlainObject(patch) || Object.keys(patch).some(n => n !== "id" && n !== "set")
       || !isCcuiStateKey(patch.id) || !isPlainObject(patch.set) || !Object.keys(patch.set).length) fail("CCUI patch must name a node and provide fields.");
     let found = false;
+    const allowEmptyAssetIds = new Set();
+    function collectStripped(item) {
+      if (!item || typeof item !== "object") return;
+      if (item.type === "image" && item.asset === "") allowEmptyAssetIds.add(item.id);
+      if (Array.isArray(item.children)) item.children.forEach(collectStripped);
+    }
     function visit(node) {
+      if (node.type === "image" && node.asset === "" && !(node.id === patch.id && Object.hasOwn(patch.set, "asset"))) {
+        allowEmptyAssetIds.add(node.id);
+      }
       if (node.id === patch.id) {
         found = true;
         if (patch.set.id !== undefined && patch.set.id !== node.id || patch.set.type !== undefined && patch.set.type !== node.type) fail("CCUI patches cannot change node IDs or types.");
+        if (!Object.hasOwn(patch.set, "children") && Array.isArray(node.children)) node.children.forEach(collectStripped);
         return { ...node, ...patch.set };
       }
       return node.children ? { ...node, children: node.children.map(visit) } : node;
     }
     const next = nodes.map(visit);
     if (!found) fail("CCUI patch node does not exist.");
-    return validateCcuiUi(next);
+    return validateCcuiUi(next, allowEmptyAssetIds.size ? { allowEmptyAssetIds } : undefined);
   }
 
   function isValidCcuiUi(nodes, { allowEmpty = true } = {}) {

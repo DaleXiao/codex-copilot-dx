@@ -189,6 +189,7 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
 
     let predictionPacUrl = null;
     let predictionApp = null;
+    let predictionExecutable = null;
     let predictionProfile = null;
     let persistedPredictionRoute = false;
     let predictionConfigured = false;
@@ -200,6 +201,7 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
       if (preference.enabled && codexEnabled) {
         predictionPacUrl = running.data?.native_prediction_pac || null;
         predictionApp = preference.app?.app;
+        predictionExecutable = preference.app?.executable || null;
         predictionProfile = preference.app?.profile;
         const { hasInstalledPredictionRoute } = await import("./native-prediction-route.mjs");
         const { predictionPaths } = await import("./native-prediction-profile.mjs");
@@ -208,7 +210,7 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
       }
     } catch (error) { console.warn(status("warn", error.message)); }
     const imageHost = codexEnabled && imageEnabled && !daemonMode && autoLaunchEnabled() ? await (await clientIntegrations()).imageHostLaunch() : null;
-    if (codexEnabled && !daemonMode) await openCodex({ predictionPacUrl, predictionApp, predictionProfile, persistedPredictionRoute, imageHost,
+    if (codexEnabled && !daemonMode) await openCodex({ predictionPacUrl, predictionApp, predictionExecutable, predictionProfile, persistedPredictionRoute, imageHost,
       onPredictionRoute: route => { launchRoute = route; }, log: startupLogger("App") });
     console.log(predictionStartupCheck({ configured: predictionConfigured, bridge: predictionPacUrl ? "running" : "unknown", launch_route: launchRoute }));
     console.log(imageStartupCheck({ enabled: imageEnabled, prepared: Boolean(imageHost), skipped: imageMcpSkipped, autoLaunch: autoLaunchEnabled() }));
@@ -372,7 +374,7 @@ export async function runForegroundService({ CLI, LOCAL_VERSION, CLI_NAME }) {
 
     // Launch Codex when available. A running App is never forcibly restarted.
     const imageHost = codexEnabled && imageEnabled && !daemonMode && autoLaunchEnabled() ? await clientIntegration.imageHostLaunch() : null;
-    if (codexEnabled && !daemonMode) await openCodex({ predictionPacUrl: nativePrediction?.pacUrl, predictionApp: nativePrediction?.app, predictionProfile: nativePrediction?.profile, imageHost,
+    if (codexEnabled && !daemonMode) await openCodex({ predictionPacUrl: nativePrediction?.pacUrl, predictionApp: nativePrediction?.app, predictionExecutable: nativePrediction?.executable || null, predictionProfile: nativePrediction?.profile, imageHost,
       preparePredictionRoute: () => nativePrediction?.prepareRoute(), persistedPredictionRoute: persistentRoute?.status === "installed",
       onPredictionRoute: route => clientIntegration?.launched(route), log: startupLogger("App") });
     console.log(predictionStartupCheck(clientIntegration?.snapshot().prediction));

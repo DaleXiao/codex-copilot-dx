@@ -6,8 +6,10 @@ import path from "node:path";
 import { EventEmitter } from "node:events";
 import { controlCodexLaunch } from "../src/codex-launch-control.mjs";
 import { createApplicationControl } from "../src/application-control.mjs";
+import { prepareImageHostLaunch } from "../src/codex-image-host-launch.mjs";
+import { inspectCodexApp } from "../src/codex-app-control.mjs";
 import { createImageHostState } from "../src/image-control.mjs";
-import { openCodex } from "../src/launcher.mjs";
+import { macPredictionAppProcesses, openCodex } from "../src/launcher.mjs";
 import { readPredictionSettings, writePredictionSettings } from "../src/native-prediction-profile.mjs";
 import { writeServicePreference } from "../src/user-settings.mjs";
 
@@ -261,7 +263,7 @@ test("stale prediction bridge failing appCurrent never authorizes prediction lau
   assert.equal(launches[0].predictionPacUrl, undefined);
 });
 
-test("running App with verified PAC reports image_pending until an image-host connection is observed, while cold launch applies image env", async t => {
+test("running App with verified PAC activates existing process and reports image_pending until an image-host connection is observed, while cold launch applies image env", async t => {
   const f = fixture(t, { image: true, prediction: true, pending: false });
   const app = "/Applications/ChatGPT.app";
   const pacUrl = "http://127.0.0.1:1234/proxy.pac?v=2";
@@ -269,6 +271,7 @@ test("running App with verified PAC reports image_pending until an image-host co
 
   // 1. WebUI inventory is unavailable, App is already running with verified PAC, and no image-host connection is observed.
   const emptyState = createImageHostState({ alive: () => true });
+  const pendingActivations = [];
   const launchPending = () => controlCodexLaunch("open", {
     ...f.options,
     intent: "app",
@@ -277,6 +280,7 @@ test("running App with verified PAC reports image_pending until an image-host co
     readPrediction: () => ({ enabled: true, configured: true }),
     integration: { start: async () => native, pacUrl: () => pacUrl, launched() {} },
     inspect: async () => ({ status: "running", pid: 123, host: "unconfirmed", prediction_route: "verified" }),
+    appControl: async (targetApp, pid, action) => { pendingActivations.push([targetApp, pid, action]); return "sent"; },
     launch: options => openCodex({
       ...options,
       log() {},
@@ -288,10 +292,12 @@ test("running App with verified PAC reports image_pending until an image-host co
   assert.equal(pendingResult.status, "opened_with_pending");
   assert.equal(pendingResult.image_pending, true);
   assert.equal(pendingResult.prediction_pending, undefined);
+  assert.deepEqual(pendingActivations, [[app, 123, "activate"]]);
 
   // Even if an unrelated image host is live in state, inspect reporting host: "unconfirmed" keeps image_pending.
   const foreignState = createImageHostState({ alive: () => true });
   foreignState.report({ id: "11111111-1111-1111-1111-111111111111", pid: 999, event: "connected", source: "ccdx_launch" });
+  const foreignActivations = [];
   const foreignResult = await controlCodexLaunch("open", {
     ...f.options,
     intent: "app",
@@ -300,6 +306,7 @@ test("running App with verified PAC reports image_pending until an image-host co
     readPrediction: () => ({ enabled: true, configured: true }),
     integration: { start: async () => native, pacUrl: () => pacUrl, launched() {} },
     inspect: async () => ({ status: "running", pid: 123, host: "unconfirmed", prediction_route: "verified" }),
+    appControl: async (targetApp, pid, action) => { foreignActivations.push([targetApp, pid, action]); return "sent"; },
     launch: options => openCodex({
       ...options,
       log() {},
@@ -310,8 +317,10 @@ test("running App with verified PAC reports image_pending until an image-host co
   assert.equal(foreignResult.status, "opened_with_pending");
   assert.equal(foreignResult.image_pending, true);
   assert.equal(foreignResult.prediction_pending, undefined);
+  assert.deepEqual(foreignActivations, [[app, 123, "activate"]]);
 
   // End-to-end through WebUI application control when WebUI process inventory is unavailable.
+  pendingActivations.length = 0;
   const webControllerPending = createApplicationControl({
     platform: "darwin",
     home: f.home,
@@ -324,10 +333,12 @@ test("running App with verified PAC reports image_pending until an image-host co
   assert.equal(webPending.status, "opened");
   assert.equal(webPending.image_pending, true);
   assert.equal(webPending.prediction_pending, undefined);
+  assert.deepEqual(pendingActivations, [[app, 123, "activate"]]);
 
-  // 2. Already running App with verified PAC AND already-connected image host returns already_connected without spawning.
+  // 2. Already running App with verified PAC AND already-connected image host activates once and returns already_connected without spawning.
   const connectedState = createImageHostState({ alive: () => true });
   connectedState.report({ id: "22222222-2222-2222-2222-222222222222", pid: 456, event: "connected", source: "ccdx_launch" });
+  const connectedActivations = [];
   const launchConnected = () => controlCodexLaunch("open", {
     ...f.options,
     intent: "app",
@@ -340,6 +351,7 @@ test("running App with verified PAC reports image_pending until an image-host co
       assert.equal(hosts[0].pid, 456);
       return { status: "running", pid: 123, host: "connected", prediction_route: "verified" };
     },
+    appControl: async (targetApp, pid, action) => { connectedActivations.push([targetApp, pid, action]); return "sent"; },
     launch: options => openCodex({
       ...options,
       log() {},
@@ -351,7 +363,9 @@ test("running App with verified PAC reports image_pending until an image-host co
   assert.equal(connectedResult.status, "already_connected");
   assert.equal(connectedResult.image_pending, undefined);
   assert.equal(connectedResult.prediction_pending, undefined);
+  assert.deepEqual(connectedActivations, [[app, 123, "activate"]]);
 
+  connectedActivations.length = 0;
   const webControllerConnected = createApplicationControl({
     platform: "darwin",
     home: f.home,
@@ -364,8 +378,116 @@ test("running App with verified PAC reports image_pending until an image-host co
   assert.equal(webConnected.status, "focused");
   assert.equal(webConnected.image_pending, undefined);
   assert.equal(webConnected.prediction_pending, undefined);
+  assert.deepEqual(connectedActivations, [[app, 123, "activate"]]);
 
-  // 3. Cold launch applies image-host environment and PAC route -> opened_new_chat_required with no pending flags.
+  // 2b. Activation failure reports focus_unavailable with zero relaunches while preserving integration readiness flags.
+  for (const failure of [
+    { label: "refused", impl: async () => "refused" },
+    { label: "absent", impl: async () => "absent" },
+    { label: "different", impl: async () => "different" },
+    { label: "throws", impl: async () => { throw new Error("osascript failed"); } },
+  ]) {
+    const failedPendingActivations = [];
+    const launchFailedPending = () => controlCodexLaunch("open", {
+      ...f.options,
+      intent: "app",
+      configureClient: false,
+      state: emptyState,
+      readPrediction: () => ({ enabled: true, configured: true }),
+      integration: { start: async () => native, pacUrl: () => pacUrl, launched() {} },
+      inspect: async () => ({ status: "running", pid: 123, host: "unconfirmed", prediction_route: "verified" }),
+      appControl: async (targetApp, pid, action) => { failedPendingActivations.push([targetApp, pid, action]); return failure.impl(); },
+      launch: options => openCodex({
+        ...options,
+        log() {},
+        macAppProcesses: () => [{ pid: 123, readable: true, route: pacUrl }],
+        spawnImpl() { assert.fail(`activation failure (${failure.label}) must not relaunch App`); },
+      }),
+    });
+    const webFailedPendingController = createApplicationControl({
+      platform: "darwin",
+      home: f.home,
+      env: f.env,
+      inspect: async () => { throw new Error("WebUI inventory unavailable"); },
+      configuration: () => ({ state: "configured", revision: "v1" }),
+      openCodexApp: launchFailedPending,
+    });
+    const webFailedPending = await webFailedPendingController.action({ id: "codex", operation: "open" });
+    assert.equal(webFailedPending.status, "focus_unavailable", failure.label);
+    assert.equal(webFailedPending.image_pending, true, failure.label);
+    assert.equal(webFailedPending.prediction_pending, undefined, failure.label);
+    assert.equal(webFailedPending.app.status, "unknown", failure.label);
+    assert.deepEqual(failedPendingActivations, [[app, 123, "activate"]], failure.label);
+
+    const failedConnectedActivations = [];
+    const launchFailedConnected = () => controlCodexLaunch("open", {
+      ...f.options,
+      intent: "app",
+      configureClient: false,
+      state: connectedState,
+      readPrediction: () => ({ enabled: true, configured: true }),
+      integration: { start: async () => native, pacUrl: () => pacUrl, launched() {} },
+      inspect: async () => ({ status: "running", pid: 123, host: "connected", prediction_route: "verified" }),
+      appControl: async (targetApp, pid, action) => { failedConnectedActivations.push([targetApp, pid, action]); return failure.impl(); },
+      launch: options => openCodex({
+        ...options,
+        log() {},
+        macAppProcesses: () => [{ pid: 123, readable: true, route: pacUrl }],
+        spawnImpl() { assert.fail(`connected activation failure (${failure.label}) must not relaunch App`); },
+      }),
+    });
+    const webFailedConnectedController = createApplicationControl({
+      platform: "darwin",
+      home: f.home,
+      env: f.env,
+      inspect: async () => { throw new Error("WebUI inventory unavailable"); },
+      configuration: () => ({ state: "configured", revision: "v1" }),
+      openCodexApp: launchFailedConnected,
+    });
+    const webFailedConnected = await webFailedConnectedController.action({ id: "codex", operation: "open" });
+    assert.equal(webFailedConnected.status, "focus_unavailable", failure.label);
+    assert.equal(webFailedConnected.image_pending, undefined, failure.label);
+    assert.equal(webFailedConnected.prediction_pending, undefined, failure.label);
+    assert.equal(webFailedConnected.app.status, "unknown", failure.label);
+    assert.deepEqual(failedConnectedActivations, [[app, 123, "activate"]], failure.label);
+  }
+
+  // 2c. Pending prediction display flag is preserved independently across both activation success and activation failure.
+  const fPendingDisplay = fixture(t, { image: false, prediction: true, pending: true });
+  for (const activateOutcome of ["sent", "refused"]) {
+    const displayActivations = [];
+    const launchDisplayPending = () => controlCodexLaunch("open", {
+      ...fPendingDisplay.options,
+      intent: "app",
+      configureClient: false,
+      state: emptyState,
+      readPrediction: () => ({ enabled: true, configured: true, display_pending: true }),
+      nativeOperation: async () => ({ pending: true }),
+      integration: { start: async () => native, pacUrl: () => pacUrl, launched() {} },
+      appControl: async (targetApp, pid, action) => { displayActivations.push([targetApp, pid, action]); return activateOutcome; },
+      launch: options => openCodex({
+        ...options,
+        log() {},
+        macAppProcesses: () => [{ pid: 123, readable: true, route: pacUrl }],
+        spawnImpl() { assert.fail("verified running App must not relaunch"); },
+      }),
+    });
+    const controller = createApplicationControl({
+      platform: "darwin",
+      home: fPendingDisplay.home,
+      env: fPendingDisplay.env,
+      inspect: async () => { throw new Error("WebUI inventory unavailable"); },
+      configuration: () => ({ state: "configured", revision: "v1" }),
+      openCodexApp: launchDisplayPending,
+    });
+    const webDisplay = await controller.action({ id: "codex", operation: "open" });
+    assert.equal(webDisplay.status, activateOutcome === "sent" ? "opened" : "focus_unavailable");
+    assert.equal(webDisplay.prediction_pending, true);
+    assert.equal(webDisplay.image_pending, undefined);
+    assert.deepEqual(displayActivations, [[app, 123, "activate"]]);
+  }
+
+  // 3. Cold launch applies image-host environment and PAC route -> opened_new_chat_required with no pending flags and no activation.
   const spawnCalls = [];
   let coldInspections = 0;
   const coldResult = await controlCodexLaunch("open", {
@@ -376,6 +498,7 @@ test("running App with verified PAC reports image_pending until an image-host co
     readPrediction: () => ({ enabled: true, configured: true }),
     integration: { start: async () => native, pacUrl: () => pacUrl, launched() {} },
     inspect: async () => assert.fail("cold launch with applied image-host env does not need running-App inspection"),
+    appControl: async () => assert.fail("cold launch must not call appControl activate"),
     launch: options => openCodex({
       ...options,
       log() {},
@@ -395,4 +518,115 @@ test("running App with verified PAC reports image_pending until an image-host co
     "/usr/bin/open",
     [app, "--env", "CODEX_CLI_PATH=owned", "--env", "CCDX_IMAGE_HOST_SOURCE=ccdx_launch", "--args", `--proxy-pac-url=${pacUrl}`],
   ]]);
+});
+
+test("images-only launch carries verified custom executable through preparation, process matching, image-host inspection, and WebUI action", { skip: process.platform === "win32" && "macOS bundle paths" }, async t => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-image-only-custom-exec-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const env = {};
+  const app = path.join(home, "Applications", "Codex.app");
+  const customExecutable = path.join(app, "Contents", "MacOS", "CodexDesktop");
+  const bundledCli = path.join(app, "Contents", "Resources", "codex-cli", "CodexCLI.app", "Contents", "MacOS", "codex");
+  fs.mkdirSync(path.dirname(customExecutable), { recursive: true });
+  fs.mkdirSync(path.dirname(bundledCli), { recursive: true });
+  fs.writeFileSync(path.join(app, "Contents", "Info.plist"), "<string>com.openai.codex</string>");
+  fs.writeFileSync(customExecutable, "fixture-bin");
+  fs.writeFileSync(bundledCli, "fixture-cli");
+  writeServicePreference("image_enabled", true, { home, env });
+  writeServicePreference("prediction_enabled", false, { home, env });
+  writePredictionSettings({ version: 1, enabled: false, displayPending: false }, { home, env });
+
+  const prepare = opts => prepareImageHostLaunch({
+    ...opts,
+    discoverApp: async () => ({ app, executable: customExecutable }),
+    exec: async () => ({ stdout: "codex-cli 0.166.0" }),
+  });
+
+  const makePsSync = (running) => (_cmd, args) => {
+    if (args[0] === "-axo") return running ? `4242 ${customExecutable}\n` : "";
+    if (args[1] === "4242") return customExecutable;
+    throw new Error(`unexpected ps args: ${args.join(" ")}`);
+  };
+  const makePsAsync = (running, childHostPid = null) => async (_cmd, args) => {
+    if (args[0] === "-axo") {
+      const lines = [];
+      if (running) lines.push(`4242 1 ${customExecutable}`);
+      if (running && childHostPid) lines.push(`${childHostPid} 4242 /usr/local/bin/node`);
+      return { stdout: `${lines.join("\n")}\n` };
+    }
+    throw new Error(`unexpected async ps args: ${args.join(" ")}`);
+  };
+
+  const runWebOpen = async ({ running, connectedHostPid = null }) => {
+    const state = createImageHostState({ alive: () => true });
+    if (connectedHostPid) {
+      state.report({ id: "33333333-3333-3333-3333-333333333333", pid: connectedHostPid, event: "connected", source: "ccdx_launch" });
+    }
+    const spawnCalls = [];
+    const launchAction = () => controlCodexLaunch("open", {
+      home,
+      env,
+      platform: "darwin",
+      intent: "app",
+      configureClient: false,
+      state,
+      readSummary: () => ({ enabled: true, configured: true, selected_available: true }),
+      readPrediction: () => ({ enabled: false, configured: false }),
+      integration: { start: async () => null, pacUrl: () => null },
+      prepare,
+      inspect: (targetApp, hosts, inspectOpts) => inspectCodexApp(targetApp, hosts, {
+        ...inspectOpts,
+        exec: makePsAsync(running, connectedHostPid),
+      }),
+      launch: launchOpts => openCodex({
+        ...launchOpts,
+        log() {},
+        macAppProcesses: (targetApp, probeOpts) => macPredictionAppProcesses(targetApp, {
+          ...probeOpts,
+          exec: makePsSync(running),
+        }),
+        spawnImpl(command, args) {
+          spawnCalls.push([command, args]);
+          const child = new EventEmitter();
+          queueMicrotask(() => child.emit("exit", 0));
+          return child;
+        },
+      }),
+    });
+    const controller = createApplicationControl({
+      platform: "darwin",
+      home,
+      env,
+      inspect: async () => { throw new Error("WebUI inventory unavailable"); },
+      configuration: () => ({ state: "configured", revision: "v1" }),
+      openCodexApp: launchAction,
+    });
+    const webResult = await controller.action({ id: "codex", operation: "open" });
+    return { webResult, spawnCalls };
+  };
+
+  // 1. Existing App with custom executable and NO image-host connection -> detected as existing App, reports image_pending only.
+  const existingNoHost = await runWebOpen({ running: true, connectedHostPid: null });
+  assert.equal(existingNoHost.webResult.status, "opened");
+  assert.equal(existingNoHost.webResult.image_pending, true);
+  assert.equal(existingNoHost.webResult.prediction_pending, undefined);
+  assert.equal(existingNoHost.spawnCalls.length, 1);
+
+  // 2. Existing App with custom executable and CONNECTED image host -> detected as connected via custom executable, returns focused.
+  const existingConnected = await runWebOpen({ running: true, connectedHostPid: 4243 });
+  assert.equal(existingConnected.webResult.status, "focused");
+  assert.equal(existingConnected.webResult.image_pending, undefined);
+  assert.equal(existingConnected.webResult.prediction_pending, undefined);
+  assert.equal(existingConnected.spawnCalls.length, 1);
+
+  // 3. Cold launch with custom executable -> detected as stopped, applies --env, returns opened with no pending flags.
+  const cold = await runWebOpen({ running: false, connectedHostPid: null });
+  assert.equal(cold.webResult.status, "opened");
+  assert.equal(cold.webResult.image_pending, undefined);
+  assert.equal(cold.webResult.prediction_pending, undefined);
+  assert.equal(cold.spawnCalls.length, 1);
+  assert.equal(cold.spawnCalls[0][0], "/usr/bin/open");
+  assert.equal(cold.spawnCalls[0][1][0], app);
+  assert.ok(cold.spawnCalls[0][1].includes("--env"));
+  assert.ok(cold.spawnCalls[0][1].includes("CCDX_IMAGE_HOST_SOURCE=ccdx_launch"));
 });

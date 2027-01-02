@@ -49,14 +49,17 @@ test("an already running App is not relaunched and reports how to activate a mis
   assert.deepEqual(attempt.calls, [args]);assert.match(logs.join("\n"), /already running.*fully quit/i);
   assert.equal(imageState, "existing_app");
   logs.length = 0; imageState = null; routeState = null; opened = 0;
+  let existing = null;
   assert.equal(await openCodex({ env: { CCDX_AUTO_LAUNCH: "1" }, platform: "darwin", imageHost, macAppProcesses: running,
     predictionApp: imageHost.app, predictionPacUrl: "http://127.0.0.1:12345/proxy.pac", log: value => logs.push(value),
     onAppOpened: () => { opened++; },
+    onExistingApp: value => { existing = value; },
     onImageHost: value => { imageState = value; },
     onPredictionRoute: value => { routeState = value; },
     spawnImpl() { assert.fail("the running App must not be restarted"); } }), true);
   assert.match(logs.join("\n"), /already running.*fully quit/i);
   assert.equal(opened, 0);
+  assert.deepEqual(existing, { app: imageHost.app, pid: 123 });
   assert.equal(routeState, "verified");
   assert.equal(imageState, "existing_app");
   logs.length = 0; imageState = null;
@@ -70,6 +73,36 @@ test("an already running App is not relaunched and reports how to activate a mis
     onImageHost: value => { imageState = value; },
     macAppProcesses: () => [], log: value => logs.push(value) }), true);
   assert.equal(imageState, "applied");
+
+  // Images-only launch forwards imageHost.executable so a custom CFBundleExecutable is detected as running.
+  const customApp = "/Applications/Codex.app";
+  const customExecutable = `${customApp}/Contents/MacOS/CodexDesktop`;
+  const customHost = { app: customApp, executable: customExecutable, env: { CODEX_CLI_PATH: "/owned/image-host" } };
+  const customArgs = [customApp, "--env", "CODEX_CLI_PATH=/owned/image-host", "--env", "CCDX_IMAGE_HOST_SOURCE=ccdx_launch"];
+  const customAttempt = fakeSpawn({ [JSON.stringify(customArgs)]: 0 });
+  let customImageState = null, customExisting = null, seenProbeOpts = null;
+  assert.equal(await openCodex({
+    env: { CCDX_AUTO_LAUNCH: "1" },
+    platform: "darwin",
+    imageHost: customHost,
+    spawnImpl: customAttempt.spawnImpl,
+    log() {},
+    onExistingApp: value => { customExisting = value; },
+    onImageHost: value => { customImageState = value; },
+    macAppProcesses: (appPath, opts) => {
+      seenProbeOpts = { appPath, opts };
+      return macPredictionAppProcesses(appPath, {
+        ...opts,
+        exec(_cmd, psArgs) {
+          return psArgs[0] === "-axo" ? `4242 ${customExecutable}\n` : customExecutable;
+        },
+      });
+    },
+  }), true);
+  assert.equal(seenProbeOpts.appPath, customApp);
+  assert.equal(seenProbeOpts.opts?.executable, customExecutable);
+  assert.equal(customImageState, "existing_app");
+  assert.deepEqual(customExisting, { app: customApp, pid: 4242 });
 });
 
 test("autoLaunchEnabled honors disabling values", () => {

@@ -149,14 +149,14 @@ export function inspectImageHostLauncher({
   return { ...details, valid: true, status: "ready" };
 }
 
-export async function prepareImageHostLaunch({ env = process.env, home, platform = process.platform, host = "127.0.0.1", port = 2026,
+export async function prepareImageHostLaunch({ env = process.env, home, applicationsRoot, platform = process.platform, host = "127.0.0.1", port = 2026,
   discoverApp = installedPredictionApp, exec = execute, node = process.execPath,
   persistent = false,
   entry = defaultImageHostEntry(env) } = {}) {
   if (platform !== "darwin" || (!persistent && !servicePreferences({ env, home }).image_enabled)) return null;
   const wrapper = imageHostLauncherPath({ env, home });
   if (env.CODEX_CLI_PATH?.trim() && path.resolve(env.CODEX_CLI_PATH) !== wrapper) throw new Error("A custom Codex CLI route is already configured; image host setup was preserved");
-  const app = await discoverApp({ env, home, platform });
+  const app = await discoverApp({ env, home, platform, ...(applicationsRoot ? { applicationsRoot } : {}) });
   const codex = path.join(app.app, "Contents", "Resources", "codex-cli", "CodexCLI.app", "Contents", "MacOS", "codex");
   if (!fs.statSync(codex).isFile()) throw new Error("The verified App has no native Codex runtime");
   const result = await exec(codex, ["--version"], { encoding: "utf8", timeout: 3000, maxBuffer: 4096 });
@@ -174,5 +174,5 @@ export async function prepareImageHostLaunch({ env = process.env, home, platform
     + `exec ${hostCommand} "$@"\n`;
   fs.mkdirSync(path.dirname(wrapper), { recursive: true, mode: 0o700 });
   atomicWriteFileIfChangedSync(wrapper, content, { mode: 0o700 });fs.chmodSync(wrapper, 0o700);
-  return { app: app.app, env: { CODEX_CLI_PATH: wrapper } };
+  return { app: app.app, ...(app.executable ? { executable: app.executable } : {}), env: { CODEX_CLI_PATH: wrapper } };
 }

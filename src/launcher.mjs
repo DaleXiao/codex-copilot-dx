@@ -39,8 +39,8 @@ export function launchAttempts({ home = os.homedir() } = {}) {
   return [["-b", CODEX_BUNDLE_ID], ...appPathCandidates(home).map((candidate) => [candidate])];
 }
 
-export function macPredictionAppProcesses(app, { exec = execFileSync, home = os.homedir(), executable = null } = {}) {
-  if (!isAllowedCodexAppPath(app, { home })) throw new Error("Unknown macOS prediction App");
+export function macPredictionAppProcesses(app, { exec = execFileSync, home = os.homedir(), applicationsRoot, executable = null } = {}) {
+  if (!isAllowedCodexAppPath(app, { home, ...(applicationsRoot ? { applicationsRoot } : {}) })) throw new Error("Unknown macOS prediction App");
   const options = { encoding: "utf8", timeout: 2000, maxBuffer: 1024 * 1024 };
   const listing = exec("/bin/ps", ["-axo", "pid=,comm="], options);
   const executables = codexAppExecutablePaths(app, executable);
@@ -61,8 +61,8 @@ export function macPredictionAppProcesses(app, { exec = execFileSync, home = os.
   return rows;
 }
 
-export async function openCodex({ env = process.env, home = os.homedir(), spawnImpl = spawn, platform = process.platform, predictionPacUrl = null, predictionApp = null, predictionExecutable = null, predictionProfile = null, imageHost = null,
-  preparePredictionRoute, persistedPredictionRoute = false, onPredictionRoute = () => {}, onImageHost = () => {}, log = console.log,
+export async function openCodex({ env = process.env, home = os.homedir(), applicationsRoot, spawnImpl = spawn, platform = process.platform, predictionPacUrl = null, predictionApp = null, predictionExecutable = null, predictionProfile = null, imageHost = null,
+  preparePredictionRoute, persistedPredictionRoute = false, onPredictionRoute = () => {}, onImageHost = () => {}, onExistingApp = () => {}, log = console.log,
   bundleOnly = false, onAppOpened = () => {},
   resolveWindowsApp = installedWindowsPredictionApp, windowsAppProcesses = windowsPredictionAppProcesses,
   macAppProcesses = macPredictionAppProcesses } = {}) {
@@ -135,12 +135,24 @@ export async function openCodex({ env = process.env, home = os.homedir(), spawnI
   const imageArgs = platform === "darwin" && imageHost?.env?.CODEX_CLI_PATH
     ? ["--env", "CODEX_CLI_PATH=" + imageHost.env.CODEX_CLI_PATH, "--env", "CCDX_IMAGE_HOST_SOURCE=ccdx_launch"] : [];
   if (imageArgs.length) log(status("info", "Image host configured for the next Codex launch and new chats; a running App is not restarted"));
-  const imageApp = imageArgs.length && isAllowedCodexAppPath(imageHost.app, { home }) ? imageHost.app : null;
+  const pathOptions = { home, ...(applicationsRoot ? { applicationsRoot } : {}) };
+  const imageApp = imageArgs.length && isAllowedCodexAppPath(imageHost.app, pathOptions) ? imageHost.app : null;
   const warnRunningImageApp = () => log(status("warn", "Codex is already running. If the image tool is missing, fully quit the App and start it through CCDX."));
   const extraArgs = isPredictionPacUrl(predictionPacUrl)
-    && isAllowedCodexAppPath(predictionApp, { home })
+    && isAllowedCodexAppPath(predictionApp, pathOptions)
     ? ["--args", `--proxy-pac-url=${predictionPacUrl}`] : [];
-  const inspectMacProcesses = app => predictionExecutable ? macAppProcesses(app, { home, executable: predictionExecutable }) : macAppProcesses(app);
+  const executableFor = app => (app === predictionApp && predictionExecutable)
+    || (app === imageApp && imageHost?.executable)
+    || null;
+  const inspectMacProcesses = app => {
+    const executable = executableFor(app);
+    const opts = {
+      ...(home !== os.homedir() ? { home } : {}),
+      ...(applicationsRoot ? { applicationsRoot } : {}),
+      ...(executable ? { executable } : {}),
+    };
+    return Object.keys(opts).length ? macAppProcesses(app, opts) : macAppProcesses(app);
+  };
   if (extraArgs.length) {
     let sawRunning = false;
     try {
@@ -150,9 +162,11 @@ export async function openCodex({ env = process.env, home = os.homedir(), spawnI
         if (imageApp === predictionApp) warnRunningImageApp();
         if (imageArgs.length) onImageHost("existing_app");
         if (running.length === 1 && running[0].readable && running[0].route === predictionPacUrl) {
+          onExistingApp({ app: predictionApp, pid: running[0].pid });
           onPredictionRoute("verified");log(status("ok", "Codex already running"));return true;
         }
         if (running.length === 1 && running[0].readable && !running[0].route && persistedPredictionRoute) {
+          onExistingApp({ app: predictionApp, pid: running[0].pid });
           onPredictionRoute("persisted");log(status("info", "Codex already running"));return true;
         }
         throw new Error("Running Codex App uses an old or unverified prediction route. Fully quit the App, then open it from its CCDX page; no process was stopped");
@@ -183,9 +197,13 @@ export async function openCodex({ env = process.env, home = os.homedir(), spawnI
   let imageLaunchState = null;
   if (imageApp) {
     try {
-      if (inspectMacProcesses(imageApp).length) {
+      const running = inspectMacProcesses(imageApp);
+      if (running.length) {
         warnRunningImageApp();
         imageLaunchState = "existing_app";
+        if (running.length === 1 && Number.isSafeInteger(running[0].pid) && running[0].pid > 0) {
+          onExistingApp({ app: imageApp, pid: running[0].pid });
+        }
       } else {
         imageLaunchState = "applied";
       }

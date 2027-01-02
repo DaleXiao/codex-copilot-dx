@@ -85,8 +85,10 @@ test("launch files contain only executable paths and keep custom Codex routes", 
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-image-launch-test-"));t.after(() => fs.rm(root, { recursive: true, force: true }));
   const app = path.join(root, "ChatGPT.app"), codex = path.join(app, "Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex");
   await fs.mkdir(path.dirname(codex), { recursive: true });await fs.writeFile(codex, "fixture");
-  const options = { env: {}, home: root, platform: "darwin", discoverApp: async () => ({ app }), exec: async () => ({ stdout: "codex-cli 0.166.0-alpha.6" }), node: "/node path/node", entry: "/project path/host.mjs" };
+  const executable = path.join(app, "Contents/MacOS/CodexDesktop");
+  const options = { env: {}, home: root, platform: "darwin", discoverApp: async () => ({ app, executable }), exec: async () => ({ stdout: "codex-cli 0.166.0-alpha.6" }), node: "/node path/node", entry: "/project path/host.mjs" };
   const launch = await prepareImageHostLaunch(options);const source = await fs.readFile(launch.env.CODEX_CLI_PATH, "utf8");
+  assert.equal(launch.executable, executable);
   assert.match(source, /'\/node path\/node'/);assert.match(source, /http:\/\/127\.0\.0\.1:2026\/v1/);assert.doesNotMatch(source, /auth\.json|token|ephemeral/);
   await assert.rejects(() => prepareImageHostLaunch({ ...options, env: { CODEX_CLI_PATH: "/user/custom-codex" } }), /custom Codex/);
   assert.equal((await prepareImageHostLaunch({ ...options, env: { CCDX_AUTO_LAUNCH: "0" } })).env.CODEX_CLI_PATH, launch.env.CODEX_CLI_PATH, "Explicit preparation is independent of automatic App launch");

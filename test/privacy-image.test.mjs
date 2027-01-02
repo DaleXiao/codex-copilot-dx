@@ -2,21 +2,29 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { PassThrough, Readable, Writable } from "node:stream";
+import { Readable } from "node:stream";
 import { runInNewContext } from "node:vm";
 import sharp from "sharp";
 import { dashboardLanguage } from "../test-support/dashboard-language.mjs";
+import {
+  createFakePrivacyWorker,
+  createPrivacyFixture,
+  enableLocalPrivacy,
+  makePrivacyTempHome,
+  seedVerifiedPrivacyComponent,
+  sha256,
+  waitForCondition,
+  waitPendingDone,
+  writeFileSized,
+} from "../test-support/privacy-harness.mjs";
 import { createLocalPrivacy } from "../src/local-privacy.mjs";
 import { maskPrivacyImages, requestHasInlineImages } from "../src/privacy-image.mjs";
 import {
   createPrivacyModel,
-  PRIVACY_COMPONENT_ABI,
   PRIVACY_COMPONENT_RELEASE,
-  PRIVACY_MODEL_REVISION,
 } from "../src/privacy-model.mjs";
 import { readUserSettings, userSettingsPath } from "../src/user-settings.mjs";
 import {
@@ -29,8 +37,6 @@ import { runManagementCommand } from "../src/cli-management.mjs";
 import { parseCliArgs } from "../src/cli-options.mjs";
 import { createAntigravityHandler } from "../src/antigravity-handler.mjs";
 import { antigravityCopilotModels } from "../src/antigravity-models.mjs";
-
-const sha = value => createHash("sha256").update(value).digest("hex");
 
 async function makePngBase64(width = 32, height = 32, rgb = { r: 240, g: 240, b: 240 }) {
   const buf = await sharp({ create: { width, height, channels: 3, background: rgb } }).png().toBuffer();
@@ -49,58 +55,6 @@ async function makeAnimatedWebpBase64() {
     .webp({ delay: [100, 100] })
     .toBuffer();
   return buf.toString("base64");
-}
-
-function createPrivacyFixture(t, extra = {}, privacyOptions = {}) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-img-"));
-  const options = { home, env: {} };
-  let state = "not_downloaded";
-  let ocrState = "not_downloaded";
-  let unloaded = 0;
-  const model = {
-    snapshot: () => ({
-      state,
-      image_masking: true,
-      ppocr_supported: true,
-      system_ocr: "winocr",
-      ocr_engines: ["winocr", "ppocr"],
-      ocr_model_loaded: false,
-      ocr_model: { state: ocrState, download_bytes: 31190469, downloaded_bytes: ocrState === "installed" ? 31190469 : 0, error: null },
-    }),
-    installed: async () => state !== "not_downloaded",
-    download: async () => { state = "installed"; },
-    load: async () => { state = "ready"; },
-    find: async texts => texts.map(() => []),
-    stop: () => { state = "installed"; },
-    remove: async () => { state = "not_downloaded"; },
-    ocrInstalled: async () => ocrState === "installed",
-    downloadOcr: async () => { ocrState = "installed"; },
-    cancelOcrDownload: () => {},
-    removeOcr: async () => { ocrState = "not_downloaded"; },
-    unloadOcr: async () => { unloaded++; },
-    ocrImage: async () => ({ image_key: "k1", engine: "apple-vision", text: "" }),
-    redactImage: async () => ({ media_type: "image/png", data: "" }),
-    close() {},
-    busy: () => false,
-    ...extra,
-  };
-  const privacy = createLocalPrivacy({ ...options, model, ...privacyOptions });
-  t.after(() => {
-    privacy.close();
-    fs.rmSync(home, { recursive: true, force: true });
-  });
-  return { privacy, model, options, unloaded: () => unloaded, setOcrState: v => { ocrState = v; } };
-}
-
-async function enablePrivacy(f, { mode = "strict", images = true, ocrEngine } = {}) {
-  await f.privacy.action({ action: "enable", mode, revision: f.privacy.snapshot().revision });
-  for (let i = 0; i < 40 && f.privacy.snapshot().action_pending; i++) await new Promise(r => setTimeout(r, 5));
-  if (images) {
-    await f.privacy.action({ action: "images", images: true, revision: f.privacy.snapshot().revision });
-  }
-  if (ocrEngine) {
-    await f.privacy.action({ action: "ocr_engine", ocr_engine: ocrEngine, revision: f.privacy.snapshot().revision });
-  }
 }
 
 test("maskPrivacyImages extracts, deduplicates, and COW-replaces inline images across all 4 protocols", async () => {
@@ -236,7 +190,7 @@ test("maskPrivacyImages extracts, deduplicates, and COW-replaces inline images a
       ocrImage: async ({ data }) => {
         ocrCalls++;
         return {
-          image_key: sha(data).slice(0, 16),
+          image_key: sha256(data).slice(0, 16),
           engine: "apple-vision",
           text: data === pngA ? `密钥:${secretToken}` : "ordinary clean screenshot",
         };
@@ -280,17 +234,21 @@ test("image secrets share HMAC placeholders with prompt text and restore seamles
   const labelsPainted = [];
 
   const f = createPrivacyFixture(t, {
-    ocrImage: async ({ data }) => ({
-      image_key: sha(data).slice(0, 16),
-      engine: "apple-vision",
-      text: `token=${sharedToken} extra=${imageOnlyToken}`,
-    }),
-    redactImage: async ({ spans }) => {
-      labelsPainted.push(...spans.map(s => s.label));
-      return { media_type: "image/png", data: pngRedacted };
+    prefix: "ccdx-privacy-img-",
+    modelOptions: {
+      ocr: true,
+      ocrImage: async ({ data }) => ({
+        image_key: sha256(data).slice(0, 16),
+        engine: "apple-vision",
+        text: `token=${sharedToken} extra=${imageOnlyToken}`,
+      }),
+      redactImage: async ({ spans }) => {
+        labelsPainted.push(...spans.map(s => s.label));
+        return { media_type: "image/png", data: pngRedacted };
+      },
     },
   });
-  await enablePrivacy(f, { mode: "strict", images: true });
+  await enableLocalPrivacy(f.privacy, { mode: "strict", images: true });
 
   // 1) Shared secret in both prompt text and image receives the exact same placeholder.
   const bodyBoth = {
@@ -451,9 +409,13 @@ test("strict mode fails closed with distinct 503 codes while balanced mode passe
 
   for (const item of cases) {
     const f = createPrivacyFixture(t, {
-      ocrImage: async () => ({ unread: true, reason: item.reason }),
+      prefix: "ccdx-privacy-img-",
+      modelOptions: {
+        ocr: true,
+        ocrImage: async () => ({ unread: true, reason: item.reason }),
+      },
     });
-    await enablePrivacy(f, { mode: "strict", images: true });
+    await enableLocalPrivacy(f.privacy, { mode: "strict", images: true });
     await assert.rejects(
       f.privacy.prepare(reqBody, { protocol: "chat", client: "codex" }),
       { code: item.expectedCode, statusCode: 503 },
@@ -471,8 +433,7 @@ test("strict mode fails closed with distinct 503 codes while balanced mode passe
 });
 
 test("createPrivacyModel manages optional PP-OCRv6 download, SHA-256 verification, worker image IPC, and legacy fallback", async t => {
-  const home = await fsp.mkdtemp(path.join(os.tmpdir(), "ccdx-ocr-model-"));
-  t.after(() => fsp.rm(home, { recursive: true, force: true }));
+  const { home, env, cleanup } = makePrivacyTempHome(t, "ccdx-ocr-model-", { autoCleanup: false });
 
   const textWeights = Buffer.from("text-weights");
   const runnerBytes = Buffer.from("runner-binary");
@@ -480,9 +441,9 @@ test("createPrivacyModel manages optional PP-OCRv6 download, SHA-256 verificatio
   const recBytes = Buffer.from("rec-onnx-bytes");
   const ymlBytes = Buffer.from("Character:\n  character_dict:\n    - a\n");
   const ocrFiles = [
-    { name: "det.onnx", url: "https://huggingface.co/test/resolve/main/det.onnx", bytes: detBytes.length, sha256: sha(detBytes) },
-    { name: "rec.onnx", url: "https://huggingface.co/test/resolve/main/rec.onnx", bytes: recBytes.length, sha256: sha(recBytes) },
-    { name: "rec.yml", url: "https://huggingface.co/test/resolve/main/rec.yml", bytes: ymlBytes.length, sha256: sha(ymlBytes) },
+    { name: "det.onnx", url: "https://huggingface.co/test/resolve/main/det.onnx", bytes: detBytes.length, sha256: sha256(detBytes) },
+    { name: "rec.onnx", url: "https://huggingface.co/test/resolve/main/rec.onnx", bytes: recBytes.length, sha256: sha256(recBytes) },
+    { name: "rec.yml", url: "https://huggingface.co/test/resolve/main/rec.yml", bytes: ymlBytes.length, sha256: sha256(ymlBytes) },
   ];
   const fileContents = new Map([
     ["det.onnx", detBytes],
@@ -494,14 +455,13 @@ test("createPrivacyModel manages optional PP-OCRv6 download, SHA-256 verificatio
   let badHost = false;
   let workerCapabilities = { image_masking: true, system_ocr: "winocr", ocr_engines: ["winocr", "ppocr"], ocr_model_loaded: false };
   const sentJobs = [];
-  let child;
 
   const model = createPrivacyModel({
     home,
-    env: {},
+    env,
     platform: "win32",
     arch: "x64",
-    modelFiles: [{ name: "model", bytes: textWeights.length, sha256: sha(textWeights) }],
+    modelFiles: [{ name: "model", bytes: textWeights.length, sha256: sha256(textWeights) }],
     ocrModelFiles: ocrFiles,
     fetchImpl: async url => {
       const name = path.basename(new URL(url).pathname);
@@ -512,42 +472,25 @@ test("createPrivacyModel manages optional PP-OCRv6 download, SHA-256 verificatio
       Object.defineProperty(res, "url", { value: badHost ? "https://untrusted.example.com/det.onnx" : url });
       return res;
     },
-    spawnImpl: () => {
-      child = new EventEmitter();
-      child.stdout = new PassThrough();
-      child.stdin = new Writable({
-        write(chunk, _enc, done) {
-          const msg = JSON.parse(chunk.toString("utf8"));
-          sentJobs.push(msg);
-          if (msg.op === "ocr_image") {
-            setImmediate(() => child.stdout.write(JSON.stringify({ id: msg.id, image_key: "img1", engine: "ppocr", text: "hello" }) + "\n"));
-          } else if (msg.op === "redact_image") {
-            setImmediate(() => child.stdout.write(JSON.stringify({ id: msg.id, media_type: "image/png", data: "AAAA" }) + "\n"));
-          } else if (msg.op === "ocr_unload") {
-            setImmediate(() => child.stdout.write(JSON.stringify({ id: msg.id, ok: true }) + "\n"));
-          }
-          done();
-        },
-      });
-      child.kill = () => {};
-      setImmediate(() => child.stdout.write(JSON.stringify({ ready: true, backend: "CPU", ...workerCapabilities }) + "\n"));
-      return child;
-    },
+    spawnImpl: () => createFakePrivacyWorker({
+      ready: { ready: true, backend: "CPU", ...workerCapabilities },
+      onMessage: msg => {
+        sentJobs.push(msg);
+        if (msg.op === "ocr_image") return { id: msg.id, image_key: "img1", engine: "ppocr", text: "hello" };
+        if (msg.op === "redact_image") return { id: msg.id, media_type: "image/png", data: "AAAA" };
+        if (msg.op === "ocr_unload") return { id: msg.id, ok: true };
+        return undefined;
+      },
+    }),
   });
-  t.after(() => model.close());
+  t.after(() => { model.close(); cleanup(); });
 
   // Seed installed text model + runner receipt.
-  await fsp.mkdir(model.paths.model, { recursive: true });
-  await fsp.writeFile(path.join(model.paths.model, "model"), textWeights);
-  const runnerPath = path.join(model.paths.components, PRIVACY_COMPONENT_RELEASE, model.paths.name);
-  await fsp.mkdir(path.dirname(runnerPath), { recursive: true });
-  await fsp.writeFile(runnerPath, runnerBytes);
-  await fsp.writeFile(runnerPath + ".json", JSON.stringify({
+  seedVerifiedPrivacyComponent(model.paths, {
+    weights: textWeights,
     release: PRIVACY_COMPONENT_RELEASE,
-    sha256: sha(runnerBytes),
-    abi: PRIVACY_COMPONENT_ABI,
-    model_revision: PRIVACY_MODEL_REVISION,
-  }));
+    runnerBytes,
+  });
 
   assert.equal(await model.ocrInstalled(), false);
   assert.equal(model.snapshot().ocr_model.state, "not_downloaded");
@@ -605,8 +548,8 @@ test("createPrivacyModel manages optional PP-OCRv6 download, SHA-256 verificatio
 });
 
 test("local-privacy actions, settings backup restore, and CLI forwarding handle privacy_images and OCR lifecycle", async t => {
-  const f = createPrivacyFixture(t);
-  await enablePrivacy(f, { mode: "strict", images: false });
+  const f = createPrivacyFixture(t, { prefix: "ccdx-privacy-img-", modelOptions: { ocr: true } });
+  await enableLocalPrivacy(f.privacy, { mode: "strict", images: false });
   assert.equal(f.privacy.imagesEnabled(), false);
   assert.equal(f.privacy.snapshot().scope, "conversation_text");
 
@@ -616,7 +559,7 @@ test("local-privacy actions, settings backup restore, and CLI forwarding handle 
   assert.equal(f.privacy.snapshot().scope, "conversation_text_and_images");
 
   await f.privacy.action({ action: "ocr_download", revision: f.privacy.snapshot().revision });
-  for (let i = 0; i < 40 && f.privacy.snapshot().ocr_action_pending; i++) await new Promise(r => setTimeout(r, 5));
+  await waitPendingDone(f.privacy, { maxTicks: 40, intervalMs: 5, field: "ocr_action_pending" });
   assert.equal(f.privacy.snapshot().ocr_model.state, "installed");
 
   await f.privacy.action({ action: "ocr_engine", ocr_engine: "ppocr", revision: f.privacy.snapshot().revision });
@@ -629,7 +572,7 @@ test("local-privacy actions, settings backup restore, and CLI forwarding handle 
 
   // Disabling images triggers unloadOcr.
   await f.privacy.action({ action: "images", images: false, revision: f.privacy.snapshot().revision });
-  assert.equal(f.unloaded(), 1);
+  assert.equal(f.model.counts.ocrUnloads, 1);
   assert.equal(f.privacy.imagesEnabled(), false);
 
   // Removing main privacy model clears privacy_images as well.
@@ -815,15 +758,6 @@ test("Antigravity Copilot route masks raw PNG before sharp WebP compression when
   assert.ok(seenByPrivacyDisabled[0]?.startsWith("data:image/webp;base64,"), "default order keeps WebP compression before text-only privacy");
 });
 
-async function waitUntil(predicate, label, timeoutMs = 5000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (predicate()) return;
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
-  throw Error(`Timed out waiting for ${label}`);
-}
-
 test("legacy 1.6.16 upgrade, fallback, capability verification, fresh install, and Intel Mac boundary", async t => {
   const pngSecret = await makePngBase64(24, 24, { r: 255, g: 255, b: 255 });
   const pngMasked = await makePngBase64(24, 24, { r: 0, g: 0, b: 0 });
@@ -835,11 +769,11 @@ test("legacy 1.6.16 upgrade, fallback, capability verification, fresh install, a
   const detBytes = Buffer.from("det-model-bytes");
   const recBytes = Buffer.from("rec-model-bytes");
   const ymlBytes = Buffer.from("Character:\n  character_dict:\n    - a\n");
-  const modelFiles = [{ name: "model", bytes: textWeights.length, sha256: sha(textWeights) }];
+  const modelFiles = [{ name: "model", bytes: textWeights.length, sha256: sha256(textWeights) }];
   const ocrModelFiles = [
-    { name: "det.onnx", url: "https://huggingface.co/test/resolve/main/det.onnx", bytes: detBytes.length, sha256: sha(detBytes) },
-    { name: "rec.onnx", url: "https://huggingface.co/test/resolve/main/rec.onnx", bytes: recBytes.length, sha256: sha(recBytes) },
-    { name: "rec.yml", url: "https://huggingface.co/test/resolve/main/rec.yml", bytes: ymlBytes.length, sha256: sha(ymlBytes) },
+    { name: "det.onnx", url: "https://huggingface.co/test/resolve/main/det.onnx", bytes: detBytes.length, sha256: sha256(detBytes) },
+    { name: "rec.onnx", url: "https://huggingface.co/test/resolve/main/rec.onnx", bytes: recBytes.length, sha256: sha256(recBytes) },
+    { name: "rec.yml", url: "https://huggingface.co/test/resolve/main/rec.yml", bytes: ymlBytes.length, sha256: sha256(ymlBytes) },
   ];
   const hfMap = new Map([
     ["model", textWeights],
@@ -849,51 +783,30 @@ test("legacy 1.6.16 upgrade, fallback, capability verification, fresh install, a
   ]);
 
   const makeSpawn = ({ omitTargetImageCapability = false } = {}) => file => {
-    const isTarget = file.includes(PRIVACY_COMPONENT_RELEASE);
-    const advertisesImage = isTarget && !omitTargetImageCapability;
-    const child = new EventEmitter();
-    child.stdout = new PassThrough();
-    child.stdin = new Writable({
-      write(chunk, _enc, done) {
-        const msg = JSON.parse(chunk.toString("utf8"));
-        if (msg.op === "ocr_image") {
-          setImmediate(() => child.stdout.write(JSON.stringify({
-            id: msg.id,
-            image_key: "img-key",
-            engine: msg.engine === "ppocr" ? "ppocr" : "vision",
-            text: `SECRET ${imageSecret}`,
-          }) + "\n"));
-        } else if (msg.op === "redact_image") {
-          setImmediate(() => child.stdout.write(JSON.stringify({
-            id: msg.id,
-            media_type: "image/png",
-            data: pngMasked,
-          }) + "\n"));
-        } else if (msg.op === "ocr_unload") {
-          setImmediate(() => child.stdout.write(JSON.stringify({ id: msg.id, ok: true }) + "\n"));
-        } else if (Array.isArray(msg.texts)) {
-          setImmediate(() => child.stdout.write(JSON.stringify({ id: msg.id, found: msg.texts.map(() => []) }) + "\n"));
-        }
-        done();
+    const advertisesImage = file.includes(PRIVACY_COMPONENT_RELEASE) && !omitTargetImageCapability;
+    return createFakePrivacyWorker({
+      ready: {
+        ready: true,
+        backend: "CPU",
+        ...(advertisesImage ? { image_masking: true, system_ocr: "vision", ocr_engines: ["vision", "ppocr"] } : {}),
+      },
+      onMessage: msg => {
+        if (msg.op === "ocr_image") return { id: msg.id, image_key: "img-key", engine: msg.engine === "ppocr" ? "ppocr" : "vision", text: `SECRET ${imageSecret}` };
+        if (msg.op === "redact_image") return { id: msg.id, media_type: "image/png", data: pngMasked };
+        if (msg.op === "ocr_unload") return { id: msg.id, ok: true };
+        if (Array.isArray(msg.texts)) return { id: msg.id, found: msg.texts.map(() => []) };
+        return undefined;
       },
     });
-    child.kill = () => {};
-    setImmediate(() => child.stdout.write(JSON.stringify({
-      ready: true,
-      backend: "CPU",
-      ...(advertisesImage ? { image_masking: true, system_ocr: "vision", ocr_engines: ["vision", "ppocr"] } : {}),
-    }) + "\n"));
-    return child;
   };
 
   // 1) Legacy 1.6.16 install (in un-adopted legacyRoot privacy/): offline & SHA-256 mismatch fallback preserve text redaction, then real upgrade enables image OCR.
   {
-    const home = await fsp.mkdtemp(path.join(os.tmpdir(), "ccdx-upgrade-reg-"));
-    t.after(() => fsp.rm(home, { recursive: true, force: true }));
+    const { home, env, cleanup } = makePrivacyTempHome(t, "ccdx-upgrade-reg-", { autoCleanup: false });
     let downloadMode = "offline";
     const requests = [];
     const model = createPrivacyModel({
-      home, env: {}, platform: "darwin", arch: "arm64", modelFiles, ocrModelFiles,
+      home, env, platform: "darwin", arch: "arm64", modelFiles, ocrModelFiles,
       fetchImpl: async url => {
         requests.push(url);
         if (url.includes("huggingface.co")) {
@@ -904,7 +817,7 @@ test("legacy 1.6.16 upgrade, fallback, capability verification, fresh install, a
         }
         if (downloadMode === "offline") throw Error("simulated offline");
         if (url.endsWith(`/v${PRIVACY_COMPONENT_RELEASE}/SHA256SUMS`)) {
-          return new Response(`${sha(targetRunnerBytes)}  ${model.paths.name}\n`, { status: 200 });
+          return new Response(`${sha256(targetRunnerBytes)}  ${model.paths.name}\n`, { status: 200 });
         }
         if (url.endsWith(`/v${PRIVACY_COMPONENT_RELEASE}/${model.paths.name}`)) {
           return new Response(downloadMode === "corrupt" ? Buffer.from("tampered-runner") : targetRunnerBytes, { status: 200 });
@@ -913,22 +826,21 @@ test("legacy 1.6.16 upgrade, fallback, capability verification, fresh install, a
       },
       spawnImpl: makeSpawn(),
     });
-    const privacy = createLocalPrivacy({ home, env: {}, platform: "darwin", arch: "arm64", model });
-    t.after(() => { privacy.close(); model.close(); });
+    const privacy = createLocalPrivacy({ home, env, platform: "darwin", arch: "arm64", model });
+    t.after(() => { privacy.close(); model.close(); cleanup(); });
 
     // Seed verified 1.6.16 in legacyRoot (<cache>/codex-copilot-dx/privacy) to verify direct <= 1.6.16 migration too.
-    await fsp.mkdir(model.paths.legacyModel, { recursive: true });
-    await fsp.writeFile(path.join(model.paths.legacyModel, "model"), textWeights);
-    const legacyRunner = path.join(model.paths.legacyComponents, "1.6.16", model.paths.name);
-    await fsp.mkdir(path.dirname(legacyRunner), { recursive: true });
-    await fsp.writeFile(legacyRunner, legacyRunnerBytes, { mode: 0o700 });
-    await fsp.writeFile(legacyRunner + ".json", JSON.stringify({
-      release: "1.6.16", abi: PRIVACY_COMPONENT_ABI, model_revision: PRIVACY_MODEL_REVISION, sha256: sha(legacyRunnerBytes),
-    }));
+    seedVerifiedPrivacyComponent(model.paths, {
+      modelDir: model.paths.legacyModel,
+      weights: textWeights,
+      release: "1.6.16",
+      runnerPath: path.join(model.paths.legacyComponents, "1.6.16", model.paths.name),
+      runnerBytes: legacyRunnerBytes,
+    });
 
     // Enable while target v1.7.0 is offline: adopts & loads 1.6.16 text masking cleanly without breaking!
     await privacy.action({ action: "enable", mode: "strict", revision: privacy.snapshot().revision });
-    await waitUntil(() => !privacy.snapshot().action_pending && privacy.snapshot().state === "ready", "legacy 1.6.16 enable fallback ready");
+    await waitForCondition(() => !privacy.snapshot().action_pending && privacy.snapshot().state === "ready", "legacy 1.6.16 enable fallback ready");
     assert.equal(privacy.snapshot().enabled, true);
     assert.equal(privacy.snapshot().component_release, "1.6.16");
     assert.equal(privacy.snapshot().target_component_release, PRIVACY_COMPONENT_RELEASE);
@@ -939,7 +851,7 @@ test("legacy 1.6.16 upgrade, fallback, capability verification, fresh install, a
     // Turn on images while v1.7.0 serves corrupt bytes (SHA-256 mismatch): preserves 1.6.16 on disk & reports download_invalid.
     downloadMode = "corrupt";
     await privacy.action({ action: "images", images: true, revision: privacy.snapshot().revision });
-    await waitUntil(() => !privacy.snapshot().action_pending && privacy.snapshot().component_update_error === "ccdx_privacy_download_invalid", "corrupt upgrade error");
+    await waitForCondition(() => !privacy.snapshot().action_pending && privacy.snapshot().component_update_error === "ccdx_privacy_download_invalid", "corrupt upgrade error");
     assert.equal(privacy.snapshot().component_release, "1.6.16");
     assert.equal(privacy.snapshot().image_masking, false);
     assert.equal(fs.existsSync(model.paths.runner), false, "corrupt target binary must never be written to runner path");
@@ -981,7 +893,7 @@ test("legacy 1.6.16 upgrade, fallback, capability verification, fresh install, a
     requests.length = 0;
     downloadMode = "valid";
     await privacy.action({ action: "images", images: true, revision: privacy.snapshot().revision });
-    await waitUntil(() => !privacy.snapshot().action_pending && privacy.snapshot().component_release === PRIVACY_COMPONENT_RELEASE, "upgrade to target ready");
+    await waitForCondition(() => !privacy.snapshot().action_pending && privacy.snapshot().component_release === PRIVACY_COMPONENT_RELEASE, "upgrade to target ready");
     assert.equal(privacy.snapshot().image_masking, true);
     assert.equal(privacy.snapshot().system_ocr, "vision");
     assert.equal(privacy.snapshot().component_update, null);
@@ -998,25 +910,24 @@ test("legacy 1.6.16 upgrade, fallback, capability verification, fresh install, a
 
   // 2) Capability truthfulness: even if running target component version, omitting ready.image_masking keeps image_masking: false.
   {
-    const home = await fsp.mkdtemp(path.join(os.tmpdir(), "ccdx-cap-truth-"));
-    t.after(() => fsp.rm(home, { recursive: true, force: true }));
+    const { home, env, cleanup } = makePrivacyTempHome(t, "ccdx-cap-truth-", { autoCleanup: false });
     const model = createPrivacyModel({
-      home, env: {}, platform: "darwin", arch: "arm64", modelFiles, ocrModelFiles,
+      home, env, platform: "darwin", arch: "arm64", modelFiles, ocrModelFiles,
       fetchImpl: async url => {
         if (url.includes("huggingface.co")) {
           const res = new Response(textWeights, { status: 200 });
           Object.defineProperty(res, "url", { value: url });
           return res;
         }
-        return new Response(url.endsWith("SHA256SUMS") ? `${sha(targetRunnerBytes)}  ${model.paths.name}\n` : targetRunnerBytes, { status: 200 });
+        return new Response(url.endsWith("SHA256SUMS") ? `${sha256(targetRunnerBytes)}  ${model.paths.name}\n` : targetRunnerBytes, { status: 200 });
       },
       spawnImpl: makeSpawn({ omitTargetImageCapability: true }),
     });
-    const privacy = createLocalPrivacy({ home, env: {}, platform: "darwin", arch: "arm64", model });
-    t.after(() => { privacy.close(); model.close(); });
+    const privacy = createLocalPrivacy({ home, env, platform: "darwin", arch: "arm64", model });
+    t.after(() => { privacy.close(); model.close(); cleanup(); });
 
     await privacy.action({ action: "enable", mode: "strict", revision: privacy.snapshot().revision });
-    await waitUntil(() => !privacy.snapshot().action_pending && privacy.snapshot().state === "ready", "unadvertised target ready");
+    await waitForCondition(() => !privacy.snapshot().action_pending && privacy.snapshot().state === "ready", "unadvertised target ready");
     assert.equal(privacy.snapshot().component_release, PRIVACY_COMPONENT_RELEASE);
     assert.equal(privacy.snapshot().image_masking, false, "must never assume image_masking from release number alone");
     await privacy.action({ action: "images", images: true, revision: privacy.snapshot().revision });
@@ -1028,11 +939,10 @@ test("legacy 1.6.16 upgrade, fallback, capability verification, fresh install, a
 
   // 3) Fresh install: default OS OCR downloads 0 OCR files; on-demand PP-OCRv6 downloads independently and verifies SHA-256.
   {
-    const home = await fsp.mkdtemp(path.join(os.tmpdir(), "ccdx-fresh-ocr-"));
-    t.after(() => fsp.rm(home, { recursive: true, force: true }));
+    const { home, env, cleanup } = makePrivacyTempHome(t, "ccdx-fresh-ocr-", { autoCleanup: false });
     const requests = [];
     const model = createPrivacyModel({
-      home, env: {}, platform: "win32", arch: "x64", modelFiles, ocrModelFiles,
+      home, env, platform: "win32", arch: "x64", modelFiles, ocrModelFiles,
       fetchImpl: async url => {
         requests.push(url);
         if (url.includes("huggingface.co")) {
@@ -1041,15 +951,15 @@ test("legacy 1.6.16 upgrade, fallback, capability verification, fresh install, a
           Object.defineProperty(res, "url", { value: url });
           return res;
         }
-        return new Response(url.endsWith("SHA256SUMS") ? `${sha(targetRunnerBytes)}  ${model.paths.name}\n` : targetRunnerBytes, { status: 200 });
+        return new Response(url.endsWith("SHA256SUMS") ? `${sha256(targetRunnerBytes)}  ${model.paths.name}\n` : targetRunnerBytes, { status: 200 });
       },
       spawnImpl: makeSpawn(),
     });
-    const privacy = createLocalPrivacy({ home, env: {}, platform: "win32", arch: "x64", model });
-    t.after(() => { privacy.close(); model.close(); });
+    const privacy = createLocalPrivacy({ home, env, platform: "win32", arch: "x64", model });
+    t.after(() => { privacy.close(); model.close(); cleanup(); });
 
     await privacy.action({ action: "enable", mode: "strict", revision: privacy.snapshot().revision });
-    await waitUntil(() => !privacy.snapshot().action_pending && privacy.snapshot().state === "ready", "fresh win32-x64 ready");
+    await waitForCondition(() => !privacy.snapshot().action_pending && privacy.snapshot().state === "ready", "fresh win32-x64 ready");
     assert.ok(requests.some(u => u.endsWith(`/v${PRIVACY_COMPONENT_RELEASE}/SHA256SUMS`)));
     assert.ok(requests.some(u => u.endsWith(`/v${PRIVACY_COMPONENT_RELEASE}/ccdx-privacy-guard-1-win32-x64.exe`)));
     assert.equal(requests.some(u => u.includes("det.onnx") || u.includes("rec.onnx")), false);
@@ -1062,7 +972,7 @@ test("legacy 1.6.16 upgrade, fallback, capability verification, fresh install, a
 
     // Independent PP-OCRv6 download + activation.
     await privacy.action({ action: "ocr_download", revision: privacy.snapshot().revision });
-    await waitUntil(() => !privacy.snapshot().ocr_action_pending && privacy.snapshot().ocr_model.state === "installed", "ppocr installed");
+    await waitForCondition(() => !privacy.snapshot().ocr_action_pending && privacy.snapshot().ocr_model.state === "installed", "ppocr installed");
     await privacy.action({ action: "ocr_engine", ocr_engine: "ppocr", revision: privacy.snapshot().revision });
     const ppSession = await privacy.prepareSession({ messages: [{ role: "user", content: [{ type: "image_url", image_url: { url: `data:image/png;base64,${pngSecret}` } }] }] }, { protocol: "chat", client: "codex" });
     assert.equal(privacy.snapshot().last_check.redacted_images, 1);
@@ -1071,10 +981,9 @@ test("legacy 1.6.16 upgrade, fallback, capability verification, fresh install, a
 
   // 4) Intel Mac (darwin-x64) explicit platform boundary: targets 1.3.13, rejects enabling images/OCR, fails closed if migrated.
   {
-    const home = await fsp.mkdtemp(path.join(os.tmpdir(), "ccdx-intel-mac-"));
-    t.after(() => fsp.rm(home, { recursive: true, force: true }));
+    const { home, env, cleanup } = makePrivacyTempHome(t, "ccdx-intel-mac-", { autoCleanup: false });
     const model = createPrivacyModel({
-      home, env: {}, platform: "darwin", arch: "x64", modelFiles, ocrModelFiles,
+      home, env, platform: "darwin", arch: "x64", modelFiles, ocrModelFiles,
       fetchImpl: async url => {
         if (url.includes("huggingface.co")) {
           const res = new Response(textWeights, { status: 200 });
@@ -1082,15 +991,15 @@ test("legacy 1.6.16 upgrade, fallback, capability verification, fresh install, a
           return res;
         }
         assert.ok(url.includes("/v1.3.13/"), `Intel Mac must fetch v1.3.13, got ${url}`);
-        return new Response(url.endsWith("SHA256SUMS") ? `${sha(legacyRunnerBytes)}  ${model.paths.name}\n` : legacyRunnerBytes, { status: 200 });
+        return new Response(url.endsWith("SHA256SUMS") ? `${sha256(legacyRunnerBytes)}  ${model.paths.name}\n` : legacyRunnerBytes, { status: 200 });
       },
       spawnImpl: makeSpawn({ omitTargetImageCapability: true }),
     });
-    const privacy = createLocalPrivacy({ home, env: {}, platform: "darwin", arch: "x64", model });
-    t.after(() => { privacy.close(); model.close(); });
+    const privacy = createLocalPrivacy({ home, env, platform: "darwin", arch: "x64", model });
+    t.after(() => { privacy.close(); model.close(); cleanup(); });
 
     await privacy.action({ action: "enable", mode: "strict", revision: privacy.snapshot().revision });
-    await waitUntil(() => !privacy.snapshot().action_pending && privacy.snapshot().state === "ready", "intel mac ready");
+    await waitForCondition(() => !privacy.snapshot().action_pending && privacy.snapshot().state === "ready", "intel mac ready");
     assert.equal(privacy.snapshot().target_component_release, "1.3.13");
     assert.equal(privacy.snapshot().component_release, "1.3.13");
     assert.equal(privacy.snapshot().image_masking_supported, false);
@@ -1110,7 +1019,7 @@ test("legacy 1.6.16 upgrade, fallback, capability verification, fresh install, a
     );
 
     // Migrated settings with privacy_images: true on Intel Mac: Strict blocks with platform_unsupported, Balanced marks unread, disable works.
-    const settingsFile = userSettingsPath({ home, env: {} });
+    const settingsFile = userSettingsPath({ home, env });
     const saved = JSON.parse(await fsp.readFile(settingsFile, "utf8"));
     await fsp.writeFile(settingsFile, JSON.stringify({ ...saved, privacy_images: true }, null, 2) + "\n");
     const imgReq = {
@@ -1185,21 +1094,12 @@ test("maskPrivacyImages trims NER label prefixes so screenshot redaction covers 
 });
 
 test("installed 1.7.0 and 1.7.3 components upgrade cleanly to 1.7.4 through local privacy across macOS and Windows targets", async t => {
-  const sha = buf => createHash("sha256").update(buf).digest("hex");
-  const waitUntil = async (fn, label, timeoutMs = 5000) => {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (fn()) return;
-      await new Promise(resolve => setTimeout(resolve, 10));
-    }
-    throw Error(`Timed out waiting for ${label}`);
-  };
   const pngSecret = await makePngBase64(32, 32, { r: 255, g: 255, b: 255 });
   const pngMasked = await makePngBase64(32, 32, { r: 0, g: 0, b: 0 });
   const textSecret = ["g", "hp_"].join("") + "w".repeat(36);
   const imageSecret = "AKIA" + "Q".repeat(16);
   const textWeights = Buffer.from("synthetic-text-model-weights-173");
-  const modelFiles = [{ name: "model", bytes: textWeights.length, sha256: sha(textWeights) }];
+  const modelFiles = [{ name: "model", bytes: textWeights.length, sha256: sha256(textWeights) }];
 
   for (const [previousRelease, supersededRelease] of [["1.7.0", "1.6.16"], ["1.7.3", "1.7.0"]]) {
     for (const { platform, arch, systemOcr } of [
@@ -1207,8 +1107,7 @@ test("installed 1.7.0 and 1.7.3 components upgrade cleanly to 1.7.4 through loca
       { platform: "win32", arch: "x64", systemOcr: "winocr" },
       { platform: "win32", arch: "arm64", systemOcr: "winocr" },
     ]) {
-      const home = await fsp.mkdtemp(path.join(os.tmpdir(), `ccdx-local-${previousRelease}-${platform}-${arch}-`));
-      t.after(() => fsp.rm(home, { recursive: true, force: true }));
+      const { home, env, cleanup } = makePrivacyTempHome(t, `ccdx-local-${previousRelease}-${platform}-${arch}-`, { autoCleanup: false });
       const runnerPrevBytes = Buffer.from(`${previousRelease}-runner-${platform}-${arch}`);
       const runnerTargetBytes = Buffer.from(`1.7.4-runner-${platform}-${arch}`);
       const requests = [];
@@ -1217,7 +1116,7 @@ test("installed 1.7.0 and 1.7.3 components upgrade cleanly to 1.7.4 through loca
 
       const model = createPrivacyModel({
         home,
-        env: {},
+        env,
         platform,
         arch,
         modelFiles,
@@ -1225,7 +1124,7 @@ test("installed 1.7.0 and 1.7.3 components upgrade cleanly to 1.7.4 through loca
           requests.push(url);
           if (downloadMode === "offline") throw Error("simulated offline");
           if (url.endsWith(`/v${PRIVACY_COMPONENT_RELEASE}/SHA256SUMS`)) {
-            return new Response(`${sha(runnerTargetBytes)}  ${model.paths.name}\n`, { status: 200 });
+            return new Response(`${sha256(runnerTargetBytes)}  ${model.paths.name}\n`, { status: 200 });
           }
           if (url.endsWith(`/v${PRIVACY_COMPONENT_RELEASE}/${model.paths.name}`)) {
             return new Response(downloadMode === "corrupt" ? Buffer.from("corrupt-174-runner") : runnerTargetBytes, { status: 200 });
@@ -1235,70 +1134,42 @@ test("installed 1.7.0 and 1.7.3 components upgrade cleanly to 1.7.4 through loca
         spawnImpl: file => {
           spawned.push(file);
           const isTarget = file.includes(PRIVACY_COMPONENT_RELEASE);
-          const child = new EventEmitter();
-          child.stdout = new PassThrough();
-          child.stdin = new Writable({
-            write(chunk, _enc, done) {
-              const msg = JSON.parse(chunk.toString("utf8"));
-              if (msg.op === "ocr_image") {
-                setImmediate(() => child.stdout.write(JSON.stringify({
-                  id: msg.id,
-                  image_key: `img-${previousRelease}-upgrade`,
-                  engine: systemOcr,
-                  text: `SECRET ${imageSecret}`,
-                }) + "\n"));
-              } else if (msg.op === "redact_image") {
-                setImmediate(() => child.stdout.write(JSON.stringify({
-                  id: msg.id,
-                  media_type: "image/png",
-                  data: pngMasked,
-                }) + "\n"));
-              } else if (Array.isArray(msg.texts)) {
-                setImmediate(() => child.stdout.write(JSON.stringify({ id: msg.id, found: msg.texts.map(() => []) }) + "\n"));
-              }
-              done();
+          return createFakePrivacyWorker({
+            ready: {
+              ready: true,
+              backend: "CPU",
+              image_masking: true,
+              system_ocr: systemOcr,
+              ocr_engines: platform === "win32" || !isTarget ? [systemOcr, "ppocr"] : [systemOcr],
+            },
+            onMessage: msg => {
+              if (msg.op === "ocr_image") return { id: msg.id, image_key: `img-${previousRelease}-upgrade`, engine: systemOcr, text: `SECRET ${imageSecret}` };
+              if (msg.op === "redact_image") return { id: msg.id, media_type: "image/png", data: pngMasked };
+              if (Array.isArray(msg.texts)) return { id: msg.id, found: msg.texts.map(() => []) };
+              return undefined;
             },
           });
-          child.kill = () => {};
-          setImmediate(() => child.stdout.write(JSON.stringify({
-            ready: true,
-            backend: "CPU",
-            image_masking: true,
-            system_ocr: systemOcr,
-            ocr_engines: platform === "win32" || !isTarget ? [systemOcr, "ppocr"] : [systemOcr],
-          }) + "\n"));
-          return child;
         },
       });
 
       // Seed verified previous component + superseded release + weights + persisted privacy settings.
-      await fsp.mkdir(model.paths.model, { recursive: true });
-      await fsp.writeFile(path.join(model.paths.model, "model"), textWeights);
-      const runnerPrevPath = path.join(model.paths.components, previousRelease, model.paths.name);
-      await fsp.mkdir(path.dirname(runnerPrevPath), { recursive: true });
-      await fsp.writeFile(runnerPrevPath, runnerPrevBytes, { mode: 0o700 });
-      await fsp.writeFile(runnerPrevPath + ".json", JSON.stringify({
+      const { runnerPath: runnerPrevPath } = seedVerifiedPrivacyComponent(model.paths, {
+        weights: textWeights,
         release: previousRelease,
-        abi: PRIVACY_COMPONENT_ABI,
-        model_revision: PRIVACY_MODEL_REVISION,
-        sha256: sha(runnerPrevBytes),
-      }));
-      const supersededDir = path.join(model.paths.components, supersededRelease);
-      await fsp.mkdir(supersededDir, { recursive: true });
-      await fsp.writeFile(path.join(supersededDir, model.paths.name), `old-${supersededRelease}`);
-      const settingsFile = userSettingsPath({ home, env: {} });
-      await fsp.mkdir(path.dirname(settingsFile), { recursive: true });
-      await fsp.writeFile(settingsFile, JSON.stringify({
+        runnerBytes: runnerPrevBytes,
+        supersededRelease,
+      });
+      writeFileSized(userSettingsPath({ home, env }), JSON.stringify({
         privacy_enabled: true,
         privacy_mode: "strict",
         privacy_images: true,
       }) + "\n");
 
-      const privacy = createLocalPrivacy({ home, env: {}, platform, arch, model });
-      t.after(() => { privacy.close(); model.close(); });
+      const privacy = createLocalPrivacy({ home, env, platform, arch, model });
+      t.after(() => { privacy.close(); model.close(); cleanup(); });
 
       // Startup boots verified previous release while background v1.7.4 fetch fails offline -> text & image masking stay active.
-      await waitUntil(
+      await waitForCondition(
         () => privacy.snapshot().state === "ready" && privacy.snapshot().component_update === "error" && !model.busy(),
         `${previousRelease} startup fallback ready (${platform}-${arch})`,
       );
@@ -1328,7 +1199,7 @@ test("installed 1.7.0 and 1.7.3 components upgrade cleanly to 1.7.4 through loca
       // Corrupt v1.7.4 download via upgrade_component keeps previous release intact.
       downloadMode = "corrupt";
       await privacy.action({ action: "upgrade_component", revision: privacy.snapshot().revision });
-      await waitUntil(
+      await waitForCondition(
         () => !privacy.snapshot().action_pending && privacy.snapshot().component_update_error === "ccdx_privacy_download_invalid",
         `corrupt 1.7.4 upgrade error (${previousRelease} ${platform}-${arch})`,
       );
@@ -1339,7 +1210,7 @@ test("installed 1.7.0 and 1.7.3 components upgrade cleanly to 1.7.4 through loca
       requests.length = 0;
       downloadMode = "valid";
       await privacy.action({ action: "upgrade_component", revision: privacy.snapshot().revision });
-      await waitUntil(
+      await waitForCondition(
         () => !privacy.snapshot().action_pending && privacy.snapshot().component_release === "1.7.4",
         `${previousRelease} -> 1.7.4 upgrade ready (${platform}-${arch})`,
       );
@@ -1369,8 +1240,7 @@ test("installed 1.7.0 and 1.7.3 components upgrade cleanly to 1.7.4 through loca
 });
 
 test("Windows-only PP-OCR policy hides macOS picker/download, preserves Vision status, and handles migrated ppocr settings", async t => {
-  const home = await fsp.mkdtemp(path.join(os.tmpdir(), "ccdx-mac-ppocr-policy-"));
-  t.after(() => fsp.rm(home, { recursive: true, force: true }));
+  const { home, env, cleanup } = makePrivacyTempHome(t, "ccdx-mac-ppocr-policy-", { autoCleanup: false });
   const pngSecret = await makePngBase64(32, 32, { r: 255, g: 255, b: 255 });
   const pngMasked = await makePngBase64(32, 32, { r: 0, g: 0, b: 0 });
   const imageSecret = "AKIA" + "M".repeat(16);
@@ -1381,73 +1251,51 @@ test("Windows-only PP-OCR policy hides macOS picker/download, preserves Vision s
 
   const model = createPrivacyModel({
     home,
-    env: {},
+    env,
     platform: "darwin",
     arch: "arm64",
-    modelFiles: [{ name: "model", bytes: textWeights.length, sha256: sha(textWeights) }],
-    ocrModelFiles: [{ name: "det.onnx", url: "https://huggingface.co/test/resolve/main/det.onnx", bytes: detBytes.length, sha256: sha(detBytes) }],
+    modelFiles: [{ name: "model", bytes: textWeights.length, sha256: sha256(textWeights) }],
+    ocrModelFiles: [{ name: "det.onnx", url: "https://huggingface.co/test/resolve/main/det.onnx", bytes: detBytes.length, sha256: sha256(detBytes) }],
     fetchImpl: async () => { throw Error("no downloads expected"); },
-    spawnImpl: () => {
-      const child = new EventEmitter();
-      child.stdout = new PassThrough();
-      child.stdin = new Writable({
-        write(chunk, _enc, done) {
-          const msg = JSON.parse(chunk.toString("utf8"));
-          if (msg.op === "ocr_image") {
-            ocrCalls.push(msg.engine);
-            setImmediate(() => child.stdout.write(JSON.stringify({
-              id: msg.id,
-              image_key: "mac-img",
-              engine: "vision",
-              text: `SECRET ${imageSecret}`,
-            }) + "\n"));
-          } else if (msg.op === "redact_image") {
-            setImmediate(() => child.stdout.write(JSON.stringify({ id: msg.id, media_type: "image/png", data: pngMasked }) + "\n"));
-          } else if (msg.op === "ocr_unload") {
-            setImmediate(() => child.stdout.write(JSON.stringify({ id: msg.id, ok: true }) + "\n"));
-          } else if (Array.isArray(msg.texts)) {
-            setImmediate(() => child.stdout.write(JSON.stringify({ id: msg.id, found: msg.texts.map(() => []) }) + "\n"));
-          }
-          done();
-        },
-      });
-      child.kill = () => {};
-      setImmediate(() => child.stdout.write(JSON.stringify({
+    spawnImpl: () => createFakePrivacyWorker({
+      ready: {
         ready: true,
         backend: "CoreML",
         device: "Neural Engine",
         image_masking: true,
         system_ocr: "vision",
         ocr_engines: ["vision"],
-      }) + "\n"));
-      return child;
-    },
+      },
+      onMessage: msg => {
+        if (msg.op === "ocr_image") {
+          ocrCalls.push(msg.engine);
+          return { id: msg.id, image_key: "mac-img", engine: "vision", text: `SECRET ${imageSecret}` };
+        }
+        if (msg.op === "redact_image") return { id: msg.id, media_type: "image/png", data: pngMasked };
+        if (msg.op === "ocr_unload") return { id: msg.id, ok: true };
+        if (Array.isArray(msg.texts)) return { id: msg.id, found: msg.texts.map(() => []) };
+        return undefined;
+      },
+    }),
   });
 
   // Seed verified 1.7.4 macOS component + leftover 1.7.3 PP-OCR model on disk + migrated privacy_ocr_engine: "ppocr".
-  await fsp.mkdir(model.paths.model, { recursive: true });
-  await fsp.writeFile(path.join(model.paths.model, "model"), textWeights);
-  await fsp.mkdir(path.dirname(model.paths.runner), { recursive: true });
-  await fsp.writeFile(model.paths.runner, runnerBytes, { mode: 0o700 });
-  await fsp.writeFile(model.paths.receipt, JSON.stringify({
+  seedVerifiedPrivacyComponent(model.paths, {
+    weights: textWeights,
     release: PRIVACY_COMPONENT_RELEASE,
-    abi: PRIVACY_COMPONENT_ABI,
-    model_revision: PRIVACY_MODEL_REVISION,
-    sha256: sha(runnerBytes),
-  }));
-  await fsp.mkdir(model.paths.ocr, { recursive: true });
-  await fsp.writeFile(path.join(model.paths.ocr, "det.onnx"), detBytes);
-  const settingsFile = userSettingsPath({ home, env: {} });
-  await fsp.mkdir(path.dirname(settingsFile), { recursive: true });
-  await fsp.writeFile(settingsFile, JSON.stringify({
+    runnerPath: model.paths.runner,
+    runnerBytes,
+  });
+  writeFileSized(path.join(model.paths.ocr, "det.onnx"), detBytes);
+  writeFileSized(userSettingsPath({ home, env }), JSON.stringify({
     privacy_enabled: true,
     privacy_mode: "strict",
     privacy_images: true,
     privacy_ocr_engine: "ppocr",
   }) + "\n");
 
-  const privacy = createLocalPrivacy({ home, env: {}, platform: "darwin", arch: "arm64", model });
-  t.after(() => { privacy.close(); model.close(); });
+  const privacy = createLocalPrivacy({ home, env, platform: "darwin", arch: "arm64", model });
+  t.after(() => { privacy.close(); model.close(); cleanup(); });
   await model.load();
 
   // 1) Local privacy snapshot & actions enforce Windows-only PP-OCR policy on macOS.
@@ -1530,7 +1378,7 @@ test("Windows-only PP-OCR policy hides macOS picker/download, preserves Vision s
 
   // Removing leftover PP-OCR model on macOS succeeds, resets migrated ppocr setting to auto, and hides remove/status.
   await privacy.action({ action: "ocr_remove", revision: privacy.snapshot().revision });
-  assert.equal(readUserSettings({ home, env: {} }).privacy_ocr_engine, "auto");
+  assert.equal(readUserSettings({ home, env }).privacy_ocr_engine, "auto");
   const cleanMacSnap = privacy.snapshot();
   assert.equal(cleanMacSnap.ocr_model.state, "not_downloaded");
   ctx.ccdxPrivacy.sync(cleanMacSnap);

@@ -3,32 +3,23 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import fsPromises from "node:fs/promises";
 import http from "node:http";
-import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
-import { EventEmitter } from "node:events";
-import { PassThrough, Writable } from "node:stream";
 import { pathToFileURL } from "node:url";
 import { createAdapterHandler } from "../src/adapter.mjs";
 import { createLocalPrivacy } from "../src/local-privacy.mjs";
 import { acquireSharedPrivacyLease, clearLegacyCompiledPrivacyCaches, hasLegacyCompiledPrivacyCache, measureCacheDirectoryBytes, privacyLockDomains, probePrivacyDiskCacheBytes, withExclusivePrivacyDirectories } from "../src/privacy-cache-maintenance.mjs";
-import { createPrivacyModel, privacyPaths, PRIVACY_COMPONENT_ABI, PRIVACY_COMPONENT_RELEASE, PRIVACY_MODEL_REVISION } from "../src/privacy-model.mjs";
+import { createPrivacyModel, privacyPaths, PRIVACY_MODEL_REVISION } from "../src/privacy-model.mjs";
 import { createPrivacyDetectionCacheStore, privacyDetectionCachePath } from "../src/privacy-detection-cache-store.mjs";
 import { readUserSettings, userSettingsPath } from "../src/user-settings.mjs";
-
-const sha = value => createHash("sha256").update(value).digest("hex");
-
-function writeFileSized(filePath, content) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  fs.writeFileSync(filePath, content);
-}
-
-async function waitPendingDone(privacy, maxTicks = 100) {
-  for (let i = 0; i < maxTicks && privacy.snapshot().action_pending; i++) {
-    await new Promise(resolve => setTimeout(resolve, 10));
-  }
-}
+import {
+  createFakePrivacyModel,
+  createFakePrivacyWorker,
+  makePrivacyTempHome,
+  seedVerifiedPrivacyComponent,
+  waitPendingDone,
+  writeFileSized,
+} from "../test-support/privacy-harness.mjs";
 
 test("privacyPaths exposes exclusive privacy-v2 CoreML/E5RT cache directories alongside read-only legacy paths", () => {
   const darwinDefault = privacyPaths({ home: "/tmp/u-home", env: {}, platform: "darwin", arch: "arm64" });
@@ -77,9 +68,7 @@ test("privacyPaths exposes exclusive privacy-v2 CoreML/E5RT cache directories al
 });
 
 test("snapshot().cache measures all Option A cache layers, excludes model/components/key, and clear_cache wipes only caches", async t => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-cache-ui-"));
-  const env = { XDG_CONFIG_HOME: path.join(home, "cfg"), XDG_CACHE_HOME: path.join(home, "cache") };
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const { home, env } = makePrivacyTempHome(t, "ccdx-privacy-cache-ui-");
 
   const paths = privacyPaths({ home, env, platform: "darwin", arch: "arm64" });
   const onnxPath = path.join(paths.model, "model_int8.onnx");
@@ -98,30 +87,15 @@ test("snapshot().cache measures all Option A cache layers, excludes model/compon
   writeFileSized(coremlBlob, Buffer.alloc(3500, 5));
   writeFileSized(e5rtBlob, Buffer.alloc(2500, 6));
 
-  let stage = "ready";
-  let windowCacheBytes = 1024;
-  let stops = 0;
-  let loads = 0;
-  const model = {
+  const model = createFakePrivacyModel({
     paths,
-    snapshot: () => ({
-      state: stage,
-      component_release: paths.release,
-      target_component_release: paths.release,
-      pending_checks: 0,
-      window_cache_bytes: stage === "ready" ? windowCacheBytes : null,
-      window_cache_entries: stage === "ready" && windowCacheBytes > 0 ? 4 : null,
-    }),
-    installed: async () => true,
-    download: async () => {},
-    load: async () => { loads++;stage = "ready";windowCacheBytes = 0; },
-    find: async texts => { windowCacheBytes = 1024;return texts.map(() => []); },
-    stop: () => { stops++;stage = "installed";windowCacheBytes = 0; },
-    stopAndWait: async () => { stops++;stage = "installed";windowCacheBytes = 0;return { drained: true }; },
-    remove: async () => { stage = "not_downloaded"; },
-    close() {},
-    busy: () => false,
-  };
+    state: "ready",
+    windowCacheBytes: 1024,
+    windowCacheEntries: 4,
+    onLoad: () => model.setWindowCache(0, null),
+    onFind: () => model.setWindowCache(1024, 4),
+    onStop: () => model.setWindowCache(0, null),
+  });
 
   const privacy = createLocalPrivacy({
     home,
@@ -159,7 +133,7 @@ test("snapshot().cache measures all Option A cache layers, excludes model/compon
   assert.equal(before.memory_bytes, before.memory_detection_bytes + before.memory_rule_bytes + 1024);
   assert.equal(before.total_bytes, before.disk_bytes + before.memory_bytes);
 
-  const loadsBeforeClear = loads;
+  const loadsBeforeClear = model.counts.loads;
   const cleared = await privacy.action({ action: "clear_cache", revision: privacy.snapshot().revision });
   assert.equal(cleared.cache.total_bytes, 0);
   assert.equal(cleared.cache.disk_bytes, 0);
@@ -172,10 +146,10 @@ test("snapshot().cache measures all Option A cache layers, excludes model/compon
   assert.equal(cleared.cache.memory_window_bytes, 0);
   assert.equal(cleared.persist_cache, true, "clear_cache must preserve persist_cache preference");
   assert.equal(cleared.enabled, true, "clear_cache must preserve enabled preference");
-  assert.equal(stops, 1);
+  assert.equal(model.counts.stops, 1);
 
   await waitPendingDone(privacy);
-  assert.equal(loads, loadsBeforeClear + 1, "enabled model reloads after clearing compiled caches");
+  assert.equal(model.counts.loads, loadsBeforeClear + 1, "enabled model reloads after clearing compiled caches");
   assert.equal(privacy.snapshot().state, "ready");
 
   // Verify cache files are gone while ONNX model, native component, and key remain intact.
@@ -191,9 +165,7 @@ test("snapshot().cache measures all Option A cache layers, excludes model/compon
 });
 
 test("clear_cache refuses symlinked cache targets and never touches external files", async t => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-cache-symlink-"));
-  const env = { XDG_CONFIG_HOME: path.join(home, "cfg"), XDG_CACHE_HOME: path.join(home, "cache") };
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const { home, env } = makePrivacyTempHome(t, "ccdx-privacy-cache-symlink-");
 
   const paths = privacyPaths({ home, env, platform: "darwin", arch: "arm64" });
   const outsideDir = path.join(home, "outside-precious");
@@ -205,18 +177,7 @@ test("clear_cache refuses symlinked cache targets and never touches external fil
   fs.symlinkSync(outsideDir, paths.coremlCache);
   fs.symlinkSync(outsideDir, paths.e5rtCache);
 
-  const model = {
-    paths,
-    snapshot: () => ({ state: "installed", component_release: paths.release, target_component_release: paths.release, pending_checks: 0 }),
-    installed: async () => true,
-    download: async () => {},
-    load: async () => {},
-    find: async texts => texts.map(() => []),
-    stop: () => {},
-    remove: async () => {},
-    close() {},
-    busy: () => false,
-  };
+  const model = createFakePrivacyModel({ paths, state: "installed" });
   const privacy = createLocalPrivacy({ home, env, platform: "darwin", arch: "arm64", model });
   t.after(() => privacy.close());
 
@@ -230,12 +191,15 @@ test("clear_cache refuses symlinked cache targets and never touches external fil
 });
 
 test("clear_cache drains live worker before deleting compiled caches, blocks prepare mid-clear, and stays stopped when disabled", async t => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-cache-drain-"));
-  const env = { XDG_CONFIG_HOME: path.join(home, "cfg"), XDG_CACHE_HOME: path.join(home, "cache") };
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const { home, env } = makePrivacyTempHome(t, "ccdx-privacy-cache-drain-");
 
-  const weights = Buffer.from("synthetic-onnx");
-  const runner = Buffer.from("synthetic-runner");
+  const paths = privacyPaths({ home, env, platform: "darwin", arch: "arm64" });
+  const { modelFiles } = seedVerifiedPrivacyComponent(paths, {
+    weights: Buffer.from("synthetic-onnx"),
+    weightsName: "model_int8.onnx",
+    runnerPath: paths.runner,
+    runnerBytes: Buffer.from("synthetic-runner"),
+  });
   const children = [];
   let holdFirstExit = true;
   let releaseFirstExit;
@@ -246,38 +210,25 @@ test("clear_cache drains live worker before deleting compiled caches, blocks pre
     env,
     platform: "darwin",
     arch: "arm64",
-    modelFiles: [{ name: "model_int8.onnx", bytes: weights.length, sha256: sha(weights) }],
+    modelFiles,
     spawnImpl() {
-      const child = new EventEmitter();
       const index = children.length;
-      child.stdout = new PassThrough();
-      child.stdin = new Writable({ write(_chunk, _enc, cb) { cb(); } });
-      child.kill = () => {
-        child.killed = true;
-        if (index === 0 && holdFirstExit) {
-          firstKillSeen.resolve();
-          releaseFirstExit = () => { child.exitCode = 0;child.emit("exit", 0, null); };
-        } else {
-          setImmediate(() => { child.exitCode = 0;child.emit("exit", 0, null); });
-        }
-      };
+      const child = createFakePrivacyWorker({
+        ready: { ready: true, backend: "CoreML", device: "Neural Engine" },
+        onKill: proc => {
+          if (index === 0 && holdFirstExit) {
+            firstKillSeen.resolve();
+            releaseFirstExit = () => { proc.exitCode = 0;proc.emit("exit", 0, null); };
+          } else {
+            setImmediate(() => { proc.exitCode = 0;proc.emit("exit", 0, null); });
+          }
+        },
+      });
       children.push(child);
-      setImmediate(() => child.stdout.write(JSON.stringify({ ready: true, backend: "CoreML", device: "Neural Engine" }) + "\n"));
       return child;
     },
   });
   t.after(() => model.close());
-
-  await fsPromises.mkdir(model.paths.model, { recursive: true });
-  await fsPromises.writeFile(path.join(model.paths.model, "model_int8.onnx"), weights);
-  await fsPromises.mkdir(path.dirname(model.paths.runner), { recursive: true });
-  await fsPromises.writeFile(model.paths.runner, runner);
-  await fsPromises.writeFile(model.paths.receipt, JSON.stringify({
-    release: model.paths.release,
-    abi: PRIVACY_COMPONENT_ABI,
-    model_revision: PRIVACY_MODEL_REVISION,
-    sha256: sha(runner),
-  }));
 
   const coremlFile = path.join(model.paths.coremlCache, "compiled.mlmodelc", "weights.bin");
   writeFileSized(coremlFile, Buffer.alloc(2048, 9));
@@ -327,34 +278,23 @@ test("clear_cache drains live worker before deleting compiled caches, blocks pre
 });
 
 test("clear_cache rejects busy while detection is in-flight and when stopAndWait fails to drain", async t => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-cache-busy-"));
-  const env = { XDG_CONFIG_HOME: path.join(home, "cfg"), XDG_CACHE_HOME: path.join(home, "cache") };
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const { home, env } = makePrivacyTempHome(t, "ccdx-privacy-cache-busy-");
 
   const paths = privacyPaths({ home, env, platform: "darwin", arch: "arm64" });
   const coremlFile = path.join(paths.coremlCache, "blob.bin");
   writeFileSized(coremlFile, Buffer.alloc(512, 3));
 
   let releaseFind;
-  let drainResult = true;
   const findEntered = Promise.withResolvers();
-  const model = {
+  const model = createFakePrivacyModel({
     paths,
-    snapshot: () => ({ state: "ready", component_release: paths.release, target_component_release: paths.release, pending_checks: 0 }),
-    installed: async () => true,
-    download: async () => {},
-    load: async () => {},
+    state: "ready",
     find: async texts => {
       findEntered.resolve();
       await new Promise(resolve => { releaseFind = resolve; });
       return texts.map(() => []);
     },
-    stop: () => {},
-    stopAndWait: async () => ({ drained: drainResult }),
-    remove: async () => {},
-    close() {},
-    busy: () => false,
-  };
+  });
   const privacy = createLocalPrivacy({ home, env, platform: "darwin", arch: "arm64", model });
   t.after(() => privacy.close());
 
@@ -377,7 +317,7 @@ test("clear_cache rejects busy while detection is in-flight and when stopAndWait
   await inFlight;
 
   // Simulate worker failing to drain within timeout: compiled cache must NOT be deleted underneath live worker.
-  drainResult = false;
+  model.setDrainResult(false);
   await assert.rejects(
     privacy.action({ action: "clear_cache", revision: privacy.snapshot().revision }),
     { code: "ccdx_privacy_busy" },
@@ -386,25 +326,11 @@ test("clear_cache rejects busy while detection is in-flight and when stopAndWait
 });
 
 test("dashboard /_ccdx/ui/privacy exposes cache bytes and clears cache over HTTP POST", async t => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-cache-http-"));
-  const env = { XDG_CONFIG_HOME: path.join(home, "cfg"), XDG_CACHE_HOME: path.join(home, "cache") };
+  const { home, env, cleanup } = makePrivacyTempHome(t, "ccdx-privacy-cache-http-", { autoCleanup: false });
   const paths = privacyPaths({ home, env, platform: "darwin", arch: "arm64" });
   writeFileSized(path.join(paths.coremlCache, "a.bin"), Buffer.alloc(4096, 1));
 
-  let stage = "ready";
-  const model = {
-    paths,
-    snapshot: () => ({ state: stage, component_release: paths.release, target_component_release: paths.release, pending_checks: 0 }),
-    installed: async () => true,
-    download: async () => {},
-    load: async () => { stage = "ready"; },
-    find: async texts => texts.map(() => []),
-    stop: () => { stage = "installed"; },
-    stopAndWait: async () => { stage = "installed";return { drained: true }; },
-    remove: async () => { stage = "not_downloaded"; },
-    close() {},
-    busy: () => false,
-  };
+  const model = createFakePrivacyModel({ paths, state: "ready" });
   const privacy = createLocalPrivacy({ home, env, platform: "darwin", arch: "arm64", model });
   const handler = createAdapterHandler({ privacy, env, dashboardOptions: { home, env, authStatusFn: () => ({ profiles: {} }) } });
   const server = http.createServer(handler);
@@ -413,7 +339,7 @@ test("dashboard /_ccdx/ui/privacy exposes cache bytes and clears cache over HTTP
     handler.cleanup();
     privacy.close();
     await new Promise(resolve => server.close(resolve));
-    fs.rmSync(home, { recursive: true, force: true });
+    cleanup();
   });
 
   const base = `http://127.0.0.1:${server.address().port}`;
@@ -472,24 +398,17 @@ async function waitForLine(stream, predicate, label, timeoutMs = 10_000) {
 
 function setupVerifiedRealModelFixtures(home, env) {
   const paths = privacyPaths({ home, env, platform: "darwin", arch: "arm64" });
-  const weights = Buffer.from("synthetic-onnx-weights-for-cross-proc");
-  const runner = Buffer.from("synthetic-native-runner-for-cross-proc");
-  const modelFiles = [{ name: "model_int8.onnx", bytes: weights.length, sha256: sha(weights) }];
-  writeFileSized(path.join(paths.model, "model_int8.onnx"), weights);
-  writeFileSized(paths.runner, runner);
-  writeFileSized(paths.receipt, JSON.stringify({
-    release: paths.release,
-    abi: PRIVACY_COMPONENT_ABI,
-    model_revision: PRIVACY_MODEL_REVISION,
-    sha256: sha(runner),
-  }));
-  return { paths, modelFiles, weights, runner };
+  const seeded = seedVerifiedPrivacyComponent(paths, {
+    weights: Buffer.from("synthetic-onnx-weights-for-cross-proc"),
+    weightsName: "model_int8.onnx",
+    runnerPath: paths.runner,
+    runnerBytes: Buffer.from("synthetic-native-runner-for-cross-proc"),
+  });
+  return { paths, modelFiles: seeded.modelFiles, weights: seeded.weights, runner: seeded.runnerBytes };
 }
 
 test("cross-process exclusivity protects shared CoreML/E5RT caches and settings during clear_cache and remove, and blocks new loads during deletion", async t => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-xproc-"));
-  const env = { XDG_CONFIG_HOME: path.join(home, "cfg"), XDG_CACHE_HOME: path.join(home, "cache") };
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const { home, env } = makePrivacyTempHome(t, "ccdx-privacy-xproc-");
 
   const { paths, modelFiles, weights, runner } = setupVerifiedRealModelFixtures(home, env);
   const settingsFile = userSettingsPath({ home, env });
@@ -511,6 +430,7 @@ test("cross-process exclusivity protects shared CoreML/E5RT caches and settings 
 
   const localPrivacyUrl = pathToFileURL(path.resolve("src/local-privacy.mjs")).href;
   const privacyModelUrl = pathToFileURL(path.resolve("src/privacy-model.mjs")).href;
+  const privacyHarnessUrl = pathToFileURL(path.resolve("test-support/privacy-harness.mjs")).href;
 
   // 1) Process A runs an active detection inside a real child worker sharing the exact same directories.
   const workerScript = `
@@ -579,14 +499,10 @@ test("cross-process exclusivity protects shared CoreML/E5RT caches and settings 
   // Process B shares the same directories and tries clear_cache and remove while Process A is detecting.
   const modelB = createPrivacyModel({
     home, env, platform: "darwin", arch: "arm64", modelFiles,
-    spawnImpl() {
-      const child = new EventEmitter();
-      child.stdout = new PassThrough();
-      child.stdin = new Writable({ write(_c, _e, cb) { cb(); } });
-      child.kill = () => setImmediate(() => { child.exitCode = 0;child.emit("exit", 0, null); });
-      setImmediate(() => child.stdout.write(JSON.stringify({ ready: true, backend: "CoreML", device: "Neural Engine" }) + "\n"));
-      return child;
-    },
+    spawnImpl: () => createFakePrivacyWorker({
+      ready: { ready: true, backend: "CoreML", device: "Neural Engine" },
+      exitOnKill: true,
+    }),
   });
   const privacyB = createLocalPrivacy({ home, env, platform: "darwin", arch: "arm64", model: modelB, lockTimeoutMs: 1500 });
   t.after(() => privacyB.close());
@@ -649,9 +565,8 @@ test("cross-process exclusivity protects shared CoreML/E5RT caches and settings 
 
   const procCScript = `
     import fs from "node:fs";
-    import { EventEmitter } from "node:events";
-    import { PassThrough, Writable } from "node:stream";
     import { createPrivacyModel } from ${JSON.stringify(privacyModelUrl)};
+    import { createFakePrivacyWorker } from ${JSON.stringify(privacyHarnessUrl)};
     const home = ${JSON.stringify(home)};
     const env = ${JSON.stringify(env)};
     const modelFiles = ${JSON.stringify(modelFiles)};
@@ -660,12 +575,7 @@ test("cross-process exclusivity protects shared CoreML/E5RT caches and settings 
       home, env, platform: "darwin", arch: "arm64", modelFiles,
       spawnImpl() {
         process.stdout.write(JSON.stringify({ event: "spawned", coreml_exists: fs.existsSync(coremlFile) }) + "\\n");
-        const child = new EventEmitter();
-        child.stdout = new PassThrough();
-        child.stdin = new Writable({ write(_c, _e, cb) { cb(); } });
-        child.kill = () => {};
-        setImmediate(() => child.stdout.write(JSON.stringify({ ready: true, backend: "CPU" }) + "\\n"));
-        return child;
+        return createFakePrivacyWorker({ ready: { ready: true, backend: "CPU" } });
       },
     });
     process.stdout.write(JSON.stringify({ event: "loading" }) + "\\n");
@@ -697,12 +607,11 @@ test("cross-process exclusivity protects shared CoreML/E5RT caches and settings 
 });
 
 test("cross-process lease reclaims crashed-process leases and keeps lock domains outside privacy-v2 root", async t => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-xproc-crash-"));
+  const { home } = makePrivacyTempHome(t, "ccdx-privacy-xproc-crash-", { xdg: false });
   const sharedCache = path.join(home, "cache-shared");
   const envA = { XDG_CONFIG_HOME: path.join(home, "cfg-a"), XDG_CACHE_HOME: sharedCache, CFFIXED_USER_HOME: home };
   const envB = { XDG_CONFIG_HOME: path.join(home, "cfg-b"), XDG_CACHE_HOME: sharedCache, CFFIXED_USER_HOME: home };
   const envOther = { XDG_CONFIG_HOME: path.join(home, "cfg-c"), XDG_CACHE_HOME: path.join(home, "cache-other"), CFFIXED_USER_HOME: home };
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
 
   const setupA = setupVerifiedRealModelFixtures(home, envA);
   const pathsB = privacyPaths({ home, env: envB, platform: "darwin", arch: "arm64" });
@@ -721,24 +630,17 @@ test("cross-process lease reclaims crashed-process leases and keeps lock domains
   writeFileSized(e5rtFile, Buffer.alloc(2048, 8));
 
   const privacyModelUrl = pathToFileURL(path.resolve("src/privacy-model.mjs")).href;
+  const privacyHarnessUrl = pathToFileURL(path.resolve("test-support/privacy-harness.mjs")).href;
   const holdScript = `
-    import { EventEmitter } from "node:events";
-    import { PassThrough, Writable } from "node:stream";
     import { createPrivacyModel } from ${JSON.stringify(privacyModelUrl)};
+    import { createFakePrivacyWorker } from ${JSON.stringify(privacyHarnessUrl)};
     const model = createPrivacyModel({
       home: ${JSON.stringify(home)},
       env: ${JSON.stringify(envA)},
       platform: "darwin",
       arch: "arm64",
       modelFiles: ${JSON.stringify(setupA.modelFiles)},
-      spawnImpl() {
-        const child = new EventEmitter();
-        child.stdout = new PassThrough();
-        child.stdin = new Writable({ write(_c, _e, cb) { cb(); } });
-        child.kill = () => {};
-        setImmediate(() => child.stdout.write(JSON.stringify({ ready: true, backend: "CoreML", device: "Neural Engine" }) + "\\n"));
-        return child;
-      },
+      spawnImpl: () => createFakePrivacyWorker({ ready: { ready: true, backend: "CoreML", device: "Neural Engine" } }),
     });
     await model.load();
     process.stdout.write(JSON.stringify({ event: "ready" }) + "\\n");
@@ -748,19 +650,7 @@ test("cross-process lease reclaims crashed-process leases and keeps lock domains
   t.after(() => { try { procA.kill("SIGKILL"); } catch {} });
   await waitForLine(procA.stdout, msg => msg.event === "ready", "Process A ready");
 
-  const mockModelB = {
-    paths: pathsB,
-    snapshot: () => ({ state: "installed", component_release: null, target_component_release: pathsB.release, pending_checks: 0 }),
-    installed: async () => true,
-    download: async () => {},
-    load: async () => {},
-    find: async texts => texts.map(() => []),
-    stop: () => {},
-    stopAndWait: async () => ({ drained: true }),
-    remove: async () => {},
-    close() {},
-    busy: () => false,
-  };
+  const mockModelB = createFakePrivacyModel({ paths: pathsB, state: "installed", componentRelease: null });
   const privacyB = createLocalPrivacy({ home, env: envB, platform: "darwin", arch: "arm64", model: mockModelB });
   t.after(() => privacyB.close());
 
@@ -783,22 +673,14 @@ test("cross-process lease reclaims crashed-process leases and keeps lock domains
 });
 
 test("mixed-version v1.6.16 active detection: new version isolates caches, preserves legacy shared files with reason on clear_cache and remove, and frees exclusive disk caches", async t => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-mixed-v1616-"));
-  const env = {
-    XDG_CONFIG_HOME: path.join(home, "cfg"),
-    XDG_CACHE_HOME: path.join(home, "cache"),
-    CFFIXED_USER_HOME: home,
-  };
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const { home, env } = makePrivacyTempHome(t, "ccdx-privacy-mixed-v1616-", { cffixed: true });
 
   const paths = privacyPaths({ home, env, platform: "darwin", arch: "arm64" });
   const weights = Buffer.from("synthetic-legacy-v1616-weights");
-  const modelFiles = [{ name: "model_int8.onnx", bytes: weights.length, sha256: sha(weights) }];
 
   // Seed ONLY the legacy v1.6.16 install layout (<cache>/codex-copilot-dx/privacy + ~/Library/Caches/.../e5bundlecache).
   const legacyWeightsPath = path.join(paths.legacyModel, "model_int8.onnx");
   const legacyRunnerPath = path.join(paths.legacyComponents, paths.release, paths.name);
-  const legacyReceiptPath = legacyRunnerPath + ".json";
   const legacyCoremlFile = path.join(paths.legacyCoremlCache, "compiled.mlmodelc", "weights.bin");
   const legacyE5rtFile = path.join(paths.legacyE5rtCache, "bundle", "graph.e5");
   const workerScript = `#!/usr/bin/env node
@@ -820,15 +702,14 @@ rl.on("line", line => {
   timer.unref?.();
 });
 `;
-  writeFileSized(legacyWeightsPath, weights);
-  writeFileSized(legacyRunnerPath, workerScript);
+  const { modelFiles } = seedVerifiedPrivacyComponent(paths, {
+    modelDir: paths.legacyModel,
+    weights,
+    weightsName: "model_int8.onnx",
+    runnerPath: legacyRunnerPath,
+    runnerBytes: workerScript,
+  });
   fs.chmodSync(legacyRunnerPath, 0o700);
-  writeFileSized(legacyReceiptPath, JSON.stringify({
-    release: paths.release,
-    abi: PRIVACY_COMPONENT_ABI,
-    model_revision: PRIVACY_MODEL_REVISION,
-    sha256: sha(Buffer.from(workerScript)),
-  }) + "\n");
   writeFileSized(legacyCoremlFile, Buffer.alloc(4096, 1));
   writeFileSized(legacyE5rtFile, Buffer.alloc(3072, 2));
 
@@ -978,9 +859,7 @@ rl.on("line", line => {
 });
 
 test("two instances using custom mock models enforce shared lease exclusivity during active detection", async t => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-dual-mock-"));
-  const env = { XDG_CONFIG_HOME: path.join(home, "cfg"), XDG_CACHE_HOME: path.join(home, "cache") };
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const { home, env } = makePrivacyTempHome(t, "ccdx-privacy-dual-mock-");
 
   const paths = privacyPaths({ home, env, platform: "darwin", arch: "arm64" });
   const coremlFile = path.join(paths.coremlCache, "mock.bin");
@@ -989,35 +868,16 @@ test("two instances using custom mock models enforce shared lease exclusivity du
 
   const entered = Promise.withResolvers();
   let releaseFind;
-  const modelA = {
+  const modelA = createFakePrivacyModel({
     paths,
-    snapshot: () => ({ state: "ready", component_release: paths.release, target_component_release: paths.release, pending_checks: 0 }),
-    installed: async () => true,
-    download: async () => {},
-    load: async () => {},
+    state: "ready",
     find: async texts => {
       entered.resolve();
       await new Promise(resolve => { releaseFind = resolve; });
       return texts.map(() => []);
     },
-    stop: () => {},
-    remove: async () => {},
-    close() {},
-    busy: () => false,
-  };
-  const modelB = {
-    paths,
-    snapshot: () => ({ state: "installed", component_release: null, target_component_release: paths.release, pending_checks: 0 }),
-    installed: async () => true,
-    download: async () => {},
-    load: async () => {},
-    find: async texts => texts.map(() => []),
-    stop: () => {},
-    stopAndWait: async () => ({ drained: true }),
-    remove: async () => {},
-    close() {},
-    busy: () => false,
-  };
+  });
+  const modelB = createFakePrivacyModel({ paths, state: "installed", componentRelease: null });
   const privacyA = createLocalPrivacy({ home, env, platform: "darwin", arch: "arm64", model: modelA });
   const privacyB = createLocalPrivacy({ home, env, platform: "darwin", arch: "arm64", model: modelB });
   t.after(() => { privacyA.close();privacyB.close(); });
@@ -1044,9 +904,7 @@ test("two instances using custom mock models enforce shared lease exclusivity du
 });
 
 test("privacy disk cache measurement deduplicates hardlinked CoreML weight files without undercounting separate files or domains", t => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-hardlink-"));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
-  const env = { XDG_CACHE_HOME: path.join(home, "cache"), XDG_CONFIG_HOME: path.join(home, "config") };
+  const { home, env } = makePrivacyTempHome(t, "ccdx-privacy-hardlink-");
   const paths = privacyPaths({ home, env, platform: "darwin", arch: "arm64" });
 
   // Simulate CoreML compiling 5 length-bucket .mlmodelc bundles that hardlink one shared weight.bin.
@@ -1093,18 +951,7 @@ test("privacy disk cache measurement deduplicates hardlinked CoreML weight files
     env,
     platform: "darwin",
     arch: "arm64",
-    model: {
-      snapshot: () => ({ state: "installed", component_release: paths.release, target_component_release: paths.release, pending_checks: 0 }),
-      installed: async () => true,
-      download: async () => {},
-      load: async () => {},
-      find: async texts => texts.map(() => []),
-      stop: () => {},
-      stopAndWait: async () => ({ drained: true }),
-      remove: async () => {},
-      close() {},
-      busy: () => false,
-    },
+    model: createFakePrivacyModel({ state: "installed", componentRelease: paths.release }),
   });
   t.after(() => privacy.close());
   const snap = privacy.snapshot().cache;
@@ -1115,13 +962,7 @@ test("privacy disk cache measurement deduplicates hardlinked CoreML weight files
 });
 
 test("explicit clear_legacy_cache requires confirmation, guards exclusivity and symlinks, and deletes only legacy compiled caches", async t => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-clear-legacy-"));
-  const env = {
-    XDG_CONFIG_HOME: path.join(home, "cfg"),
-    XDG_CACHE_HOME: path.join(home, "cache"),
-    CFFIXED_USER_HOME: home,
-  };
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const { home, env } = makePrivacyTempHome(t, "ccdx-privacy-clear-legacy-", { cffixed: true });
 
   const paths = privacyPaths({ home, env, platform: "darwin", arch: "arm64" });
   const legacyWeights = path.join(paths.legacyModel, "model_int8.onnx");
@@ -1142,27 +983,14 @@ test("explicit clear_legacy_cache requires confirmation, guards exclusivity and 
   writeFileSized(v2CoremlFile, Buffer.alloc(3072, 6));
   writeFileSized(v2E5rtFile, Buffer.alloc(1536, 7));
 
-  let busy = false;
-  let stopCalls = 0;
-  let loadCalls = 0;
+  const model = createFakePrivacyModel({ state: "ready", componentRelease: paths.release });
   const privacy = createLocalPrivacy({
     home,
     env,
     platform: "darwin",
     arch: "arm64",
     lockTimeoutMs: 120,
-    model: {
-      snapshot: () => ({ state: "ready", component_release: paths.release, target_component_release: paths.release, pending_checks: 0 }),
-      installed: async () => true,
-      download: async () => {},
-      load: async () => { loadCalls++; },
-      find: async texts => texts.map(() => []),
-      stop: () => { stopCalls++; },
-      stopAndWait: async () => { stopCalls++; return { drained: true }; },
-      remove: async () => {},
-      close() {},
-      busy: () => busy,
-    },
+    model,
   });
   t.after(() => privacy.close());
 
@@ -1177,9 +1005,9 @@ test("explicit clear_legacy_cache requires confirmation, guards exclusivity and 
   assert.equal(fs.existsSync(legacyE5rtFile), true);
 
   // 2. Local busy state blocks clear_legacy_cache.
-  busy = true;
+  model.setBusy(true);
   await assert.rejects(() => privacy.action({ action: "clear_legacy_cache", revision: rev, confirm_legacy: true }), { code: "ccdx_privacy_busy" });
-  busy = false;
+  model.setBusy(false);
 
   // 3. Foreign active lease blocks clear_legacy_cache.
   const foreignLease = await acquireSharedPrivacyLease(paths, { pid: process.pid, workerPid: process.pid });
@@ -1193,8 +1021,8 @@ test("explicit clear_legacy_cache requires confirmation, guards exclusivity and 
 
   // 4. Confirmed clear_legacy_cache removes ONLY legacy compiled caches without stopping/reloading privacy-v2.
   const after = await privacy.action({ action: "clear_legacy_cache", revision: rev, confirm_legacy: true });
-  assert.equal(stopCalls, 0, "clear_legacy_cache must not stop active privacy-v2 worker");
-  assert.equal(loadCalls, 0, "clear_legacy_cache must not reload active privacy-v2 worker");
+  assert.equal(model.counts.stops, 0, "clear_legacy_cache must not stop active privacy-v2 worker");
+  assert.equal(model.counts.loads, 0, "clear_legacy_cache must not reload active privacy-v2 worker");
   assert.equal(fs.existsSync(paths.legacyCoremlCache), false);
   assert.equal(fs.existsSync(paths.legacyE5rtCache), false);
   assert.equal(fs.existsSync(legacyWeights), true, "legacy ONNX weights must stay untouched");
@@ -1217,13 +1045,7 @@ test("explicit clear_legacy_cache requires confirmation, guards exclusivity and 
   assert.equal(second.last_cache_action.cleared_bytes, 0);
 
   // 6. Orphan E5RT-only cleanup when privacy-v2 is not downloaded clears reason to null.
-  const orphanHome = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-orphan-e5rt-"));
-  const orphanEnv = {
-    XDG_CONFIG_HOME: path.join(orphanHome, "cfg"),
-    XDG_CACHE_HOME: path.join(orphanHome, "cache"),
-    CFFIXED_USER_HOME: orphanHome,
-  };
-  t.after(() => fs.rmSync(orphanHome, { recursive: true, force: true }));
+  const { home: orphanHome, env: orphanEnv } = makePrivacyTempHome(t, "ccdx-privacy-orphan-e5rt-", { cffixed: true });
   const orphanPaths = privacyPaths({ home: orphanHome, env: orphanEnv, platform: "darwin", arch: "arm64" });
   writeFileSized(path.join(orphanPaths.legacyE5rtCache, "bundle.e5"), Buffer.alloc(6144, 9));
   const orphanPrivacy = createLocalPrivacy({
@@ -1231,18 +1053,7 @@ test("explicit clear_legacy_cache requires confirmation, guards exclusivity and 
     env: orphanEnv,
     platform: "darwin",
     arch: "arm64",
-    model: {
-      snapshot: () => ({ state: "not_downloaded", pending_checks: 0 }),
-      installed: async () => false,
-      download: async () => {},
-      load: async () => {},
-      find: async texts => texts.map(() => []),
-      stop: () => {},
-      stopAndWait: async () => ({ drained: true }),
-      remove: async () => {},
-      close() {},
-      busy: () => false,
-    },
+    model: createFakePrivacyModel({ state: "not_downloaded" }),
   });
   t.after(() => orphanPrivacy.close());
   assert.equal(orphanPrivacy.snapshot().cache.legacy_shared_bytes, 6144);
@@ -1255,15 +1066,10 @@ test("explicit clear_legacy_cache requires confirmation, guards exclusivity and 
 
   // 7. Symlinked legacy target or ancestor is never deleted or traversed.
   if (process.platform !== "win32") {
-    const symHome = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-legacy-symlink-"));
-    const externalDir = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-external-"));
+    const { home: symHome, env: symEnv } = makePrivacyTempHome(t, "ccdx-privacy-legacy-symlink-", { cffixed: true });
+    const { home: externalDir } = makePrivacyTempHome(t, "ccdx-privacy-external-", { xdg: false });
     const externalSentinel = path.join(externalDir, "sentinel.txt");
     writeFileSized(externalSentinel, Buffer.from("do-not-delete"));
-    t.after(() => {
-      fs.rmSync(symHome, { recursive: true, force: true });
-      fs.rmSync(externalDir, { recursive: true, force: true });
-    });
-    const symEnv = { XDG_CONFIG_HOME: path.join(symHome, "cfg"), XDG_CACHE_HOME: path.join(symHome, "cache"), CFFIXED_USER_HOME: symHome };
     const symPaths = privacyPaths({ home: symHome, env: symEnv, platform: "darwin", arch: "arm64" });
     fs.mkdirSync(symPaths.legacyModel, { recursive: true });
     fs.symlinkSync(externalDir, symPaths.legacyCoremlCache);
@@ -1274,18 +1080,7 @@ test("explicit clear_legacy_cache requires confirmation, guards exclusivity and 
       env: symEnv,
       platform: "darwin",
       arch: "arm64",
-      model: {
-        snapshot: () => ({ state: "not_downloaded", pending_checks: 0 }),
-        installed: async () => false,
-        download: async () => {},
-        load: async () => {},
-        find: async texts => texts.map(() => []),
-        stop: () => {},
-        stopAndWait: async () => ({ drained: true }),
-        remove: async () => {},
-        close() {},
-        busy: () => false,
-      },
+      model: createFakePrivacyModel({ state: "not_downloaded" }),
     });
     t.after(() => symPrivacy.close());
     await symPrivacy.action({ action: "clear_legacy_cache", revision: symPrivacy.snapshot().revision, confirm_legacy: true });
@@ -1296,8 +1091,7 @@ test("explicit clear_legacy_cache requires confirmation, guards exclusivity and 
 });
 
 test("legacy cache protection rejects active privacy-v2 root nested inside or symlink-aliased to legacy cache", async t => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-nested-xdg-"));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const { home } = makePrivacyTempHome(t, "ccdx-privacy-nested-xdg-", { xdg: false });
   const basePaths = privacyPaths({
     home,
     env: { XDG_CONFIG_HOME: path.join(home, "cfg"), XDG_CACHE_HOME: path.join(home, "cache"), CFFIXED_USER_HOME: home },
@@ -1320,8 +1114,7 @@ test("legacy cache protection rejects active privacy-v2 root nested inside or sy
 
   // Case 2: Symlink ancestor aliases XDG_CACHE_HOME to legacyE5rtCache (lexically distinct, realpath overlapping).
   if (process.platform !== "win32") {
-    const aliasHome = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-alias-xdg-"));
-    t.after(() => fs.rmSync(aliasHome, { recursive: true, force: true }));
+    const { home: aliasHome } = makePrivacyTempHome(t, "ccdx-privacy-alias-xdg-", { xdg: false });
     const realLegacyE5rt = privacyPaths({
       home: aliasHome,
       env: { XDG_CONFIG_HOME: path.join(aliasHome, "cfg"), XDG_CACHE_HOME: path.join(aliasHome, "cache"), CFFIXED_USER_HOME: aliasHome },
@@ -1346,13 +1139,7 @@ test("legacy cache protection rejects active privacy-v2 root nested inside or sy
 });
 
 test("clear_legacy_cache preserves unrelated privacy actionError on both failure and success", async t => {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-preserve-err-"));
-  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
-  const env = {
-    XDG_CONFIG_HOME: path.join(home, "cfg"),
-    XDG_CACHE_HOME: path.join(home, "cache"),
-    CFFIXED_USER_HOME: home,
-  };
+  const { home, env } = makePrivacyTempHome(t, "ccdx-privacy-preserve-err-", { cffixed: true });
   const paths = privacyPaths({ home, env, platform: "darwin", arch: "arm64" });
   writeFileSized(path.join(paths.legacyE5rtCache, "bundle.e5"), Buffer.alloc(4096, 3));
   // Write a corrupted privacy-key so enable fails with ccdx_privacy_key_invalid and sets actionError.
@@ -1364,18 +1151,7 @@ test("clear_legacy_cache preserves unrelated privacy actionError on both failure
     env,
     platform: "darwin",
     arch: "arm64",
-    model: {
-      snapshot: () => ({ state: "ready", pending_checks: 0 }),
-      installed: async () => true,
-      download: async () => {},
-      load: async () => {},
-      find: async texts => texts.map(() => []),
-      stop: () => {},
-      stopAndWait: async () => ({ drained: true }),
-      remove: async () => {},
-      close() {},
-      busy: () => false,
-    },
+    model: createFakePrivacyModel({ state: "ready" }),
   });
   t.after(() => privacy.close());
 

@@ -1,12 +1,15 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
-import os from "node:os";
 import path from "node:path";
-import { createHash } from "node:crypto";
-import { EventEmitter } from "node:events";
-import { PassThrough, Writable } from "node:stream";
-import { createPrivacyModel, privacyPaths, PRIVACY_COMPONENT_RELEASE, PRIVACY_COMPONENT_ABI, PRIVACY_MODEL_REVISION } from "../src/privacy-model.mjs";
+import { createPrivacyModel, privacyPaths, PRIVACY_COMPONENT_RELEASE, PRIVACY_COMPONENT_ABI } from "../src/privacy-model.mjs";
+import {
+  createFakePrivacyWorker,
+  makePrivacyTempHome,
+  seedVerifiedPrivacyComponent,
+  sha256,
+  writeFileSized,
+} from "../test-support/privacy-harness.mjs";
 
 test("new native component target stays on the previous release for Intel Macs and declares image masking support explicitly", () => {
   assert.equal(PRIVACY_COMPONENT_RELEASE, "1.7.4");
@@ -23,35 +26,53 @@ test("new native component target stays on the previous release for Intel Macs a
   }
 });
 
-const sha = value => createHash("sha256").update(value).digest("hex");
 async function fixture(t, { legacy = false, offline = false, release = legacy ? "1.3.6" : PRIVACY_COMPONENT_RELEASE, holdDownload = false, windowSupport = false, planSupport = false, cpuBatchSupport = false, spawnImpl } = {}) {
-  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-model-unit-"));
+  const { home, env, cleanup } = makePrivacyTempHome(t, "ccdx-model-unit-", { autoCleanup: false });
   const weights = Buffer.from("synthetic weights"), runner = Buffer.from("synthetic runner"), requests = [], jobs = [];
   let child, spawned, killed = 0, spawns = 0, releaseDownload;
   const gate = holdDownload ? new Promise(resolve => { releaseDownload = resolve; }) : Promise.resolve();
-  const model = createPrivacyModel({ home, env: {}, modelFiles: [{ name: "model", bytes: weights.length, sha256: sha(weights) }],
-    fetchImpl: async url => { requests.push(url);if (offline) throw Error("offline");await gate;return new Response(url.endsWith("SHA256SUMS") ? `${sha(runner)}  ${model.paths.name}\n` : runner); },
-    spawnImpl: spawnImpl || (file => { spawned = file;spawns++;child = new EventEmitter();child.stdout = new PassThrough();child.stdin = new Writable({ write(bytes, _encoding, done) { jobs.push(JSON.parse(bytes));done(); } });child.kill = () => { killed++; };setImmediate(() => child.stdout.write(JSON.stringify({ready:true,backend:"CPU",window_cache:windowSupport,window_plan:planSupport,cancel_between_windows:windowSupport,cpu_short_batch:cpuBatchSupport})+"\n"));return child; }),
+  const model = createPrivacyModel({
+    home, env,
+    modelFiles: [{ name: "model", bytes: weights.length, sha256: sha256(weights) }],
+    fetchImpl: async url => {
+      requests.push(url);
+      if (offline) throw Error("offline");
+      await gate;
+      return new Response(url.endsWith("SHA256SUMS") ? `${sha256(runner)}  ${model.paths.name}\n` : runner);
+    },
+    spawnImpl: spawnImpl || (file => {
+      spawned = file;
+      spawns++;
+      child = createFakePrivacyWorker({
+        ready: { ready: true, backend: "CPU", window_cache: windowSupport, window_plan: planSupport, cancel_between_windows: windowSupport, cpu_short_batch: cpuBatchSupport },
+        onMessage: msg => { jobs.push(msg); },
+        onKill: () => { killed++; },
+      });
+      return child;
+    }),
   });
-  t.after(async () => { model.close();await fs.rm(home, { recursive: true, force: true }); });
-  await fs.mkdir(model.paths.model, { recursive: true });await fs.writeFile(path.join(model.paths.model, "model"), weights);
-  const file = legacy ? model.paths.legacyRunner : path.join(model.paths.components, release, model.paths.name), receipt = file + ".json";
-  await fs.mkdir(path.dirname(file), { recursive: true });await fs.writeFile(file, runner);await fs.writeFile(receipt, JSON.stringify({ release, sha256: sha(runner),
-    ...(["1.3.6", "1.3.9"].includes(release) ? {} : { abi: PRIVACY_COMPONENT_ABI, model_revision: PRIVACY_MODEL_REVISION }) }));
-  return { model, requests, jobs, receipt, releaseDownload, spawned: () => spawned, spawns: () => spawns, killed: () => killed,
-    reply: (id, found = [[]], extra = {}) => child.stdout.write(JSON.stringify({ id, found, ...extra }) + "\n") };
+  t.after(() => { model.close(); cleanup(); });
+  const omitAbi = ["1.3.6", "1.3.9"].includes(release);
+  const { receiptPath: receipt } = seedVerifiedPrivacyComponent(model.paths, {
+    weights,
+    release,
+    runnerPath: legacy ? model.paths.legacyRunner : undefined,
+    runnerBytes: runner,
+    ...(omitAbi ? { abi: null, modelRevision: null } : {}),
+  });
+  return {
+    model, requests, jobs, receipt, releaseDownload,
+    spawned: () => spawned, spawns: () => spawns, killed: () => killed,
+    reply: (id, found = [[]], extra = {}) => child.sendJson({ id, found, ...extra }),
+  };
 }
 
 test("stopping an unready worker settles the load even when the child stays silent", async t => {
   const started = Promise.withResolvers();
   let stopped = 0;
   const f = await fixture(t, { spawnImpl() {
-    const child = new EventEmitter();
-    child.stdout = new PassThrough();
-    child.stdin = new PassThrough();
-    child.kill = () => { stopped++; };
     started.resolve();
-    return child;
+    return createFakePrivacyWorker({ ready: null, onKill: () => { stopped++; } });
   } });
   const pending = f.model.load();
   const rejected = assert.rejects(pending, { code: "ccdx_privacy_cancelled" });
@@ -179,21 +200,18 @@ test("a verified component stages separately and reuses unchanged model weights"
 
 test("destroyed worker stdin fails detection cleanly without hanging", async t => {
   let childRef;
-  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-model-stdin-"));
+  const { home, env, cleanup } = makePrivacyTempHome(t, "ccdx-model-stdin-", { autoCleanup: false });
   const weights = Buffer.from("synthetic weights"), runner = Buffer.from("synthetic runner");
-  const model = createPrivacyModel({ home, env: {}, modelFiles: [{ name: "model", bytes: weights.length, sha256: sha(weights) }],
+  const model = createPrivacyModel({
+    home, env,
+    modelFiles: [{ name: "model", bytes: weights.length, sha256: sha256(weights) }],
     spawnImpl: () => {
-      const child = new EventEmitter();child.stdout = new PassThrough();
-      child.stdin = new Writable({ write(_bytes, _enc, done) { done(); } });child.kill = () => {};
-      childRef = child;
-      setImmediate(() => child.stdout.write(JSON.stringify({ ready: true, backend: "CPU" }) + "\n"));
-      return child;
-    } });
-  t.after(async () => { model.close();await fs.rm(home, { recursive: true, force: true }); });
-  await fs.mkdir(model.paths.model, { recursive: true });await fs.writeFile(path.join(model.paths.model, "model"), weights);
-  const file = path.join(model.paths.components, PRIVACY_COMPONENT_RELEASE, model.paths.name);
-  await fs.mkdir(path.dirname(file), { recursive: true });await fs.writeFile(file, runner);
-  await fs.writeFile(file + ".json", JSON.stringify({ release: PRIVACY_COMPONENT_RELEASE, sha256: sha(runner), abi: PRIVACY_COMPONENT_ABI, model_revision: PRIVACY_MODEL_REVISION }));
+      childRef = createFakePrivacyWorker();
+      return childRef;
+    },
+  });
+  t.after(() => { model.close(); cleanup(); });
+  seedVerifiedPrivacyComponent(model.paths, { weights, release: PRIVACY_COMPONENT_RELEASE, runnerBytes: runner });
   await model.load();
   childRef.stdin.destroy();
   await assert.rejects(model.find(["synthetic"]), { code: "ccdx_privacy_engine_unavailable" });
@@ -201,29 +219,21 @@ test("destroyed worker stdin fails detection cleanly without hanging", async t =
 
 test("circuit breaker backs off exponentially on repeated crashes and resets on explicit load", async t => {
   let clock = 10_000, spawns = 0, shouldCrash = true;
-  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-model-backoff-"));
+  const { home, env, cleanup } = makePrivacyTempHome(t, "ccdx-model-backoff-", { autoCleanup: false });
   const weights = Buffer.from("synthetic weights"), runner = Buffer.from("synthetic runner");
   const model = createPrivacyModel({
-    home, env: {}, now: () => clock, retryBaseMs: 30_000, retryMaxMs: 90_000,
-    modelFiles: [{ name: "model", bytes: weights.length, sha256: sha(weights) }],
+    home, env, now: () => clock, retryBaseMs: 30_000, retryMaxMs: 90_000,
+    modelFiles: [{ name: "model", bytes: weights.length, sha256: sha256(weights) }],
     spawnImpl: () => {
       spawns++;
-      const child = new EventEmitter();
-      child.stdout = new PassThrough();
-      child.stdin = new Writable({ write(bytes, _enc, done) { const req = JSON.parse(bytes); setImmediate(() => child.stdout.write(JSON.stringify({ id: req.id, found: req.texts.map(() => []) }) + "\n")); done(); } });
-      child.kill = () => {};
-      setImmediate(() => {
-        if (shouldCrash) child.emit("exit", 1);
-        else child.stdout.write(JSON.stringify({ ready: true, backend: "CPU" }) + "\n");
+      return createFakePrivacyWorker({
+        ready: child => (shouldCrash ? (child.emit("exit", 1), null) : { ready: true, backend: "CPU" }),
+        onMessage: req => ({ id: req.id, found: req.texts.map(() => []) }),
       });
-      return child;
     },
   });
-  t.after(async () => { model.close();await fs.rm(home, { recursive: true, force: true }); });
-  await fs.mkdir(model.paths.model, { recursive: true });await fs.writeFile(path.join(model.paths.model, "model"), weights);
-  const file = path.join(model.paths.components, PRIVACY_COMPONENT_RELEASE, model.paths.name);
-  await fs.mkdir(path.dirname(file), { recursive: true });await fs.writeFile(file, runner);
-  await fs.writeFile(file + ".json", JSON.stringify({ release: PRIVACY_COMPONENT_RELEASE, sha256: sha(runner), abi: PRIVACY_COMPONENT_ABI, model_revision: PRIVACY_MODEL_REVISION }));
+  t.after(() => { model.close(); cleanup(); });
+  seedVerifiedPrivacyComponent(model.paths, { weights, release: PRIVACY_COMPONENT_RELEASE, runnerBytes: runner });
 
   // First failure -> 30s cooldown.
   await assert.rejects(model.find(["first"]), { code: "ccdx_privacy_engine_unavailable" });
@@ -260,28 +270,25 @@ test("circuit breaker backs off exponentially on repeated crashes and resets on 
 
 test("single-job timeout cancels cleanly without killing healthy sibling jobs, and only kills wedged workers past grace", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
-  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-model-isolate-"));
+  const { home, env, cleanup } = makePrivacyTempHome(t, "ccdx-model-isolate-", { autoCleanup: false });
   const weights = Buffer.from("synthetic weights"), runner = Buffer.from("synthetic runner");
   const jobs = [];
   let child, spawns = 0, killed = 0;
   const model = createPrivacyModel({
-    home, env: {}, jobTimeoutMs: 50, cancelGraceMs: 100,
-    modelFiles: [{ name: "model", bytes: weights.length, sha256: sha(weights) }],
+    home, env, jobTimeoutMs: 50, cancelGraceMs: 100,
+    modelFiles: [{ name: "model", bytes: weights.length, sha256: sha256(weights) }],
     spawnImpl: () => {
       spawns++;
-      child = new EventEmitter();
-      child.stdout = new PassThrough();
-      child.stdin = new Writable({ write(bytes, _enc, done) { jobs.push(JSON.parse(bytes));done(); } });
-      child.kill = () => { killed++; };
-      setImmediate(() => child.stdout.write(JSON.stringify({ ready: true, backend: "CPU", window_cache: true, cancel_between_windows: true }) + "\n"));
+      child = createFakePrivacyWorker({
+        ready: { ready: true, backend: "CPU", window_cache: true, cancel_between_windows: true },
+        onMessage: msg => { jobs.push(msg); },
+        onKill: () => { killed++; },
+      });
       return child;
     },
   });
-  t.after(async () => { model.close();await fs.rm(home, { recursive: true, force: true }); });
-  await fs.mkdir(model.paths.model, { recursive: true });await fs.writeFile(path.join(model.paths.model, "model"), weights);
-  const file = path.join(model.paths.components, PRIVACY_COMPONENT_RELEASE, model.paths.name);
-  await fs.mkdir(path.dirname(file), { recursive: true });await fs.writeFile(file, runner);
-  await fs.writeFile(file + ".json", JSON.stringify({ release: PRIVACY_COMPONENT_RELEASE, sha256: sha(runner), abi: PRIVACY_COMPONENT_ABI, model_revision: PRIVACY_MODEL_REVISION }));
+  t.after(() => { model.close(); cleanup(); });
+  seedVerifiedPrivacyComponent(model.paths, { weights, release: PRIVACY_COMPONENT_RELEASE, runnerBytes: runner });
 
   await model.load();
   const slow = model.find(["slow"]);
@@ -319,32 +326,23 @@ test("single-job timeout cancels cleanly without killing healthy sibling jobs, a
 });
 
 test("stop+reload during async load never spawns duplicate workers or clobbers the newer load", async t => {
-  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-model-gen-"));
+  const { home, env, cleanup } = makePrivacyTempHome(t, "ccdx-model-gen-", { autoCleanup: false });
   const weights = Buffer.from("synthetic weights"), runner = Buffer.from("synthetic runner");
   const children = [];
   const model = createPrivacyModel({
-    home, env: {},
-    modelFiles: [{ name: "model", bytes: weights.length, sha256: sha(weights) }],
+    home, env,
+    modelFiles: [{ name: "model", bytes: weights.length, sha256: sha256(weights) }],
     spawnImpl: () => {
-      const proc = new EventEmitter();
-      proc.stdout = new PassThrough();
-      proc.stdin = new Writable({ write(bytes, _enc, done) {
-        const req = JSON.parse(bytes);
-        setImmediate(() => proc.stdout.write(JSON.stringify({ id: req.id, found: req.texts.map(() => []) }) + "\n"));
-        done();
-      } });
-      proc.killed = false;
-      proc.kill = () => { proc.killed = true;setImmediate(() => proc.emit("exit", 0)); };
+      const proc = createFakePrivacyWorker({
+        onMessage: req => ({ id: req.id, found: req.texts.map(() => []) }),
+        exitOnKill: true,
+      });
       children.push(proc);
-      setImmediate(() => proc.stdout.write(JSON.stringify({ ready: true, backend: "CPU" }) + "\n"));
       return proc;
     },
   });
-  t.after(async () => { model.close();await fs.rm(home, { recursive: true, force: true }); });
-  await fs.mkdir(model.paths.model, { recursive: true });await fs.writeFile(path.join(model.paths.model, "model"), weights);
-  const file = path.join(model.paths.components, PRIVACY_COMPONENT_RELEASE, model.paths.name);
-  await fs.mkdir(path.dirname(file), { recursive: true });await fs.writeFile(file, runner);
-  await fs.writeFile(file + ".json", JSON.stringify({ release: PRIVACY_COMPONENT_RELEASE, sha256: sha(runner), abi: PRIVACY_COMPONENT_ABI, model_revision: PRIVACY_MODEL_REVISION }));
+  t.after(() => { model.close(); cleanup(); });
+  seedVerifiedPrivacyComponent(model.paths, { weights, release: PRIVACY_COMPONENT_RELEASE, runnerBytes: runner });
 
   // Start load #1, immediately stop() while installed() is in flight, then start load #2.
   const first = model.load();
@@ -370,20 +368,18 @@ test("installing the current component prunes superseded versions older than N-1
 
 test("idle snapshot caches filesystem probes within TTL and invalidates on managed transitions", async t => {
   let clock = 10_000;
-  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-model-snap-ttl-"));
+  const { home, env, cleanup } = makePrivacyTempHome(t, "ccdx-model-snap-ttl-", { autoCleanup: false });
   const weights = Buffer.from("synthetic weights"), runner = Buffer.from("synthetic runner");
   const model = createPrivacyModel({
-    home, env: {}, now: () => clock,
-    modelFiles: [{ name: "model", bytes: weights.length, sha256: sha(weights) }],
+    home, env, now: () => clock,
+    modelFiles: [{ name: "model", bytes: weights.length, sha256: sha256(weights) }],
   });
-  t.after(async () => { model.close();await fs.rm(home, { recursive: true, force: true }); });
+  t.after(() => { model.close(); cleanup(); });
 
   assert.equal(model.snapshot().state, "not_downloaded");
   // External files appear on disk: cached within TTL, detected once TTL expires.
-  await fs.mkdir(model.paths.model, { recursive: true });
-  await fs.writeFile(path.join(model.paths.model, "model"), weights);
-  await fs.mkdir(path.dirname(model.paths.runner), { recursive: true });
-  await fs.writeFile(model.paths.runner, runner);
+  writeFileSized(path.join(model.paths.model, "model"), weights);
+  writeFileSized(model.paths.runner, runner);
   clock += 1_000;
   assert.equal(model.snapshot().state, "not_downloaded");
   clock += 1_000;
@@ -396,14 +392,7 @@ test("idle snapshot caches filesystem probes within TTL and invalidates on manag
 test("model snapshot surfaces bounded device_error from native ready payload and clears it on stop", async t => {
   let payload = { ready: true, backend: "CoreML", device: "", device_error: "  the compute plan places no operation  " };
   const f = await fixture(t, {
-    spawnImpl: () => {
-      const child = new EventEmitter();
-      child.stdout = new PassThrough();
-      child.stdin = new Writable({ write(_bytes, _enc, done) { done(); } });
-      child.kill = () => {};
-      setImmediate(() => child.stdout.write(JSON.stringify(payload) + "\n"));
-      return child;
-    },
+    spawnImpl: () => createFakePrivacyWorker({ ready: payload }),
   });
   await f.model.load();
   assert.equal(f.model.snapshot().backend, "CoreML");
@@ -427,22 +416,22 @@ test("model snapshot surfaces bounded device_error from native ready payload and
 });
 
 test("removing the shared install waits for another instance's active download", async t => {
-  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-model-download-lease-"));
+  const { home, env, cleanup } = makePrivacyTempHome(t, "ccdx-model-download-lease-", { autoCleanup: false });
   const entered = Promise.withResolvers(), resume = Promise.withResolvers();
   const weights = Buffer.from("synthetic weights"), runner = Buffer.from("synthetic runner");
-  const options = { home, env: {}, modelFiles: [{ name: "model", bytes: weights.length, sha256: sha(weights) }] };
+  const options = { home, env, modelFiles: [{ name: "model", bytes: weights.length, sha256: sha256(weights) }] };
   const installer = createPrivacyModel({ ...options, fetchImpl: async url => {
     if (url.endsWith("SHA256SUMS")) {
       entered.resolve();
       await resume.promise;
-      return new Response(sha(runner) + "  " + installer.paths.name + "\n");
+      return new Response(sha256(runner) + "  " + installer.paths.name + "\n");
     }
     return new Response(url.endsWith("/model") ? weights : runner);
   } });
   const other = createPrivacyModel(options);
-  t.after(async () => {
+  t.after(() => {
     installer.close();other.close();
-    await fs.rm(home, { recursive: true, force: true });
+    cleanup();
   });
 
   const download = installer.download();
@@ -460,15 +449,15 @@ test("removing the shared install waits for another instance's active download",
 });
 
 test("stop, crash, and remove clear image OCR capability state while idle component switch preserves active PP-OCRv6 download", async t => {
-  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-model-img-state-"));
+  const { home, env, cleanup } = makePrivacyTempHome(t, "ccdx-model-img-state-", { autoCleanup: false });
   const weights = Buffer.from("synthetic weights"), runner16 = Buffer.from("runner-1.6.16"), runnerNew = Buffer.from("runner-new");
   const detBytes = Buffer.from("det-onnx");
   const ocrEntered = Promise.withResolvers(), ocrRelease = Promise.withResolvers();
   let childRef = null;
   const model = createPrivacyModel({
-    home, env: {}, platform: "win32", arch: "x64",
-    modelFiles: [{ name: "model", bytes: weights.length, sha256: sha(weights) }],
-    ocrModelFiles: [{ name: "det.onnx", url: "https://huggingface.co/test/resolve/main/det.onnx", bytes: detBytes.length, sha256: sha(detBytes) }],
+    home, env, platform: "win32", arch: "x64",
+    modelFiles: [{ name: "model", bytes: weights.length, sha256: sha256(weights) }],
+    ocrModelFiles: [{ name: "det.onnx", url: "https://huggingface.co/test/resolve/main/det.onnx", bytes: detBytes.length, sha256: sha256(detBytes) }],
     fetchImpl: async url => {
       if (url.includes("det.onnx")) {
         ocrEntered.resolve();
@@ -477,33 +466,23 @@ test("stop, crash, and remove clear image OCR capability state while idle compon
         Object.defineProperty(res, "url", { value: url });
         return res;
       }
-      if (url.endsWith("SHA256SUMS")) return new Response(`${sha(runnerNew)}  ${model.paths.name}\n`);
+      if (url.endsWith("SHA256SUMS")) return new Response(`${sha256(runnerNew)}  ${model.paths.name}\n`);
       return new Response(runnerNew);
     },
     spawnImpl: file => {
-      const child = new EventEmitter();
-      child.stdout = new PassThrough();
-      child.stdin = new Writable({ write(_b, _e, done) { done(); } });
-      child.kill = () => {};
-      childRef = child;
       const isNew = file.includes(PRIVACY_COMPONENT_RELEASE);
-      setImmediate(() => child.stdout.write(JSON.stringify({
-        ready: true, backend: "CPU",
-        ...(isNew ? { image_masking: true, system_ocr: "winocr", ocr_engines: ["winocr", "ppocr"] } : {}),
-      }) + "\n"));
-      return child;
+      childRef = createFakePrivacyWorker({
+        ready: {
+          ready: true, backend: "CPU",
+          ...(isNew ? { image_masking: true, system_ocr: "winocr", ocr_engines: ["winocr", "ppocr"] } : {}),
+        },
+      });
+      return childRef;
     },
   });
-  t.after(async () => { model.close(); await fs.rm(home, { recursive: true, force: true }); });
+  t.after(() => { model.close(); cleanup(); });
 
-  await fs.mkdir(model.paths.model, { recursive: true });
-  await fs.writeFile(path.join(model.paths.model, "model"), weights);
-  const legacyFile = path.join(model.paths.components, "1.6.16", model.paths.name);
-  await fs.mkdir(path.dirname(legacyFile), { recursive: true });
-  await fs.writeFile(legacyFile, runner16);
-  await fs.writeFile(legacyFile + ".json", JSON.stringify({
-    release: "1.6.16", sha256: sha(runner16), abi: PRIVACY_COMPONENT_ABI, model_revision: PRIVACY_MODEL_REVISION,
-  }));
+  seedVerifiedPrivacyComponent(model.paths, { weights, release: "1.6.16", runnerBytes: runner16 });
 
   await model.load();
   assert.equal(model.snapshot().component_release, "1.6.16");
@@ -545,8 +524,7 @@ test("installed 1.7.0 and 1.7.3 components upgrade cleanly to 1.7.4 across macOS
       { platform: "win32", arch: "x64", systemOcr: "winocr" },
       { platform: "win32", arch: "arm64", systemOcr: "winocr" },
     ]) {
-      const home = await fs.mkdtemp(path.join(os.tmpdir(), `ccdx-upgrade-${previousRelease}-${platform}-${arch}-`));
-      t.after(async () => { await fs.rm(home, { recursive: true, force: true }); });
+      const { home, env, cleanup } = makePrivacyTempHome(t, `ccdx-upgrade-${previousRelease}-${platform}-${arch}-`, { autoCleanup: false });
       const weights = Buffer.from("synthetic weights");
       const runnerPrev = Buffer.from(`synthetic runner ${previousRelease} ${platform}-${arch}`);
       const runnerTarget = Buffer.from(`synthetic runner ${PRIVACY_COMPONENT_RELEASE} ${platform}-${arch}`);
@@ -556,15 +534,15 @@ test("installed 1.7.0 and 1.7.3 components upgrade cleanly to 1.7.4 across macOS
 
       const model = createPrivacyModel({
         home,
-        env: {},
+        env,
         platform,
         arch,
-        modelFiles: [{ name: "model", bytes: weights.length, sha256: sha(weights) }],
+        modelFiles: [{ name: "model", bytes: weights.length, sha256: sha256(weights) }],
         fetchImpl: async url => {
           requests.push(url);
           if (downloadMode === "offline") throw Error("simulated offline");
           if (url.endsWith(`/v${PRIVACY_COMPONENT_RELEASE}/SHA256SUMS`)) {
-            return new Response(`${sha(runnerTarget)}  ${model.paths.name}\n`, { status: 200 });
+            return new Response(`${sha256(runnerTarget)}  ${model.paths.name}\n`, { status: 200 });
           }
           if (url.endsWith(`/v${PRIVACY_COMPONENT_RELEASE}/${model.paths.name}`)) {
             return new Response(downloadMode === "corrupt" ? Buffer.from("corrupt-target") : runnerTarget, { status: 200 });
@@ -574,48 +552,30 @@ test("installed 1.7.0 and 1.7.3 components upgrade cleanly to 1.7.4 across macOS
         spawnImpl: file => {
           spawned.push(file);
           const isTarget = file.includes(PRIVACY_COMPONENT_RELEASE);
-          const child = new EventEmitter();
-          child.stdout = new PassThrough();
-          child.stdin = new Writable({
-            write(chunk, _enc, done) {
-              const msg = JSON.parse(chunk.toString("utf8"));
-              if (Array.isArray(msg.texts)) {
-                setImmediate(() => child.stdout.write(JSON.stringify({ id: msg.id, found: msg.texts.map(() => []) }) + "\n"));
-              }
-              done();
+          return createFakePrivacyWorker({
+            ready: {
+              ready: true,
+              backend: "CPU",
+              image_masking: true,
+              system_ocr: systemOcr,
+              ocr_engines: platform === "win32" || !isTarget ? [systemOcr, "ppocr"] : [systemOcr],
             },
+            onMessage: msg => (Array.isArray(msg.texts) ? { id: msg.id, found: msg.texts.map(() => []) } : undefined),
           });
-          child.kill = () => {};
-          setImmediate(() => child.stdout.write(JSON.stringify({
-            ready: true,
-            backend: "CPU",
-            image_masking: true,
-            system_ocr: systemOcr,
-            ocr_engines: platform === "win32" || !isTarget ? [systemOcr, "ppocr"] : [systemOcr],
-          }) + "\n"));
-          return child;
         },
       });
-      t.after(() => model.close());
+      t.after(() => { model.close(); cleanup(); });
 
       const expectedAsset = `ccdx-privacy-guard-${PRIVACY_COMPONENT_ABI}-${platform}-${arch}${platform === "win32" ? ".exe" : ""}`;
       assert.equal(model.paths.release, "1.7.4");
       assert.equal(model.paths.name, expectedAsset);
 
-      await fs.mkdir(model.paths.model, { recursive: true });
-      await fs.writeFile(path.join(model.paths.model, "model"), weights);
-      const runnerPrevPath = path.join(model.paths.components, previousRelease, expectedAsset);
-      await fs.mkdir(path.dirname(runnerPrevPath), { recursive: true });
-      await fs.writeFile(runnerPrevPath, runnerPrev, { mode: 0o700 });
-      await fs.writeFile(runnerPrevPath + ".json", JSON.stringify({
+      const { runnerPath: runnerPrevPath } = seedVerifiedPrivacyComponent(model.paths, {
+        weights,
         release: previousRelease,
-        abi: PRIVACY_COMPONENT_ABI,
-        model_revision: PRIVACY_MODEL_REVISION,
-        sha256: sha(runnerPrev),
-      }));
-      const supersededDir = path.join(model.paths.components, supersededRelease);
-      await fs.mkdir(supersededDir, { recursive: true });
-      await fs.writeFile(path.join(supersededDir, expectedAsset), `old-${supersededRelease}`);
+        runnerBytes: runnerPrev,
+        supersededRelease,
+      });
 
       assert.equal(await model.installed({ current: false }), true);
       assert.equal(await model.installed({ current: true }), false);

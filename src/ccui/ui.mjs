@@ -1,183 +1,28 @@
-import { CCUI_CHART_KINDS } from "./catalog.mjs";
+import { createRequire } from "node:module";
 
-export const CCUI_UI_TYPES = Object.freeze([
-  "stack", "row", "grid", "heading", "text", "metric", "slider", "input", "textarea", "checkbox", "switch", "select", "tabs", "tabPanel", "radio", "button", "chart", "table", "progress", "badge", "divider", "accordion", "image", "diagram",
-]);
-export const CCUI_UI_NODES = 96;
-export const CCUI_UI_DEPTH = 8;
-export const CCUI_UI_BYTES = 32 * 1024;
-export const CCUI_UI_REQUEST_BYTES = 768 * 1024;
-export const CCUI_UI_STATE_KEYS = 64;
-export const CCUI_UI_TEXT = 1000;
-export const CCUI_UI_OPERATIONS = Object.freeze(["add", "subtract", "multiply", "divide", "min", "max", "round", "clamp", "if", "eq", "gt", "gte", "lt", "lte", "and", "or", "not"]);
+const {
+  CCUI_UI_TYPES, CCUI_CHART_KINDS, CCUI_UI_OPERATIONS, CCUI_UI_FIELDS: byType,
+  CCUI_UI_TYPE_SET, CCUI_CHART_KIND_SET, CCUI_UI_OPERATION_SET,
+  CCUI_LAYOUT_TYPES: layouts, CCUI_CONTROL_TYPES: controls, CCUI_CHOICE_CONTROLS: CHOICE_CONTROLS,
+  CCUI_INTERACTIVE_CONTROLS: EXPR_INTERACTIVE_TYPES, CCUI_TONES: tones, CCUI_VARIANTS: variants,
+  CCUI_ALIGNMENTS: alignments, CCUI_INPUT_TYPES: inputTypes, CCUI_LIMITS, CCUI_KEY_PATTERN: keyPattern,
+  parseCcuiNumericValue, alignCcuiNumberInput, alignCcuiRange, isCcuiStateKey,
+  isPlainObject: object, isFiniteNumeric: numeric, isBoundedString: string, toFiniteNumber: toExprNumber,
+  isScalar, isBoundedListItem, cloneCcuiStateValue, ccuiStateValueEqual,
+} = createRequire(import.meta.url)("./shared-core.cjs");
 
-const keyPattern = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
-const numericStringPattern = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
-const reserved = new Set(["constructor", "prototype", "__proto__"]);
-const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
-const numeric = value => typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= 1e12;
-const string = (value, max = CCUI_UI_TEXT) => typeof value === "string" && value.length <= max;
-const key = value => typeof value === "string" && keyPattern.test(value) && !reserved.has(value.toLowerCase());
-export const isCcuiStateKey = key;
-const tones = new Set(["muted", "good", "warn", "bad"]);
-const MAX_DECIMAL_EXPONENT_SPREAD = 24;
-
-export function parseCcuiNumericValue(value) {
-  if (numeric(value)) return { ok: true, empty: false, value: Object.is(value, -0) ? 0 : value };
-  if (value === "") return { ok: true, empty: true, value: "" };
-  if (typeof value === "string") {
-    const t = value.trim();
-    if (t !== "" && numericStringPattern.test(t)) {
-      const num = Number(t);
-      if (numeric(num)) return { ok: true, empty: false, value: Object.is(num, -0) ? 0 : num };
-    }
-  }
-  return { ok: false };
-}
-
-function parseDecimal(num) {
-  const normalized = Object.is(num, -0) ? "0" : String(num).toLowerCase();
-  const [mantissa, expPart] = normalized.split("e"), baseExp = expPart ? Number(expPart) : 0;
-  const dot = mantissa.indexOf("."), digits = dot < 0 ? mantissa : mantissa.slice(0, dot) + mantissa.slice(dot + 1);
-  return { digits: BigInt(digits), exp: baseExp - (dot < 0 ? 0 : mantissa.length - dot - 1) };
-}
-function formatDecimal(scaled, scale) {
-  if (scaled === 0n) return 0;
-  const negative = scaled < 0n, raw = (negative ? -scaled : scaled).toString();
-  let text;
-  if (scale >= 0) text = raw + "0".repeat(scale);
-  else { const shift = -scale;text = raw.length > shift ? `${raw.slice(0, raw.length - shift)}.${raw.slice(raw.length - shift)}` : `0.${"0".repeat(shift - raw.length)}${raw}`; }
-  return Number(negative ? `-${text}` : text);
-}
-function floorDiv(a, b) {
-  const q = a / b;
-  return a % b !== 0n && a < 0n ? q - 1n : q;
-}
-function ceilDiv(a, b) {
-  const q = a / b;
-  return a % b !== 0n && a > 0n ? q + 1n : q;
-}
-export function alignCcuiNumberInput(node, value) {
-  if (!numeric(value)) return value;
-  const hasMin = numeric(node?.min), hasMax = numeric(node?.max), hasStep = numeric(node?.step) && node.step > 0;
-  if (!hasMin && !hasMax && !hasStep) return value === 0 ? 0 : value;
-  if (hasMin && hasMax && node.min > node.max) return value;
-  let clamped = value;
-  if (hasMin && clamped < node.min) clamped = node.min;
-  if (hasMax && clamped > node.max) clamped = node.max;
-  if (clamped === 0) clamped = 0;
-  if (!hasStep) return clamped;
-  const base = hasMin ? node.min : 0;
-  const rawParts = [clamped, base, node.step, ...(hasMin ? [node.min] : []), ...(hasMax ? [node.max] : [])].map(parseDecimal);
-  const nonZero = rawParts.filter(part => part.digits !== 0n);
-  const scaleTo = (part, minExp) => part.digits === 0n ? 0n : part.digits * (10n ** BigInt(part.exp - minExp));
-  const minExp = nonZero.length ? Math.min(...nonZero.map(part => part.exp)) : 0;
-  const maxExp = nonZero.length ? Math.max(...nonZero.map(part => part.exp)) : 0;
-  if (Number.isSafeInteger(minExp) && Number.isSafeInteger(maxExp) && maxExp - minExp <= MAX_DECIMAL_EXPONENT_SPREAD) {
-    const valS = scaleTo(rawParts[0], minExp), baseS = scaleTo(rawParts[1], minExp), stepS = scaleTo(rawParts[2], minExp);
-    const minS = hasMin ? scaleTo(rawParts[3], minExp) : null;
-    const maxS = hasMax ? scaleTo(rawParts[hasMin ? 4 : 3], minExp) : null;
-    const minK = minS !== null ? ceilDiv(minS - baseS, stepS) : null;
-    const maxK = maxS !== null ? floorDiv(maxS - baseS, stepS) : null;
-    if (minK !== null && maxK !== null && minK > maxK) return clamped;
-    let k = floorDiv((valS - baseS) * 2n + stepS, stepS * 2n);
-    if (minK !== null && k < minK) k = minK;
-    if (maxK !== null && k > maxK) k = maxK;
-    let snapped = formatDecimal(baseS + k * stepS, minExp);
-    if (!numeric(snapped)) {
-      const altK = k > 0n ? k - 1n : k + 1n;
-      if ((minK === null || altK >= minK) && (maxK === null || altK <= maxK)) {
-        snapped = formatDecimal(baseS + altK * stepS, minExp);
-      }
-    }
-    if (numeric(snapped)) return snapped === 0 ? 0 : snapped;
-  } else {
-    const gridParts = rawParts.slice(1);
-    const gridNonZero = gridParts.filter(part => part.digits !== 0n);
-    const gridMinExp = gridNonZero.length ? Math.min(...gridNonZero.map(part => part.exp)) : 0;
-    const gridMaxExp = gridNonZero.length ? Math.max(...gridNonZero.map(part => part.exp)) : 0;
-    const rawK = Math.round((clamped - base) / node.step);
-    if (Number.isSafeInteger(gridMinExp) && Number.isSafeInteger(gridMaxExp)
-      && gridMaxExp - gridMinExp <= MAX_DECIMAL_EXPONENT_SPREAD
-      && Number.isFinite(rawK) && Math.abs(rawK) <= Number.MAX_SAFE_INTEGER) {
-      const baseS = scaleTo(gridParts[0], gridMinExp), stepS = scaleTo(gridParts[1], gridMinExp);
-      const minS = hasMin ? scaleTo(gridParts[2], gridMinExp) : null;
-      const maxS = hasMax ? scaleTo(gridParts[hasMin ? 3 : 2], gridMinExp) : null;
-      const minK = minS !== null ? ceilDiv(minS - baseS, stepS) : null;
-      const maxK = maxS !== null ? floorDiv(maxS - baseS, stepS) : null;
-      if (minK === null || maxK === null || minK <= maxK) {
-        let k = BigInt(rawK);
-        if (minK !== null && k < minK) k = minK;
-        if (maxK !== null && k > maxK) k = maxK;
-        let snapped = formatDecimal(baseS + k * stepS, gridMinExp);
-        if (!numeric(snapped)) {
-          const altK = k > 0n ? k - 1n : k + 1n;
-          if ((minK === null || altK >= minK) && (maxK === null || altK <= maxK)) {
-            snapped = formatDecimal(baseS + altK * stepS, gridMinExp);
-          }
-        }
-        if (numeric(snapped)) return snapped === 0 ? 0 : snapped;
-      }
-    }
-  }
-  return clamped;
-}
-export function alignCcuiRange(min, max, step, value) {
-  const gridParts = [min, max, step].map(parseDecimal), gridNonZero = gridParts.filter(part => part.digits !== 0n);
-  if (!gridNonZero.length) return null;
-  const gridMinExp = Math.min(...gridNonZero.map(part => part.exp)), gridMaxExp = Math.max(...gridNonZero.map(part => part.exp));
-  if (!Number.isSafeInteger(gridMinExp) || !Number.isSafeInteger(gridMaxExp) || gridMaxExp - gridMinExp > MAX_DECIMAL_EXPONENT_SPREAD) return null;
-  const [minG, maxG, stepG] = gridParts.map(part => part.digits === 0n ? 0n : part.digits * (10n ** BigInt(part.exp - gridMinExp)));
-  if (stepG <= 0n || minG >= maxG || stepG > maxG - minG) return null;
-  if (!numeric(value) || value < min || value > max) return null;
-  const maxK = (maxG - minG) / stepG;
-  const effectiveMaxS = minG + maxK * stepG;
-  const effectiveMax = formatDecimal(effectiveMaxS, gridMinExp);
-  if (!numeric(effectiveMax)) return null;
-  const valPart = parseDecimal(value);
-  const valExp = valPart.digits === 0n ? gridMinExp : valPart.exp;
-  const minExp = Math.min(gridMinExp, valExp), maxExp = Math.max(gridMaxExp, valExp);
-  let k = null, exact = false;
-  if (Number.isSafeInteger(minExp) && Number.isSafeInteger(maxExp) && maxExp - minExp <= MAX_DECIMAL_EXPONENT_SPREAD) {
-    const scaleGrid = 10n ** BigInt(gridMinExp - minExp);
-    const minS = minG * scaleGrid, maxS = maxG * scaleGrid, stepS = stepG * scaleGrid;
-    const valS = valPart.digits === 0n ? 0n : valPart.digits * (10n ** BigInt(valExp - minExp));
-    if (valS < minS || valS > maxS) return null;
-    const diff = valS - minS, rem = diff % stepS;
-    k = diff / stepS + (rem * 2n >= stepS ? 1n : 0n);
-    if (k > maxK) k = maxK;
-    exact = (minS + k * stepS) === valS;
-  } else {
-    const rawK = Math.round((value - min) / step);
-    if (Number.isFinite(rawK) && Math.abs(rawK) <= Number.MAX_SAFE_INTEGER) {
-      let bk = BigInt(rawK);
-      if (bk < 0n) bk = 0n;
-      if (bk > maxK) bk = maxK;
-      k = bk;
-    }
-  }
-  if (k === null) return null;
-  const snappedS = minG + k * stepG;
-  const snapped = formatDecimal(snappedS, gridMinExp);
-  if (!numeric(snapped)) return null;
-  return { value: snapped, adjustedFrom: exact ? null : (snapped === value ? null : value), effectiveMax, maxReachable: effectiveMaxS === maxG };
-}
-const layouts = new Set(["stack", "row", "grid", "tabPanel"]);
-const controls = new Set(["slider", "input", "textarea", "checkbox", "switch", "select", "tabs", "radio"]);
-const CHOICE_CONTROLS = new Set(["select", "tabs", "radio"]);
-const fields = new Set(["id", "type", "children", "label", "text", "value", "key", "min", "max", "step", "unit", "placeholder", "inputType", "options", "action", "variant", "disabled", "visible", "kind", "labels", "series", "data", "height", "columns", "rows", "tone", "level", "gap", "align", "wrap", "title", "open", "src", "alt", "asset", "nodes", "edges", "direction", "searchable", "sortable"]);
-const byType = {
-  stack: ["children", "gap", "align", "visible"], row: ["children", "gap", "align", "wrap", "visible"], grid: ["children", "columns", "gap", "align", "visible"],
-  tabPanel: ["children", "key", "value", "gap", "visible"],
-  heading: ["text", "level", "tone", "visible"], text: ["text", "tone", "visible"], metric: ["label", "value", "unit", "tone", "key", "visible"],
-  slider: ["label", "key", "min", "max", "step", "value", "unit", "disabled", "visible"],
-  input: ["label", "key", "value", "placeholder", "inputType", "min", "max", "step", "disabled", "visible"], textarea: ["label", "key", "value", "placeholder", "disabled", "visible"],
-  checkbox: ["label", "key", "value", "disabled", "visible"], switch: ["label", "key", "value", "disabled", "visible"],
-  select: ["label", "key", "value", "options", "disabled", "visible"], tabs: ["label", "key", "value", "options", "disabled", "visible"], radio: ["label", "key", "value", "options", "disabled", "visible"],
-  button: ["label", "action", "variant", "disabled", "visible"], chart: ["label", "kind", "labels", "series", "data", "key", "height", "unit", "visible"],
-  table: ["label", "columns", "rows", "searchable", "sortable", "visible"], progress: ["label", "value", "max", "tone", "visible"], badge: ["text", "tone", "visible"], divider: ["visible"],
-  accordion: ["title", "children", "open", "key", "visible"], image: ["src", "asset", "alt", "visible"], diagram: ["label", "direction", "nodes", "edges", "visible"],
+export {
+  CCUI_UI_TYPES, CCUI_UI_OPERATIONS, isCcuiStateKey, parseCcuiNumericValue,
+  alignCcuiNumberInput, alignCcuiRange, cloneCcuiStateValue, ccuiStateValueEqual,
 };
+export const CCUI_UI_NODES = CCUI_LIMITS.nodes;
+export const CCUI_UI_DEPTH = CCUI_LIMITS.depth;
+export const CCUI_UI_BYTES = CCUI_LIMITS.bytes;
+export const CCUI_UI_REQUEST_BYTES = CCUI_LIMITS.requestBytes;
+export const CCUI_UI_STATE_KEYS = CCUI_LIMITS.stateKeys;
+export const CCUI_UI_TEXT = CCUI_LIMITS.text;
+const CCUI_UI_LIST_ITEMS = CCUI_LIMITS.listItems;
+const key = isCcuiStateKey;
 
 function fail(message) { throw Error(message); }
 function field(value, name, limit = CCUI_UI_TEXT) {
@@ -188,43 +33,18 @@ function finite(value, name) {
   if (!numeric(value)) fail(`CCUI ${name} must be a finite number within ±1e12.`);
   return value;
 }
-const CCUI_UI_LIST_ITEMS = 48;
-function scalar(value, name = "state value", textLimit = CCUI_UI_TEXT) {
-  if (typeof value === "boolean" || numeric(value) || string(value, textLimit)) return value;
-  fail(`CCUI ${name} must be text, a finite number, or a boolean.`);
-}
 function boundedListItem(item) {
-  if (typeof item === "boolean" || numeric(item) || string(item, 200)) return item;
-  if (object(item)
-    && Object.keys(item).every(k => k === "id" || k === "text" || k === "done")
-    && string(item.text, 200)
-    && typeof item.done === "boolean"
-    && (item.id === undefined || string(item.id, 64))) {
-    return item.id !== undefined ? { id: item.id, text: item.text, done: item.done } : { text: item.text, done: item.done };
-  }
-  fail("CCUI state list items must be bounded scalars or checklist entries.");
+  if (!isBoundedListItem(item)) fail("CCUI state list items must be bounded scalars or checklist entries.");
+  return object(item)
+    ? (item.id !== undefined ? { id: item.id, text: item.text, done: item.done } : { text: item.text, done: item.done })
+    : item;
 }
 function stateEntryValue(value, allowLists = false) {
-  if (typeof value === "boolean" || numeric(value) || string(value)) return value;
+  if (isScalar(value)) return value;
   if (allowLists && Array.isArray(value) && value.length <= CCUI_UI_LIST_ITEMS) {
     return value.map(boundedListItem);
   }
   fail("CCUI state value must be text, a finite number, a boolean, or a bounded list.");
-}
-export function cloneCcuiStateValue(value) {
-  if (!Array.isArray(value)) return value;
-  return value.map(item => (item && typeof item === "object" ? { ...item } : item));
-}
-export function ccuiStateValueEqual(a, b) {
-  if (Object.is(a, b)) return true;
-  if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) {
-    const x = a[i], y = b[i];
-    if (Object.is(x, y)) continue;
-    if (!x || !y || typeof x !== "object" || typeof y !== "object") return false;
-    if (x.id !== y.id || x.text !== y.text || x.done !== y.done) return false;
-  }
-  return true;
 }
 function ref(value, keys) {
   if (!key(value)) fail("CCUI state keys must match [a-zA-Z0-9][a-zA-Z0-9_.-]{0,63} and cannot be reserved names.");
@@ -233,11 +53,11 @@ function ref(value, keys) {
 }
 function expression(value, keys, depth = 0) {
   if (depth > 8) fail("CCUI expressions are too deep.");
-  if (typeof value === "boolean" || numeric(value) || string(value) || value === null) return value;
+  if (isScalar(value) || value === null) return value;
   if (!object(value)) fail("CCUI values must be text, numbers, booleans, state references, or safe expressions.");
   const names = Object.keys(value);
   if (names.length === 1 && names[0] === "ref") return { ref: ref(value.ref, keys) };
-  if (names.length !== 2 || !names.includes("op") || !names.includes("args") || !CCUI_UI_OPERATIONS.includes(value.op)
+  if (names.length !== 2 || !names.includes("op") || !names.includes("args") || !CCUI_UI_OPERATION_SET.has(value.op)
     || !Array.isArray(value.args) || value.args.length > 8) fail("CCUI expression is not supported.");
   if (value.op === "not" && value.args.length !== 1
     || value.op === "round" && (value.args.length < 1 || value.args.length > 2)
@@ -355,10 +175,10 @@ export function validateCcuiUi(value) {
   const ids = new Set(), keys = new Set();let count = 0;
   function node(value, depth) {
     if (!object(value) || depth > CCUI_UI_DEPTH || ++count > CCUI_UI_NODES) fail("CCUI interface is too deep or has too many nodes.");
-    if (!key(value.id) || !CCUI_UI_TYPES.includes(value.type)) fail("CCUI node needs a unique ID and a supported type.");
+    if (!key(value.id) || !CCUI_UI_TYPE_SET.has(value.type)) fail("CCUI node needs a unique ID and a supported type.");
     if (ids.has(value.id)) fail("CCUI node IDs must be unique.");
     ids.add(value.id);
-    if (Object.keys(value).some(name => !fields.has(name) || !["id", "type", ...byType[value.type]].includes(name))) fail(`CCUI ${value.type} contains an unsupported field.`);
+    if (Object.keys(value).some(name => name !== "id" && name !== "type" && !byType[value.type].includes(name))) fail(`CCUI ${value.type} contains an unsupported field.`);
     const next = { id: value.id, type: value.type };
     if (value.key !== undefined) {
       if (!controls.has(value.type) && !["chart", "metric", "accordion", "tabPanel"].includes(value.type)) fail("CCUI key is only valid on a control, metric, chart, tabPanel, or accordion.");
@@ -392,15 +212,15 @@ export function validateCcuiUi(value) {
     if (value.height !== undefined && (value.height < 100 || value.height > 400)) fail("CCUI chart height must be 100–400.");
     if (value.gap !== undefined && (value.gap < 0 || value.gap > 32)) fail("CCUI gap must be 0–32.");
     if (value.inputType !== undefined) {
-      if (!["text", "number", "date", "time"].includes(value.inputType)) fail("CCUI input type is invalid.");
+      if (!inputTypes.has(value.inputType)) fail("CCUI input type is invalid.");
       next.inputType = value.inputType;
     }
     if (value.kind !== undefined) {
-      if (!CCUI_CHART_KINDS.includes(value.kind)) fail("CCUI chart kind is invalid.");
+      if (!CCUI_CHART_KIND_SET.has(value.kind)) fail("CCUI chart kind is invalid.");
       next.kind = value.kind;
     }
     if (value.variant !== undefined) {
-      if (!["primary", "secondary", "ghost"].includes(value.variant)) fail("CCUI button variant is invalid.");
+      if (!variants.has(value.variant)) fail("CCUI button variant is invalid.");
       next.variant = value.variant;
     }
     if (value.tone !== undefined) {
@@ -417,7 +237,7 @@ export function validateCcuiUi(value) {
       else fail("CCUI columns are invalid for this node.");
     }
     if (value.align !== undefined) {
-      if (!["start", "center", "end", "stretch"].includes(value.align)) fail("CCUI alignment is invalid.");
+      if (!alignments.has(value.align)) fail("CCUI alignment is invalid.");
       next.align = value.align;
     }
     for (const name of ["wrap", "open"]) if (value[name] !== undefined) {
@@ -475,7 +295,7 @@ export function validateCcuiUi(value) {
         ? alignCcuiNumberInput(next, parsed.value)
         : parsed.value;
     }
-    if (["select", "tabs", "radio"].includes(value.type) && !next.options) fail("CCUI choices require options.");
+    if (CHOICE_CONTROLS.has(value.type) && !next.options) fail("CCUI choices require options.");
     if (value.type === "button" && !next.label) fail("CCUI buttons require a label.");
     if (value.type === "chart" && !next.series && !next.data) fail("CCUI charts require series or data.");
     if (value.type === "table" && !next.columns) fail("CCUI tables require columns.");
@@ -552,12 +372,8 @@ function collectCcuiChoiceControls(nodes) {
   return result;
 }
 
-const EXPR_INTERACTIVE_TYPES = new Set(["slider", "input", "textarea", "checkbox", "switch", "select", "tabs", "radio", "accordion"]);
-const toExprNumber = value => typeof value === "number" && Number.isFinite(value) ? value
-  : typeof value === "string" && value.trim() && Number.isFinite(Number(value)) ? Number(value) : undefined;
-
 function tryNormalizeCcuiValue(nodes, name, raw) {
-  if (!(typeof raw === "boolean" || numeric(raw) || string(raw))) return { ok: false };
+  if (!isScalar(raw)) return { ok: false };
   try {
     const normalized = normalizeCcuiState(nodes, { [name]: raw });
     return { ok: true, value: normalized[name] };
@@ -603,7 +419,7 @@ export function evaluateCcuiExpression(expr, state, nodes, depth = 0, seen = nul
     if (state && Object.hasOwn(state, expr.ref)) return state[expr.ref];
     return derivedCcuiValue(expr.ref, state, nodes, depth, seen);
   }
-  if (!CCUI_UI_OPERATIONS.includes(expr.op) || !Array.isArray(expr.args) || expr.args.length > 12) return undefined;
+  if (!CCUI_UI_OPERATION_SET.has(expr.op) || !Array.isArray(expr.args) || expr.args.length > 12) return undefined;
   const args = expr.args.map(item => evaluateCcuiExpression(item, state, nodes, depth + 1, seen));
   if (expr.op === "if") return args[0] ? args[1] : args[2];
   if (expr.op === "and") return args.every(Boolean);
@@ -743,7 +559,7 @@ export function ccuiUiState(nodes, initial, { reconcileChoices = true } = {}) {
     if (node.key) keys.add(node.key);
     if (node.type === "accordion" && !node.key) { keys.add(node.id);defaults[node.id] = node.open === true; }
     if (node.type === "accordion" && node.key && node.open !== undefined) defaults[node.key] = node.open;
-    if (node.key && node.value !== undefined && (typeof node.value === "boolean" || numeric(node.value) || string(node.value))) defaults[node.key] = node.value;
+    if (node.key && node.value !== undefined && isScalar(node.value)) defaults[node.key] = node.value;
     if (node.key && node.value === undefined && node.type === "slider" && numeric(node.min)) defaults[node.key] = node.min;
     if (node.key && node.value === undefined && ["checkbox", "switch"].includes(node.type)) defaults[node.key] = false;
     if (node.key && node.value === undefined && CHOICE_CONTROLS.has(node.type) && node.options?.length) {
@@ -794,7 +610,7 @@ const actionSchema = { type: "object", properties: { set: { type: "object", addi
 export const ccuiUiSchema = { type: "array", maxItems: CCUI_UI_NODES, description: "Composable panel nodes. IDs are stable. Use children for layout and named state keys for linked controls.", items: { type: "object", properties: {
   id: { type: "string", pattern: keyPattern.source }, type: { type: "string", enum: CCUI_UI_TYPES }, children: { type: "array", items: { type: "object", additionalProperties: true } },
   label: { type: "string" }, text: valueSchema, value: valueSchema, key: { type: "string", pattern: keyPattern.source }, min: { type: "number" }, max: { type: "number" }, step: { type: "number" }, unit: { type: "string" },
-  placeholder: { type: "string" }, inputType: { type: "string", enum: ["text", "number", "date", "time"] }, options: { type: "array", items: { anyOf: [{ type: "string" }, optionSchema] } }, action: actionSchema, variant: { type: "string" }, disabled: valueSchema, visible: valueSchema,
+  placeholder: { type: "string" }, inputType: { type: "string", enum: [...inputTypes] }, options: { type: "array", items: { anyOf: [{ type: "string" }, optionSchema] } }, action: actionSchema, variant: { type: "string" }, disabled: valueSchema, visible: valueSchema,
   kind: { type: "string", enum: CCUI_CHART_KINDS }, labels: { type: "array", items: { type: "string" } }, series: { type: "array", items: seriesSchema }, data: { type: "array", items: datumSchema }, height: { type: "number" }, columns: { anyOf: [{ type: "integer" }, { type: "array", items: columnSchema }] }, rows: { type: "array", items: { type: "object", additionalProperties: true } }, searchable: { type: "boolean" }, sortable: { type: "boolean" },
   tone: { type: "string", enum: [...tones] }, level: { type: "integer" }, gap: { type: "number" }, align: { type: "string" }, wrap: { type: "boolean" }, title: { type: "string" }, open: { type: "boolean" }, src: { type: "string" }, asset: { type: "string" }, alt: { type: "string" }, direction: { type: "string", enum: ["LR", "TB"] }, nodes: { type: "array", items: diagramNodeSchema }, edges: { type: "array", items: edgeSchema },
 }, required: ["id", "type"], additionalProperties: false } };

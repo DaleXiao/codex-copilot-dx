@@ -245,6 +245,7 @@
   <small id="status" class="status" role="status"></small>
 </main>
 <script>
+/*__CCUI_SHARED_CORE__*/
 /*__CCUI_V2_BUNDLE__*/
   const slider = document.getElementById("range-input");
   const rangeValue = document.getElementById("range-value");
@@ -266,7 +267,17 @@
   let uiAllowedKeys = null, uiBackendStateKeys = new Set();
   const zh = navigator.language.startsWith("zh");
   const SMALL_NUMBER_THRESHOLD = 1e-6;
-  const MAX_DECIMAL_EXPONENT_SPREAD = 24;
+  const {
+    CCUI_UI_FIELDS: uiPreviewFields, CCUI_UI_TYPE_SET: uiPreviewTypes, CCUI_CHART_KIND_SET: uiChartKinds,
+    CCUI_UI_OPERATION_SET: uiOperations, CCUI_LAYOUT_TYPES: uiLayoutTypes, CCUI_CONTROL_TYPES: uiControlTypes,
+    CCUI_CHOICE_CONTROLS: uiChoiceControls, CCUI_INTERACTIVE_CONTROLS: uiInteractiveControls,
+    CCUI_TONES: uiTones, CCUI_VARIANTS: uiVariants, CCUI_ALIGNMENTS: uiAlignments, CCUI_INPUT_TYPES: uiInputTypes, CCUI_LIMITS: uiLimits,
+    decimalPlaces, multiplyDecimal, createRangeGrid, normalizeControlValue: coreNormalizeControlValue,
+    alignCcuiNumberInput: normalizeNumberInput, validateNumberInput, parseCcuiNumericValue: uiParseNumericValue, snapToStepGrid,
+    isCcuiStateKey: uiKey, isPlainObject: uiPreviewObject, isFiniteNumeric: uiPreviewNumber, isBoundedString: uiPreviewString,
+    toFiniteNumber: uiNumber, isScalar: uiScalar, isCcuiStateValue, cloneCcuiStateValue: uiCloneStateValue,
+    ccuiStateValueEqual: uiStateEqual, jsonUtf8ByteLength,
+  } = globalThis.__ccuiCore;
   const format = new Intl.NumberFormat(undefined, { maximumFractionDigits: 6 });
   const formatSmall = new Intl.NumberFormat(undefined, {
     notation: "scientific",
@@ -278,82 +289,6 @@
   let currentStatus = "connecting";
   const warnings = { truncated: false, dropped: 0, ignored: 0, unclosed: false };
   document.documentElement.lang = zh ? "zh" : "en";
-
-  function decimalPlaces(value) {
-    if (!Number.isFinite(value)) return 0;
-    const str = String(value).toLowerCase();
-    const [mantissa, expPart] = str.split("e");
-    const exp = expPart ? Number(expPart) : 0;
-    const dot = mantissa.indexOf(".");
-    const frac = dot < 0 ? 0 : mantissa.length - dot - 1;
-    return Math.max(0, frac - exp);
-  }
-
-  function parseDecimal(value) {
-    const normalized = Object.is(value, -0) ? "0" : String(value).toLowerCase();
-    const [mantissa, expPart] = normalized.split("e");
-    const baseExp = expPart ? Number(expPart) : 0;
-    const dot = mantissa.indexOf(".");
-    const digits = dot < 0 ? mantissa : mantissa.slice(0, dot) + mantissa.slice(dot + 1);
-    const fracLen = dot < 0 ? 0 : mantissa.length - dot - 1;
-    return { digits: BigInt(digits), exp: baseExp - fracLen };
-  }
-
-  function formatDecimal(scaled, scale) {
-    if (scaled === 0n) return 0;
-    const negative = scaled < 0n;
-    const raw = (negative ? -scaled : scaled).toString();
-    let text;
-    if (scale >= 0) {
-      text = raw + "0".repeat(scale);
-    } else {
-      const shift = -scale;
-      text = raw.length > shift
-        ? `${raw.slice(0, raw.length - shift)}.${raw.slice(raw.length - shift)}`
-        : `0.${"0".repeat(shift - raw.length)}${raw}`;
-    }
-    return Number(negative ? `-${text}` : text);
-  }
-
-  function createRangeGrid(range) {
-    if (!range) return null;
-    const { min, max, step } = range;
-    if (![min, max, step].every(Number.isFinite) || step <= 0 || min >= max) return null;
-    const parts = [min, max, step].map(parseDecimal);
-    const nonZero = parts.filter(p => p.digits !== 0n);
-    if (!nonZero.length) return null;
-    const minExp = Math.min(...nonZero.map(p => p.exp));
-    const maxExp = Math.max(...nonZero.map(p => p.exp));
-    if (!Number.isSafeInteger(minExp) || !Number.isSafeInteger(maxExp)
-      || maxExp - minExp > MAX_DECIMAL_EXPONENT_SPREAD) return null;
-    const [minS, maxS, stepS] = parts.map(p => (
-      p.digits === 0n ? 0n : p.digits * (10n ** BigInt(p.exp - minExp))
-    ));
-    if (stepS <= 0n || minS >= maxS || stepS > maxS - minS) return null;
-    const maxK = (maxS - minS) / stepS;
-    return {
-      min,
-      max,
-      step,
-      minS,
-      stepS,
-      maxK,
-      minExp,
-      decimals: Math.max(0, -minExp),
-    };
-  }
-
-  function multiplyDecimal(a, b) {
-    const product = a * b;
-    if (!Number.isFinite(product)) return product;
-    if (product === 0) return 0;
-    const pa = parseDecimal(a);
-    const pb = parseDecimal(b);
-    const exp = pa.exp + pb.exp;
-    if (!Number.isSafeInteger(exp)) return product;
-    const exact = formatDecimal(pa.digits * pb.digits, exp);
-    return Number.isFinite(exact) ? (exact === 0 ? 0 : exact) : product;
-  }
 
   function formatWithDecimals(value, decimals) {
     if (!Number.isFinite(value)) return "";
@@ -377,43 +312,7 @@
   }
 
   function normalizeControlValue(value, grid = rangeGrid) {
-    if (!Number.isFinite(value)) return value;
-    if (grid) {
-      let k = null;
-      const valPart = parseDecimal(value);
-      const valExp = valPart.digits === 0n ? grid.minExp : valPart.exp;
-      const commonExp = Math.min(grid.minExp, valExp);
-      const highExp = Math.max(grid.minExp, valExp);
-      if (Number.isSafeInteger(commonExp) && Number.isSafeInteger(highExp)
-        && highExp - commonExp <= MAX_DECIMAL_EXPONENT_SPREAD) {
-        const scaleGrid = 10n ** BigInt(grid.minExp - commonExp);
-        const minScaled = grid.minS * scaleGrid;
-        const stepScaled = grid.stepS * scaleGrid;
-        const valScaled = valPart.digits === 0n ? 0n : valPart.digits * (10n ** BigInt(valExp - commonExp));
-        if (valScaled <= minScaled) {
-          k = 0n;
-        } else {
-          const diff = valScaled - minScaled;
-          const rem = diff % stepScaled;
-          k = diff / stepScaled + (rem * 2n >= stepScaled ? 1n : 0n);
-          if (k > grid.maxK) k = grid.maxK;
-        }
-      } else if (grid.maxK <= BigInt(Number.MAX_SAFE_INTEGER)) {
-        const rawK = Math.round((value - grid.min) / grid.step);
-        if (Number.isFinite(rawK)) {
-          k = BigInt(Math.min(Math.max(rawK, 0), Number(grid.maxK)));
-        }
-      }
-      if (k !== null) {
-        const snapped = formatDecimal(grid.minS + k * grid.stepS, grid.minExp);
-        if (Number.isFinite(snapped)) return snapped === 0 ? 0 : snapped;
-      }
-    }
-    const decimals = grid ? grid.decimals : stepDecimals;
-    const normalized = decimals > 0 && decimals <= 100
-      ? Number(value.toFixed(decimals))
-      : value;
-    return normalized === 0 ? 0 : normalized;
+    return coreNormalizeControlValue(value, grid, stepDecimals);
   }
 
   function formatControlValue(value) {
@@ -421,50 +320,8 @@
     return formatWithDecimals(normalized, rangeGrid ? rangeGrid.decimals : stepDecimals);
   }
 
-  const uiOperations = new Set(["add", "subtract", "multiply", "divide", "min", "max", "round", "clamp", "if", "eq", "gt", "gte", "lt", "lte", "and", "or", "not"]);
-  const uiChartKinds = new Set(["line", "area", "bar", "stackedBar", "horizontalBar", "pie", "donut", "scatter", "radar", "heatmap", "gauge"]);
-  const uiPreviewTypes = new Set(["stack", "row", "grid", "tabPanel", "heading", "text", "metric", "slider", "input", "textarea", "checkbox", "switch", "select", "tabs", "radio", "button", "chart", "table", "progress", "badge", "divider", "accordion", "image", "diagram"]);
-  const uiPreviewFields = {
-    stack: ["children", "gap", "align", "visible"], row: ["children", "gap", "align", "wrap", "visible"], grid: ["children", "columns", "gap", "align", "visible"],
-    tabPanel: ["children", "value", "key", "gap", "visible"],
-    heading: ["text", "level", "tone", "visible"], text: ["text", "tone", "visible"], metric: ["label", "value", "unit", "tone", "key", "visible"],
-    slider: ["label", "key", "min", "max", "step", "value", "unit", "disabled", "visible"],
-    input: ["label", "key", "value", "placeholder", "inputType", "min", "max", "step", "disabled", "visible"], textarea: ["label", "key", "value", "placeholder", "disabled", "visible"],
-    checkbox: ["label", "key", "value", "disabled", "visible"], switch: ["label", "key", "value", "disabled", "visible"],
-    select: ["label", "key", "value", "options", "disabled", "visible"], tabs: ["label", "key", "value", "options", "disabled", "visible"], radio: ["label", "key", "value", "options", "disabled", "visible"],
-    button: ["label", "action", "variant", "disabled", "visible"], chart: ["label", "kind", "labels", "series", "data", "key", "height", "unit", "visible"],
-    table: ["label", "columns", "rows", "searchable", "sortable", "visible"], progress: ["label", "value", "max", "tone", "visible"], badge: ["text", "tone", "visible"], divider: ["visible"],
-    accordion: ["title", "children", "open", "key", "visible"], image: ["src", "asset", "alt", "visible"], diagram: ["label", "direction", "nodes", "edges", "visible"],
-  };
-  const uiLimits = { nodes: 96, depth: 8, bytes: 32 * 1024, stateKeys: 64, text: 1000, value: 1e12 };
-  const uiKey = key => typeof key === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(key)
-    && !["constructor", "prototype", "__proto__"].includes(key.toLowerCase());
-  const uiScalar = value => typeof value === "boolean" || typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= uiLimits.value
-    || typeof value === "string" && value.length <= uiLimits.text;
-  const uiBoundedListItem = item => typeof item === "boolean"
-    || (typeof item === "number" && Number.isFinite(item) && Math.abs(item) <= uiLimits.value)
-    || (typeof item === "string" && item.length <= 200)
-    || (item !== null && typeof item === "object" && !Array.isArray(item)
-      && Object.keys(item).every(k => k === "id" || k === "text" || k === "done")
-      && typeof item.text === "string" && item.text.length <= 200
-      && typeof item.done === "boolean"
-      && (item.id === undefined || (typeof item.id === "string" && item.id.length <= 64)));
-  const uiBoundedList = value => Array.isArray(value) && value.length <= 48 && value.every(uiBoundedListItem);
-  const uiStateValue = (value, allowLists = Boolean(panel?.program)) => uiScalar(value) || (allowLists && uiBoundedList(value));
-  const uiCloneStateValue = value => Array.isArray(value) ? value.map(item => (item && typeof item === "object" ? { ...item } : item)) : value;
-  function uiStateEqual(a, b) {
-    if (Object.is(a, b)) return true;
-    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) {
-      const x = a[i], y = b[i];
-      if (Object.is(x, y)) continue;
-      if (!x || !y || typeof x !== "object" || typeof y !== "object") return false;
-      if (x.id !== y.id || x.text !== y.text || x.done !== y.done) return false;
-    }
-    return true;
-  }
-  const uiNumber = value => typeof value === "number" && Number.isFinite(value) ? value
-    : typeof value === "string" && value.trim() && Number.isFinite(Number(value)) ? Number(value) : undefined;
+  const uiStateValue = (value, allowLists = Boolean(panel?.program)) => isCcuiStateValue(value, allowLists);
+  const uiUtf8Bytes = value => jsonUtf8ByteLength(value, uiLimits.bytes);
   const uiText = value => value === undefined || value === null ? "" : typeof value === "number" && Number.isFinite(value)
     ? formatNumber(value) : String(value);
   const uiElement = (tag, className, text) => {
@@ -491,8 +348,8 @@
     let expr = null, fallback = null;
     function visit(node) {
       if (expr || !node || typeof node !== "object") return;
-      if (node.value !== null && typeof node.value === "object" && !Array.isArray(node.value)) {
-        if (["slider", "input", "textarea", "checkbox", "switch", "select", "tabs", "radio", "accordion"].includes(node.type)) {
+      if (uiPreviewObject(node.value)) {
+        if (uiInteractiveControls.has(node.type)) {
           const nodeKey = uiKey(node.key) ? node.key : uiKey(node.id) ? node.id : null;
           if (nodeKey === key) { expr = node.value; return; }
         } else if (!fallback && node.type !== "tabPanel" && node.key === key) {
@@ -542,132 +399,11 @@
     return Number.isFinite(result) ? result : undefined;
   }
 
-  function floorDiv(a, b) {
-    const q = a / b;
-    return a % b !== 0n && a < 0n ? q - 1n : q;
-  }
-
-  function ceilDiv(a, b) {
-    const q = a / b;
-    return a % b !== 0n && a > 0n ? q + 1n : q;
-  }
-
   const uiInputType = node => node?.inputType ?? node?.input_type ?? node?.kind ?? node?.format;
-  const uiNumericStringPattern = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i;
-
-  function uiNumericLimit(value) {
-    return typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= uiLimits.value;
-  }
-
-  function uiParseNumericValue(value) {
-    if (uiNumericLimit(value)) return { ok: true, empty: false, value: Object.is(value, -0) ? 0 : value };
-    if (value === "") return { ok: true, empty: true, value: "" };
-    if (typeof value === "string") {
-      const t = value.trim();
-      if (t !== "" && uiNumericStringPattern.test(t)) {
-        const num = Number(t);
-        if (uiNumericLimit(num)) return { ok: true, empty: false, value: Object.is(num, -0) ? 0 : num };
-      }
-    }
-    return { ok: false };
-  }
-
-  function validateNumberInput(node, value) {
-    if (!uiNumericLimit(value)) return false;
-    const min = uiNumber(node?.min), max = uiNumber(node?.max), step = uiNumber(node?.step);
-    const hasMin = uiNumericLimit(min), hasMax = uiNumericLimit(max), hasStep = uiNumericLimit(step) && step > 0;
-    if (hasMin && hasMax && min > max) return false;
-    if (hasMin && value < min) return false;
-    if (hasMax && value > max) return false;
-    if (!hasStep) return true;
-    const base = hasMin ? min : 0;
-    const parts = [value, base, step].map(parseDecimal);
-    const nonZero = parts.filter(p => p.digits !== 0n);
-    if (!nonZero.length) return true;
-    const minExp = Math.min(...nonZero.map(p => p.exp));
-    const maxExp = Math.max(...nonZero.map(p => p.exp));
-    if (Number.isSafeInteger(minExp) && Number.isSafeInteger(maxExp) && maxExp - minExp <= MAX_DECIMAL_EXPONENT_SPREAD) {
-      const scaleTo = p => p.digits === 0n ? 0n : p.digits * (10n ** BigInt(p.exp - minExp));
-      const valS = scaleTo(parts[0]), baseS = scaleTo(parts[1]), stepS = scaleTo(parts[2]);
-      return (valS - baseS) % stepS === 0n;
-    }
-    const gridParts = parts.slice(1).filter(p => p.digits !== 0n);
-    const gridMinExp = gridParts.length ? Math.min(...gridParts.map(p => p.exp)) : 0;
-    if (parts[0].digits !== 0n && parts[0].exp < gridMinExp) return false;
-    const diff = (value - base) / step;
-    return Number.isFinite(diff) && Math.abs(diff - Math.round(diff)) <= 1e-9;
-  }
-
-  function normalizeNumberInput(node, value) {
-    if (!uiNumericLimit(value)) return value;
-    const min = uiNumber(node?.min), max = uiNumber(node?.max), step = uiNumber(node?.step);
-    const hasMin = uiNumericLimit(min), hasMax = uiNumericLimit(max), hasStep = uiNumericLimit(step) && step > 0;
-    if (!hasMin && !hasMax && !hasStep) return value === 0 ? 0 : value;
-    if (hasMin && hasMax && min > max) return value;
-    let clamped = value;
-    if (hasMin && clamped < min) clamped = min;
-    if (hasMax && clamped > max) clamped = max;
-    if (clamped === 0) clamped = 0;
-    if (!hasStep) return clamped;
-    const base = hasMin ? min : 0;
-    const rawParts = [clamped, base, step, ...(hasMin ? [min] : []), ...(hasMax ? [max] : [])].map(parseDecimal);
-    const nonZero = rawParts.filter(part => part.digits !== 0n);
-    const scaleTo = (part, minExp) => part.digits === 0n ? 0n : part.digits * (10n ** BigInt(part.exp - minExp));
-    const minExp = nonZero.length ? Math.min(...nonZero.map(part => part.exp)) : 0;
-    const maxExp = nonZero.length ? Math.max(...nonZero.map(part => part.exp)) : 0;
-    if (Number.isSafeInteger(minExp) && Number.isSafeInteger(maxExp) && maxExp - minExp <= MAX_DECIMAL_EXPONENT_SPREAD) {
-      const valS = scaleTo(rawParts[0], minExp), baseS = scaleTo(rawParts[1], minExp), stepS = scaleTo(rawParts[2], minExp);
-      const minS = hasMin ? scaleTo(rawParts[3], minExp) : null;
-      const maxS = hasMax ? scaleTo(rawParts[hasMin ? 4 : 3], minExp) : null;
-      const minK = minS !== null ? ceilDiv(minS - baseS, stepS) : null;
-      const maxK = maxS !== null ? floorDiv(maxS - baseS, stepS) : null;
-      if (minK !== null && maxK !== null && minK > maxK) return clamped;
-      let k = floorDiv((valS - baseS) * 2n + stepS, stepS * 2n);
-      if (minK !== null && k < minK) k = minK;
-      if (maxK !== null && k > maxK) k = maxK;
-      let snapped = formatDecimal(baseS + k * stepS, minExp);
-      if (!uiNumericLimit(snapped)) {
-        const altK = k > 0n ? k - 1n : k + 1n;
-        if ((minK === null || altK >= minK) && (maxK === null || altK <= maxK)) {
-          snapped = formatDecimal(baseS + altK * stepS, minExp);
-        }
-      }
-      if (uiNumericLimit(snapped)) return snapped === 0 ? 0 : snapped;
-    } else {
-      const gridParts = rawParts.slice(1);
-      const gridNonZero = gridParts.filter(part => part.digits !== 0n);
-      const gridMinExp = gridNonZero.length ? Math.min(...gridNonZero.map(part => part.exp)) : 0;
-      const gridMaxExp = gridNonZero.length ? Math.max(...gridNonZero.map(part => part.exp)) : 0;
-      const rawK = Math.round((clamped - base) / step);
-      if (Number.isSafeInteger(gridMinExp) && Number.isSafeInteger(gridMaxExp)
-        && gridMaxExp - gridMinExp <= MAX_DECIMAL_EXPONENT_SPREAD
-        && Number.isFinite(rawK) && Math.abs(rawK) <= Number.MAX_SAFE_INTEGER) {
-        const baseS = scaleTo(gridParts[0], gridMinExp), stepS = scaleTo(gridParts[1], gridMinExp);
-        const minS = hasMin ? scaleTo(gridParts[2], gridMinExp) : null;
-        const maxS = hasMax ? scaleTo(gridParts[hasMin ? 3 : 2], gridMinExp) : null;
-        const minK = minS !== null ? ceilDiv(minS - baseS, stepS) : null;
-        const maxK = maxS !== null ? floorDiv(maxS - baseS, stepS) : null;
-        if (minK === null || maxK === null || minK <= maxK) {
-          let k = BigInt(rawK);
-          if (minK !== null && k < minK) k = minK;
-          if (maxK !== null && k > maxK) k = maxK;
-          let snapped = formatDecimal(baseS + k * stepS, gridMinExp);
-          if (!uiNumericLimit(snapped)) {
-            const altK = k > 0n ? k - 1n : k + 1n;
-            if ((minK === null || altK >= minK) && (maxK === null || altK <= maxK)) {
-              snapped = formatDecimal(baseS + altK * stepS, gridMinExp);
-            }
-          }
-          if (uiNumericLimit(snapped)) return snapped === 0 ? 0 : snapped;
-        }
-      }
-    }
-    return clamped;
-  }
 
   function uiNumberConstraintHint(node) {
     const min = uiNumber(node?.min), max = uiNumber(node?.max), step = uiNumber(node?.step);
-    const hasMin = uiNumericLimit(min), hasMax = uiNumericLimit(max), hasStep = uiNumericLimit(step) && step > 0;
+    const hasMin = uiPreviewNumber(min), hasMax = uiPreviewNumber(max), hasStep = uiPreviewNumber(step) && step > 0;
     const stepText = hasStep ? (zh ? `（步长 ${formatNumber(step)}）` : ` (step ${formatNumber(step)})`) : "";
     if (hasMin && hasMax) return zh ? `请输入 ${formatNumber(min)} 到 ${formatNumber(max)} 之间的数值${stepText}。` : `Enter a value between ${formatNumber(min)} and ${formatNumber(max)}${stepText}.`;
     if (hasMin) return zh ? `请输入不小于 ${formatNumber(min)} 的数值${stepText}。` : `Enter a value ≥ ${formatNumber(min)}${stepText}.`;
@@ -707,7 +443,7 @@
     if (!Array.isArray(nodes)) return byKey;
     function collect(node) {
       if (!node || typeof node !== "object") return;
-      if (["select", "tabs", "radio"].includes(node.type)) {
+      if (uiChoiceControls.has(node.type)) {
         const key = uiKey(node.key) ? node.key : uiKey(node.id) ? node.id : null;
         const opts = uiOptions(node.options);
         if (key && opts.length) {
@@ -794,10 +530,10 @@
     const choices = uiCollectChoiceControls(nodes);
     function visit(node) {
       if (!node || typeof node !== "object") return;
-      const key = uiKey(node.key) ? node.key : ["slider", "input", "textarea", "checkbox", "switch", "select", "tabs", "radio", "accordion"].includes(node.type) && uiKey(node.id) ? node.id : null;
+      const key = uiKey(node.key) ? node.key : uiInteractiveControls.has(node.type) && uiKey(node.id) ? node.id : null;
       if (key) {
         const isExpr = node.value !== null && typeof node.value === "object";
-        const isChoice = ["select", "tabs", "radio"].includes(node.type);
+        const isChoice = uiChoiceControls.has(node.type);
         const choiceAllowed = isChoice ? choices.get(key)?.allowed : null;
         if (uiKey(node.key) && node.value !== undefined && uiScalar(node.value) && (uiTryNormalizeStateValue(key, node.value, nodes, null).ok || (isChoice && choiceAllowed?.length))) backend.add(key);
         if (uiKey(node.key) && node.value === undefined) {
@@ -981,14 +717,19 @@
 
   function uiSetState(key, value, save = true, rawValue = value) {
     if (!uiKey(key) || !uiStateValue(value)) return false;
-    if (Array.isArray(value) && uiUtf8Bytes(value) > uiLimits.bytes) return false;
     const norm = uiTryNormalizeStateValue(key, value);
     if (!norm.ok) return false;
+    const nextValue = uiCloneStateValue(norm.value);
+    if (panel?.program) {
+      const merged = uiFilteredState();
+      merged[key] = nextValue;
+      if (uiUtf8Bytes(merged) > uiLimits.bytes) return false;
+    }
     if (panel?.program && uiAllowedKeys && !uiAllowedKeys.has(key)) {
       if (uiAllowedKeys.size >= uiLimits.stateKeys) return false;
       uiAllowedKeys.add(key);
     }
-    const raw = rawValue;value = uiCloneStateValue(norm.value);
+    const raw = rawValue;value = nextValue;
     if (!save && uiStateBlocked(key, value)) return false;
     const unchanged = uiStateEqual(uiState.get(key), value);
     let clearedDraft = false;
@@ -1096,7 +837,7 @@
   }
 
   function uiId(node, parent, index) {
-    return typeof node?.id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(node.id) ? node.id : parent + ":" + index;
+    return uiKey(node?.id) ? node.id : parent + ":" + index;
   }
 
   function uiChildren(parent, nodes, prefix) {
@@ -1112,8 +853,8 @@
   }
 
   function uiTone(element, tone) {
-    for (const value of ["muted", "good", "warn", "bad"]) element.classList?.remove("ui-tone-" + value);
-    if (["muted", "good", "warn", "bad"].includes(tone)) element.classList?.add("ui-tone-" + tone);
+    for (const value of uiTones) element.classList?.remove("ui-tone-" + value);
+    if (uiTones.has(tone)) element.classList?.add("ui-tone-" + tone);
   }
 
   function uiBoundValue(node) {
@@ -1164,7 +905,7 @@
     if (!Array.isArray(nodes)) return keys;
     function visit(node) {
       if (!node || typeof node !== "object") return;
-      if (["slider", "input", "textarea", "checkbox", "switch", "select", "tabs", "radio", "accordion"].includes(node.type)) {
+      if (uiInteractiveControls.has(node.type)) {
         if (uiKey(node.key)) keys.add(node.key);
         else if (uiKey(node.id)) keys.add(node.id);
       } else if (node.type === "chart" && uiKey(node.key)) {
@@ -1334,7 +1075,7 @@
     let entry = uiEntries.get(id);
     if (!entry || entry.type !== type) {
       let element, parts = {};
-      if (["stack", "row", "grid", "tabPanel"].includes(type)) element = uiElement("div", "ui-node ui-" + (type === "tabPanel" ? "stack" : type));
+      if (uiLayoutTypes.has(type)) element = uiElement("div", "ui-node ui-" + (type === "tabPanel" ? "stack" : type));
       else if (type === "heading") element = uiElement("h3", "ui-node ui-heading");
       else if (type === "text") element = uiElement("p", "ui-node ui-text");
       else if (type === "metric") { element = uiElement("div", "ui-node ui-metric");parts.label = uiElement("span", "ui-metric-label");parts.value = uiElement("strong", "ui-metric-value");element.append(parts.label, parts.value); }
@@ -1518,10 +1259,10 @@
     if (type === "heading") { uiAttr(element, "data-level", String(Math.min(3, Math.max(1, uiNumber(node.level) ?? 2))));uiTone(element, node.tone);uiSetText(element, uiValue(node.text)); }
     if (type === "text") { uiTone(element, node.tone);uiSetText(element, uiValue(node.text)); }
     if (type === "metric") { uiSetText(parts.label, uiValue(node.label));const isExpr = node.value !== null && typeof node.value === "object", value = uiKey(node.key) && !isExpr && uiState.has(node.key) ? uiState.get(node.key) : uiValue(node.value), unit = uiText(uiValue(node.unit));uiSetText(parts.value, uiText(value) + (unit ? " " + unit : "")); }
-    if (["stack", "row", "grid", "tabPanel"].includes(type)) {
+    if (uiLayoutTypes.has(type)) {
       const gap = uiNumber(node.gap);if (gap !== undefined) element.style.gap = Math.min(32, Math.max(0, gap)) + "px";
       if (type === "grid") element.style.setProperty("--ui-columns", String(Math.min(4, Math.max(1, uiNumber(node.columns) ?? 2))));
-      if (["start", "center", "end", "stretch"].includes(node.align)) element.style.alignItems = node.align;
+      if (uiAlignments.has(node.align)) element.style.alignItems = node.align;
       uiChildren(element, node.children, id);
     }
     if (["slider", "input", "textarea", "select"].includes(type)) {
@@ -1536,7 +1277,7 @@
         uiControlValue(parts.field, normalized, true);uiSetText(parts.output, formatWithDecimals(normalized, entry.grid?.decimals ?? 0) + (node.unit ? " " + uiText(uiValue(node.unit)) : ""));
       } else if (type === "input") {
         const inputType = uiInputType(node);
-        uiAttr(parts.field, "type", ["text", "number", "date", "time"].includes(inputType) ? inputType : "text");
+        uiAttr(parts.field, "type", uiInputTypes.has(inputType) ? inputType : "text");
         uiAttr(parts.field, "placeholder", uiText(uiValue(node.placeholder)));
         for (const attr of ["min", "max", "step"]) {
           const num = uiNumber(node[attr]);
@@ -1616,7 +1357,7 @@
         }
       }
     }
-    if (type === "button") { uiSetText(element, uiValue(node.label));uiAttr(element, "data-variant", ["primary", "secondary", "ghost"].includes(node.variant) ? node.variant : "secondary");element.disabled = uiValue(node.disabled) === true; }
+    if (type === "button") { uiSetText(element, uiValue(node.label));uiAttr(element, "data-variant", uiVariants.has(node.variant) ? node.variant : "secondary");element.disabled = uiValue(node.disabled) === true; }
     if (type === "chart") {
       if (node.kind && node.kind !== "line" && node.kind !== "bar" && globalThis.__ccuiPrimitives?.renderChart) {
         const evaluatedSeries = Array.isArray(node.series) ? node.series.map(s => ({ label: uiText(s.label), values: (s.values || []).map(v => uiValue(v)) })) : undefined;
@@ -1685,12 +1426,6 @@
     resolveAsset: resolveV2Asset,
     runEvent: (fn, ...args) => ensureV2Sandbox()?.runEvent?.(fn, ...args),
   };
-  function snapV2Range(min, max, step, val) {
-    if (typeof val !== "number" || !Number.isFinite(val)) return val;
-    const grid = createRangeGrid({ min, max, step });
-    if (!grid) return val;
-    return normalizeControlValue(Math.min(grid.max, Math.max(grid.min, val)), grid);
-  }
   function ensureV2Sandbox() {
     if (v2Sandbox || !globalThis.__ccuiSandbox) return v2Sandbox;
     v2Sandbox = globalThis.__ccuiSandbox.createInstance({
@@ -1702,14 +1437,18 @@
         const normalized = norm.value;
         if (save) { uiSetState(key, normalized, true, meta?.raw !== undefined ? meta.raw : value); return; }
         if (meta?.force || !uiState.has(key)) {
+          const nextValue = uiCloneStateValue(normalized);
+          const merged = uiFilteredState();
+          merged[key] = nextValue;
+          if (uiUtf8Bytes(merged) > uiLimits.bytes) return;
           if (uiAllowedKeys && !uiAllowedKeys.has(key)) {
             if (uiAllowedKeys.size >= uiLimits.stateKeys) return;
             uiAllowedKeys.add(key);
           }
-          uiState.set(key, uiCloneStateValue(normalized));
+          uiState.set(key, nextValue);
         }
       },
-      snapRange: snapV2Range,
+      snapRange: snapToStepGrid,
       registerRange(key, spec) { if (uiKey(key) && spec) v2Ranges.set(key, spec); },
       onAction(act) { void uiAction(act); },
       onRerender() { renderDynamic(); },
@@ -1955,10 +1694,6 @@
     renderDynamic();return true;
   }
 
-  const uiPreviewObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
-  const uiPreviewString = (value, max = uiLimits.text) => typeof value === "string" && value.length <= max;
-  const uiPreviewNumber = value => typeof value === "number" && Number.isFinite(value) && Math.abs(value) <= uiLimits.value;
-
   function uiDiagramValid(node) {
     if (!uiPreviewObject(node) || node.label !== undefined && !uiPreviewString(node.label, 100)
       || node.direction !== undefined && !["LR", "TB"].includes(node.direction)
@@ -1979,21 +1714,6 @@
       }
     }
     return true;
-  }
-
-  function uiUtf8Bytes(value) {
-    let text;
-    try { text = JSON.stringify(value); } catch { return Infinity; }
-    let bytes = 0;
-    for (let index = 0; index < text.length; index++) {
-      const code = text.charCodeAt(index);
-      if (code < 0x80) bytes += 1;
-      else if (code < 0x800) bytes += 2;
-      else if (code >= 0xd800 && code <= 0xdbff && index + 1 < text.length && text.charCodeAt(index + 1) >= 0xdc00 && text.charCodeAt(index + 1) <= 0xdfff) { bytes += 4;index++; }
-      else bytes += 3;
-      if (bytes > uiLimits.bytes) return bytes;
-    }
-    return bytes;
   }
 
   function uiPreviewExpressionValid(value, depth = 0) {
@@ -2086,9 +1806,8 @@
       context.ids.add(node.id);
       if (Object.keys(node).some(key => key !== "id" && key !== "type" && !uiPreviewFields[node.type].includes(key))) return false;
       if (node.children !== undefined && (!Array.isArray(node.children) || !uiPreviewValid(node.children, depth + 1, context))) return false;
-      if (["stack", "row", "grid"].includes(node.type) && !Array.isArray(node.children)) return false;
-      if (["slider", "input", "textarea", "checkbox", "switch", "select", "tabs", "radio"].includes(node.type)
-        && (!uiKey(node.key) || node.label === undefined)) return false;
+      if (uiLayoutTypes.has(node.type) && !Array.isArray(node.children)) return false;
+      if (uiControlTypes.has(node.type) && (!uiKey(node.key) || node.label === undefined)) return false;
       if (node.label !== undefined && !uiPreviewString(node.label, 100)) return false;
       if (node.title !== undefined && !uiPreviewString(node.title, 100)) return false;
       if (node.alt !== undefined && !uiPreviewString(node.alt, 200)) return false;
@@ -2102,9 +1821,9 @@
       if (node.height !== undefined && (node.height < 100 || node.height > 400)) return false;
       if (node.gap !== undefined && (node.gap < 0 || node.gap > 32)) return false;
       if (node.level !== undefined && ![1, 2, 3].includes(node.level)) return false;
-      if (node.tone !== undefined && !["muted", "good", "warn", "bad"].includes(node.tone)) return false;
-      if (node.align !== undefined && !["start", "center", "end", "stretch"].includes(node.align)) return false;
-      if (node.variant !== undefined && !["primary", "secondary", "ghost"].includes(node.variant)) return false;
+      if (node.tone !== undefined && !uiTones.has(node.tone)) return false;
+      if (node.align !== undefined && !uiAlignments.has(node.align)) return false;
+      if (node.variant !== undefined && !uiVariants.has(node.variant)) return false;
       for (const key of ["wrap", "open"]) if (node[key] !== undefined && typeof node[key] !== "boolean") return false;
       if (node.type === "slider") {
         if (node.min === undefined || node.max === undefined || node.step === undefined || !createRangeGrid(node)) return false;
@@ -2114,10 +1833,10 @@
         }
       }
       if (node.type === "input") {
-        if (node.inputType !== undefined && !["text", "number", "date", "time"].includes(node.inputType)) return false;
+        if (node.inputType !== undefined && !uiInputTypes.has(node.inputType)) return false;
         if (node.inputType === "number" && node.value !== undefined && !uiPreviewObject(node.value) && !uiParseNumericValue(node.value).ok) return false;
       }
-      if (["select", "tabs", "radio"].includes(node.type) && !uiPreviewOptionsValid(node.options)) return false;
+      if (uiChoiceControls.has(node.type) && !uiPreviewOptionsValid(node.options)) return false;
       if (node.type === "button" && (!uiPreviewString(node.label, 100) || !node.label)) return false;
       if (node.action !== undefined && !uiPreviewActionValid(node.action)) return false;
       if (node.type === "grid" && node.columns !== undefined && (!Number.isInteger(node.columns) || node.columns < 1 || node.columns > 4)) return false;

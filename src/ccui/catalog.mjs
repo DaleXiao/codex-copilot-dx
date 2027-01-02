@@ -1,14 +1,16 @@
 // Single source of truth for CCUI v2 components, primitives, and model prompt signatures.
 // High-level JSX components compile into 14 atomic host primitives + declarative composites.
 
+import { createRequire } from "node:module";
+
+const { CCUI_CHART_KINDS } = createRequire(import.meta.url)("./shared-core.cjs");
+
 export const CCUI_PRIMITIVES = Object.freeze([
   "box", "text", "divider", "field", "button", "disclosure", "switcher",
   "metric", "chart", "table", "diagram", "markdown", "code", "media",
 ]);
 
-export const CCUI_CHART_KINDS = Object.freeze([
-  "line", "area", "bar", "stackedBar", "horizontalBar", "pie", "donut", "scatter", "radar", "heatmap", "gauge",
-]);
+export { CCUI_CHART_KINDS };
 
 // High-level component registry: maps each public JSX tag to its layer ("primitive" | "composite")
 // so server validation, .d.ts prompt generation, and client runtime never drift.

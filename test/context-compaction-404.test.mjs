@@ -728,13 +728,38 @@ test("real Custom API adapter /v1/responses/compact preserves explicit 404 model
     },
   ];
 
-  for (const entry of passthroughCases) {
-    let phase = "ok";
-    const upstreamUrls = [];
-    const provider = createApiProvider({
+  async function withCompactServer({ provider, client }, run) {
+    const compaction = createContextCompactionService({ recordUsageFn() {} });
+    const handler = createAdapterHandler({
+      codexClient: client || provider.client,
+      provider,
+      compaction,
+      compactionKey: () => key,
+      modelRegistry: { models: { data: [{ id: model, capabilities: { limits: { max_context_window_tokens: 16000 } } }] } },
+    });
+    const server = http.createServer(handler);
+    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+    const postCompact = () => fetch(`http://127.0.0.1:${server.address().port}/v1/responses/compact`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model, input: compactInput, max_output_tokens: 1024 }),
+    });
+    try {
+      await run({ postCompact, compaction });
+    } finally {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(resolve));
+      handler.cleanup?.();
+      provider.close?.();
+      clearResponseHistoryForTests();
+    }
+  }
+
+  function makeApiCompactProvider(id, name, fetchImpl) {
+    return createApiProvider({
       config: {
-        id: "api_custom_404",
-        name: "Custom Proxy",
+        id,
+        name,
         base_url: "https://api.test",
         endpoints: { responses: "https://api.test/v1/responses" },
         models: [{ id: model, protocols: ["responses"], capabilities: { context_window: 16000 } }],
@@ -745,46 +770,29 @@ test("real Custom API adapter /v1/responses/compact preserves explicit 404 model
         healthy: () => true,
         close() {},
         retire: async () => {},
-        async fetch(url) {
-          upstreamUrls.push(url);
-          if (url.endsWith("/responses/compact")) {
-            if (phase === "ok") {
-              return Response.json({
-                id: "resp_native_ok",
-                object: "response.compaction",
-                output: [{ type: "compaction", id: "cmp_ok", encrypted_content: "vendor-ok" }],
-              });
-            }
-            return Response.json(entry.upstreamBody, { status: 404 });
-          }
-          return sseCompleted("must not summarize");
-        },
+        fetch: fetchImpl,
       }),
     });
-    const compaction = createContextCompactionService({ recordUsageFn() {} });
-    const handler = createAdapterHandler({
-      codexClient: provider.client,
-      provider,
-      compaction,
-      compactionKey: () => key,
-      modelRegistry: { models: { data: [{ id: model, capabilities: { limits: { max_context_window_tokens: 16000 } } }] } },
-    });
-    const server = http.createServer(handler);
-    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-    const closeServer = async () => {
-      server.closeAllConnections();
-      await new Promise(resolve => server.close(resolve));
-      handler.cleanup?.();
-      provider.close();
-      clearResponseHistoryForTests();
-    };
-    try {
-      const postCompact = () => fetch(`http://127.0.0.1:${server.address().port}/v1/responses/compact`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ model, input: compactInput, max_output_tokens: 1024 }),
-      });
+  }
 
+  for (const entry of passthroughCases) {
+    let phase = "ok";
+    const upstreamUrls = [];
+    const provider = makeApiCompactProvider("api_custom_404", "Custom Proxy", async (url) => {
+      upstreamUrls.push(url);
+      if (url.endsWith("/responses/compact")) {
+        if (phase === "ok") {
+          return Response.json({
+            id: "resp_native_ok",
+            object: "response.compaction",
+            output: [{ type: "compaction", id: "cmp_ok", encrypted_content: "vendor-ok" }],
+          });
+        }
+        return Response.json(entry.upstreamBody, { status: 404 });
+      }
+      return sseCompleted("must not summarize");
+    });
+    await withCompactServer({ provider }, async ({ postCompact, compaction }) => {
       // Establish http_accepted first to prove the 404 rejection does not poison capability state.
       const accepted = await postCompact();
       assert.equal(accepted.status, 200, entry.label);
@@ -804,9 +812,7 @@ test("real Custom API adapter /v1/responses/compact preserves explicit 404 model
       assert.deepEqual(upstreamUrls, ["https://api.test/v1/responses/compact", "https://api.test/v1/responses/compact"], entry.label);
       assert.equal(compaction.snapshot().summary_calls, 0, entry.label);
       assert.deepEqual(compaction.snapshot().sources, beforeSources, entry.label);
-    } finally {
-      await closeServer();
-    }
+    });
   }
 
   // Real Custom API adapter STILL falls back on route/plain/HTML 404s even when the source name contains "Not Found".
@@ -819,54 +825,18 @@ test("real Custom API adapter /v1/responses/compact preserves explicit 404 model
     () => new Response("Not Found", { status: 404, headers: { "content-type": "text/plain" } }),
     () => new Response("<html>404</html>", { status: 404, headers: { "content-type": "text/html" } }),
   ]) {
-    const provider = createApiProvider({
-      config: {
-        id: "api_not_found_name",
-        name: "Not Found Proxy",
-        base_url: "https://api.test",
-        endpoints: { responses: "https://api.test/v1/responses" },
-        models: [{ id: model, protocols: ["responses"], capabilities: { context_window: 16000 } }],
-      },
-      secrets: { get: async () => "synthetic-provider-key" },
-      env: {},
-      networkFactory: async () => ({
-        healthy: () => true,
-        close() {},
-        retire: async () => {},
-        async fetch(url) {
-          if (url.endsWith("/responses/compact")) return routeFailure();
-          return sseCompleted("custom api fallback summary");
-        },
-      }),
+    const provider = makeApiCompactProvider("api_not_found_name", "Not Found Proxy", async (url) => {
+      if (url.endsWith("/responses/compact")) return routeFailure();
+      return sseCompleted("custom api fallback summary");
     });
-    const compaction = createContextCompactionService({ recordUsageFn() {} });
-    const handler = createAdapterHandler({
-      codexClient: provider.client,
-      provider,
-      compaction,
-      compactionKey: () => key,
-      modelRegistry: { models: { data: [{ id: model, capabilities: { limits: { max_context_window_tokens: 16000 } } }] } },
-    });
-    const server = http.createServer(handler);
-    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-    try {
-      const response = await fetch(`http://127.0.0.1:${server.address().port}/v1/responses/compact`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ model, input: compactInput, max_output_tokens: 1024 }),
-      });
+    await withCompactServer({ provider }, async ({ postCompact, compaction }) => {
+      const response = await postCompact();
       assert.equal(response.status, 200);
       const compacted = await response.json();
       assert.ok(compacted.output.some(item => item.type === "compaction" && item.encrypted_content.startsWith("ccdx-compaction-v1:")));
       assert.equal(compaction.snapshot().summary_calls, 1);
       assert.equal(compaction.snapshot().sources.some(source => source.native === "unavailable"), true);
-    } finally {
-      server.closeAllConnections();
-      await new Promise(resolve => server.close(resolve));
-      handler.cleanup?.();
-      provider.close();
-      clearResponseHistoryForTests();
-    }
+    });
   }
 
   // Real direct/Copilot adapter entrypoint with raw 404 model_not_found, compaction_unavailable priority, and auth/permission prose.
@@ -892,32 +862,13 @@ test("real Custom API adapter /v1/responses/compact preserves explicit 404 model
       async responses() { summaryHits++; return sseCompleted("must not summarize"); },
     };
     const provider = createGithubProvider({ client, profileId: "test-owner" });
-    const compaction = createContextCompactionService({ recordUsageFn() {} });
-    const handler = createAdapterHandler({
-      codexClient: client,
-      provider,
-      compaction,
-      compactionKey: () => key,
-      modelRegistry: { models: { data: [{ id: model, capabilities: { limits: { max_context_window_tokens: 16000 } } }] } },
-    });
-    const server = http.createServer(handler);
-    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-    try {
-      const direct = await fetch(`http://127.0.0.1:${server.address().port}/v1/responses/compact`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ model, input: compactInput, max_output_tokens: 1024 }),
-      });
+    await withCompactServer({ provider, client }, async ({ postCompact, compaction }) => {
+      const direct = await postCompact();
       assert.equal(direct.status, 404, JSON.stringify(rawPayload));
       assert.deepEqual(await direct.json(), rawPayload, JSON.stringify(rawPayload));
       assert.equal(summaryHits, 0, JSON.stringify(rawPayload));
       assert.equal(compaction.snapshot().summary_calls, 0, JSON.stringify(rawPayload));
       assert.deepEqual(compaction.snapshot().sources, [], JSON.stringify(rawPayload));
-    } finally {
-      server.closeAllConnections();
-      await new Promise(resolve => server.close(resolve));
-      handler.cleanup?.();
-      clearResponseHistoryForTests();
-    }
+    });
   }
 });

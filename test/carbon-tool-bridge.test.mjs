@@ -6,6 +6,7 @@ import { clearResponseHistoryForTests } from "../src/response-history.mjs";
 import { startAdapter } from "../src/adapter.mjs";
 import { maskPrivacyRequest, protectPrivacyResponse } from "../src/privacy-transform.mjs";
 import { invokeAdapter } from "../test-support/adapter.mjs";
+import { raceTimeout } from "../test-support/timers.mjs";
 
 const custom = { type: "custom", name: "exec", description: "Run JavaScript",
   format: { type: "grammar", syntax: "lark", definition: "start: SOURCE\nSOURCE: /.+/" } };
@@ -148,7 +149,7 @@ test("Carbon restores custom tool input incrementally and preserves escapes", as
   const encoded = JSON.stringify({ input: expected }).replace("😀", "\\uD83D\\uDE00");
   const firstCut = encoded.indexOf("world"), secondCut = encoded.indexOf("\\uDE00");
   controller.enqueue(chunk({ index: 0, id: "call1", function: { name: "exec", arguments: encoded.slice(0, firstCut) } }));
-  await Promise.race([firstDelta, new Promise((_, reject) => setTimeout(() => reject(new Error("no incremental custom input")), 1000))]);
+  await raceTimeout(firstDelta, 1000, "no incremental custom input");
   assert.equal(events.some(event => event.type === "response.custom_tool_call_input.done"), false);
   controller.enqueue(chunk({ index: 0, function: { arguments: encoded.slice(firstCut, secondCut) } }));
   controller.enqueue(chunk({ index: 0, function: { arguments: encoded.slice(secondCut) } }));

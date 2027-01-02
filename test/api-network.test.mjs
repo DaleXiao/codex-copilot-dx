@@ -9,6 +9,7 @@ import { createApiNetwork } from "../src/providers/api-network.mjs";
 import { privateHelperEnvironment } from "../src/private-helper-environment.mjs";
 import { apiTargetAllowed } from "../src/api-target.mjs";
 import { upstreamProvenNotSent } from "../src/source-transport.mjs";
+import { raceTimeout } from "../test-support/timers.mjs";
 
 function transport(calls) {
   return (options, reply) => {
@@ -183,10 +184,10 @@ test("aborting during stalled HTTP CONNECT and tunneled TLS rejects promptly, pr
     && upstreamProvenNotSent(error)
     && error?.transport?.reused_socket === false);
   assert.ok(Date.now() - started < 1000, "API network CONNECT abort must not wait for 30s timeout");
-  await Promise.race([connectClosed.promise, delay(1000).then(() => assert.fail("CONNECT proxy socket did not close promptly"))]);
+  await raceTimeout(connectClosed.promise, 1000, "CONNECT proxy socket did not close promptly", { fail: true });
   assert.equal(openSockets.size, 0);
   assert.equal(connectNet.healthy(), true);
-  await Promise.race([connectNet.retire(), delay(1000).then(() => assert.fail("retire hung after aborted CONNECT"))]);
+  await raceTimeout(connectNet.retire(), 1000, "retire hung after aborted CONNECT", { fail: true });
 
   // 3. Abort while tunneled TLS handshake stalls after HTTP 200 Connection Established.
   const tlsSockets = new Set();
@@ -227,8 +228,8 @@ test("aborting during stalled HTTP CONNECT and tunneled TLS rejects promptly, pr
     && upstreamProvenNotSent(error)
     && error?.transport?.reused_socket === false);
   assert.ok(Date.now() - tlsStarted < 1000, "API network tunneled TLS abort must not wait for 30s timeout");
-  await Promise.race([tlsClosed.promise, delay(1000).then(() => assert.fail("tunneled TLS proxy socket did not close promptly"))]);
+  await raceTimeout(tlsClosed.promise, 1000, "tunneled TLS proxy socket did not close promptly", { fail: true });
   assert.equal(tlsSockets.size, 0);
   assert.equal(tlsNet.healthy(), true);
-  await Promise.race([tlsNet.retire(), delay(1000).then(() => assert.fail("retire hung after aborted tunneled TLS"))]);
+  await raceTimeout(tlsNet.retire(), 1000, "retire hung after aborted tunneled TLS", { fail: true });
 });

@@ -8,6 +8,48 @@ import { setTimeout as delay } from "node:timers/promises";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createBarkNotifications, parseBarkUrl } from "../src/bark-notifications.mjs";
+import { raceTimeout } from "../test-support/timers.mjs";
+
+async function waitFor(predicate, attempts = 80, intervalMs = 25) {
+  for (let attempt = 0; !predicate() && attempt < attempts; attempt++) await delay(intervalMs);
+}
+
+async function createCodexBarkFixture(t, prefix, { ref = "f".repeat(32), settings = {}, ...barkOptions } = {}) {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), prefix));
+  const sessions = path.join(home, "codex", "sessions");
+  const env = { CODEX_HOME: path.dirname(sessions), XDG_CONFIG_HOME: path.join(home, "settings") };
+  const folder = path.join(env.XDG_CONFIG_HOME, "codex-copilot-dx");
+  const ledger = path.join(folder, "bark-delivered.json");
+  await fs.mkdir(sessions, { recursive: true });
+  await fs.mkdir(folder, { recursive: true });
+  await fs.writeFile(path.join(folder, "bark.json"), JSON.stringify({ enabled: true, minutes: 0, title, body, ref, ...settings }));
+  const pushes = [];
+  const startBark = (extra = {}) => {
+    const bark = createBarkNotifications({
+      env,
+      home,
+      scanIntervalMs: 25,
+      secretStore: { async get() { return url; } },
+      async fetchImpl(_address, init) {
+        pushes.push(JSON.parse(init.body));
+        return Response.json({ code: 200 });
+      },
+      ...barkOptions,
+      ...extra,
+    });
+    t.after(async () => { await bark.close(); await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
+    return bark;
+  };
+  return { home, sessions, env, folder, ledger, pushes, startBark };
+}
+
+function taskCompleteLine(turnId, timestamp, duration_ms = 1000, last_agent_message = "ok", extra = {}) {
+  return line({
+    type: "event_msg",
+    timestamp: new Date(timestamp).toISOString(),
+    payload: { type: "task_complete", turn_id: turnId, root_turn_id: turnId, duration_ms, last_agent_message, ...extra },
+  });
+}
 
 async function claudeJournal(home) {
   const cwd = path.join(home, "workspace"), cliSessionId = "99999999-9999-9999-9999-999999999999";
@@ -204,7 +246,7 @@ test("closing Bark aborts an in-flight notification without repeating its durabl
     line({ type:"event_msg",timestamp:new Date().toISOString(),payload:{
       type:"task_complete",turn_id:"turn",root_turn_id:"turn",duration_ms:60000,last_agent_message:"fixture",
     } }));
-  await Promise.race([started.promise, delay(3000).then(() => { throw new Error("Bark delivery did not start"); })]);
+  await raceTimeout(started.promise, 3000, "Bark delivery did not start");
   await service.close();
   assert.equal(aborted,true);
   assert.equal(sends,1);
@@ -623,18 +665,12 @@ test("Bark scanner blocks ancestor directory symlink swap between scan batches",
 });
 
 test("Bark releases failed delivery claims for bounded retries without infinite loops", async t => {
-  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-bark-retry-"));
-  const sessions = path.join(home, "codex", "sessions");
-  const env = { CODEX_HOME: path.dirname(sessions), XDG_CONFIG_HOME: path.join(home, "settings") };
-  const folder = path.join(env.XDG_CONFIG_HOME, "codex-copilot-dx");
-  const ledger = path.join(folder, "bark-delivered.json");
-  await fs.mkdir(sessions, { recursive: true });await fs.mkdir(folder, { recursive: true });
-  await fs.writeFile(path.join(folder, "bark.json"), JSON.stringify({ enabled: true, minutes: 0, title, body, ref: "e".repeat(32) }));
   let clock = Date.now();
   let transientCalls = 0, permanentCalls = 0;
   let phase = "transient";
-  const bark = createBarkNotifications({ env, home, now: () => clock, scanIntervalMs: 25,
-    secretStore: { async get() { return url; } },
+  const f = await createCodexBarkFixture(t, "ccdx-bark-retry-", {
+    ref: "e".repeat(32),
+    now: () => clock,
     async fetchImpl() {
       if (phase === "transient") {
         transientCalls++;
@@ -646,60 +682,37 @@ test("Bark releases failed delivery claims for bounded retries without infinite 
       return Response.json({ code: 500 }, { status: 500 });
     },
   });
-  t.after(async () => { await bark.close();await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
+  const bark = f.startBark();
 
   clock += 100;
-  await fs.writeFile(path.join(sessions, "rollout-transient.jsonl"),
-    line({ type: "session_meta", payload: { id: "retry-session" } })
-    + line({ type: "event_msg", timestamp: new Date(clock).toISOString(),
-      payload: { type: "task_complete", turn_id: "turn-transient", root_turn_id: "turn-transient", duration_ms: 10, last_agent_message: "ok" } }));
-  for (let attempt = 0; bark.snapshot().delivery !== "sent" && attempt < 60; attempt++) await delay(30);
+  await fs.writeFile(path.join(f.sessions, "rollout-transient.jsonl"),
+    line({ type: "session_meta", payload: { id: "retry-session" } }) + taskCompleteLine("turn-transient", clock, 10, "ok"));
+  await waitFor(() => bark.snapshot().delivery === "sent", 60, 30);
   assert.equal(transientCalls, 3);
   assert.equal(bark.snapshot().delivery, "sent");
-  const deliveredAfterRecovery = JSON.parse(await fs.readFile(ledger, "utf8"));
+  const deliveredAfterRecovery = JSON.parse(await fs.readFile(f.ledger, "utf8"));
   assert.equal(deliveredAfterRecovery.length, 1);
 
   phase = "permanent";
   clock += 100;
-  await fs.writeFile(path.join(sessions, "rollout-permanent.jsonl"),
-    line({ type: "session_meta", payload: { id: "retry-session" } })
-    + line({ type: "event_msg", timestamp: new Date(clock).toISOString(),
-      payload: { type: "task_complete", turn_id: "turn-permanent", root_turn_id: "turn-permanent", duration_ms: 10, last_agent_message: "ok" } }));
-  for (let attempt = 0; permanentCalls < 3 && attempt < 60; attempt++) await delay(30);
+  await fs.writeFile(path.join(f.sessions, "rollout-permanent.jsonl"),
+    line({ type: "session_meta", payload: { id: "retry-session" } }) + taskCompleteLine("turn-permanent", clock, 10, "ok"));
+  await waitFor(() => permanentCalls >= 3, 60, 30);
   await delay(150);
   assert.equal(permanentCalls, 3, "Permanent delivery failures must stop after the bounded retry cap");
   assert.equal(bark.snapshot().delivery, "failed");
-  const deliveredAfterPermanent = JSON.parse(await fs.readFile(ledger, "utf8"));
+  const deliveredAfterPermanent = JSON.parse(await fs.readFile(f.ledger, "utf8"));
   assert.equal(deliveredAfterPermanent.length, 1, "Failed delivery must not leave a permanent deduplication claim in the ledger");
 });
 
 test("Bark keeps retries strictly bounded when failing events exceed retry tracking capacity", async t => {
-  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-bark-outage-cap-"));
-  const sessions = path.join(home, "codex", "sessions");
-  const env = { CODEX_HOME: path.dirname(sessions), XDG_CONFIG_HOME: path.join(home, "settings") };
-  const folder = path.join(env.XDG_CONFIG_HOME, "codex-copilot-dx");
-  await fs.mkdir(sessions, { recursive: true });await fs.mkdir(folder, { recursive: true });
-  await fs.writeFile(path.join(folder, "bark.json"), JSON.stringify({ enabled: true, minutes: 0, title, body, ref: "f".repeat(32) }));
   const start = Date.now();
   const totalEvents = 513;
-  let content = line({ type: "session_meta", payload: { id: "outage-session" } });
-  for (let i = 1; i <= totalEvents; i++) {
-    content += line({
-      type: "event_msg",
-      timestamp: new Date(start + i).toISOString(),
-      payload: { type: "task_complete", turn_id: `turn-${i}`, root_turn_id: `turn-${i}`, duration_ms: 10, last_agent_message: `msg-${i}` },
-    });
-  }
-  await fs.writeFile(path.join(sessions, "rollout-outage.jsonl"), content);
   let postCount = 0;
   let recoveredCalls = 0;
   let allowRecovery = false;
-  const bark = createBarkNotifications({
-    env,
-    home,
+  const f = await createCodexBarkFixture(t, "ccdx-bark-outage-cap-", {
     now: () => start,
-    scanIntervalMs: 25,
-    secretStore: { async get() { return url; } },
     async fetchImpl(_address, init) {
       if (allowRecovery) {
         recoveredCalls++;
@@ -710,7 +723,12 @@ test("Bark keeps retries strictly bounded when failing events exceed retry track
       return Response.json({ code: 500 }, { status: 503 });
     },
   });
-  t.after(async () => { await bark.close();await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
+  let content = line({ type: "session_meta", payload: { id: "outage-session" } });
+  for (let i = 1; i <= totalEvents; i++) {
+    content += taskCompleteLine(`turn-${i}`, start + i, 10, `msg-${i}`);
+  }
+  await fs.writeFile(path.join(f.sessions, "rollout-outage.jsonl"), content);
+  f.startBark();
 
   // Wait for 3 retry scans to finish and settle, then confirm additional scans issue zero extra POSTs.
   let stablePolls = 0, lastCount = -1;
@@ -730,45 +748,22 @@ test("Bark keeps retries strictly bounded when failing events exceed retry track
   // Confirm retry capacity is released after exhaustion: a new event in a later session still delivers cleanly.
   allowRecovery = true;
   await fs.writeFile(
-    path.join(sessions, "rollout-after-outage.jsonl"),
-    line({ type: "session_meta", payload: { id: "after-outage-session" } })
-    + line({
-      type: "event_msg",
-      timestamp: new Date(start + 1000).toISOString(),
-      payload: { type: "task_complete", turn_id: "turn-after", root_turn_id: "turn-after", duration_ms: 10, last_agent_message: "recovered" },
-    }),
+    path.join(f.sessions, "rollout-after-outage.jsonl"),
+    line({ type: "session_meta", payload: { id: "after-outage-session" } }) + taskCompleteLine("turn-after", start + 1000, 10, "recovered"),
   );
-  for (let attempt = 0; recoveredCalls < 1 && attempt < 60; attempt++) await delay(30);
+  await waitFor(() => recoveredCalls >= 1, 60, 30);
   assert.equal(recoveredCalls, 1);
 });
 
 test("Bark evicts expired retry tracking entries for vanished events so later failures still get full retries", async t => {
-  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-bark-retry-ttl-"));
-  const sessions = path.join(home, "codex", "sessions");
-  const env = { CODEX_HOME: path.dirname(sessions), XDG_CONFIG_HOME: path.join(home, "settings") };
-  const folder = path.join(env.XDG_CONFIG_HOME, "codex-copilot-dx");
-  await fs.mkdir(sessions, { recursive: true });await fs.mkdir(folder, { recursive: true });
-  await fs.writeFile(path.join(folder, "bark.json"), JSON.stringify({ enabled: true, minutes: 0, title, body, ref: "e".repeat(32) }));
   let clock = Date.now();
-  const vanishedFile = path.join(sessions, "rollout-vanished.jsonl");
-  let content = line({ type: "session_meta", payload: { id: "vanished-session" } });
-  for (let i = 1; i <= 512; i++) {
-    content += line({
-      type: "event_msg",
-      timestamp: new Date(clock + i).toISOString(),
-      payload: { type: "task_complete", turn_id: `vanished-${i}`, root_turn_id: `vanished-${i}`, duration_ms: 10, last_agent_message: `msg-${i}` },
-    });
-  }
-  await fs.writeFile(vanishedFile, content);
   let vanishedPosts = 0;
   let afterTtlPosts = 0;
   let phase = "vanished";
-  const bark = createBarkNotifications({
-    env,
-    home,
+  let vanishedFile;
+  const f = await createCodexBarkFixture(t, "ccdx-bark-retry-ttl-", {
+    ref: "e".repeat(32),
     now: () => clock,
-    scanIntervalMs: 25,
-    secretStore: { async get() { return url; } },
     async fetchImpl(_address, init) {
       JSON.parse(init.body);
       if (phase === "vanished") {
@@ -783,25 +778,26 @@ test("Bark evicts expired retry tracking entries for vanished events so later fa
       return Response.json({ code: 500 }, { status: 503 });
     },
   });
-  t.after(async () => { await bark.close();await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
+  vanishedFile = path.join(f.sessions, "rollout-vanished.jsonl");
+  let content = line({ type: "session_meta", payload: { id: "vanished-session" } });
+  for (let i = 1; i <= 512; i++) {
+    content += taskCompleteLine(`vanished-${i}`, clock + i, 10, `msg-${i}`);
+  }
+  await fs.writeFile(vanishedFile, content);
+  f.startBark();
 
-  for (let attempt = 0; vanishedPosts < 512 && attempt < 200; attempt++) await delay(20);
+  await waitFor(() => vanishedPosts >= 512, 200, 20);
   assert.equal(vanishedPosts, 512, "all 512 events should fail once before their session file vanishes");
 
   // Advance past the 24h retry-tracking TTL so vanished single-failure entries expire.
   phase = "after-ttl";
   clock += 86400000 + 2000;
   await fs.writeFile(
-    path.join(sessions, "rollout-after-ttl.jsonl"),
-    line({ type: "session_meta", payload: { id: "after-ttl-session" } })
-    + line({
-      type: "event_msg",
-      timestamp: new Date(clock).toISOString(),
-      payload: { type: "task_complete", turn_id: "turn-after-ttl", root_turn_id: "turn-after-ttl", duration_ms: 10, last_agent_message: "retry-me" },
-    }),
+    path.join(f.sessions, "rollout-after-ttl.jsonl"),
+    line({ type: "session_meta", payload: { id: "after-ttl-session" } }) + taskCompleteLine("turn-after-ttl", clock, 10, "retry-me"),
   );
 
-  for (let attempt = 0; afterTtlPosts < 3 && attempt < 80; attempt++) await delay(30);
+  await waitFor(() => afterTtlPosts >= 3, 80, 30);
   await delay(120);
   assert.equal(afterTtlPosts, 3, "new failing event after TTL eviction must receive full 3 retry attempts instead of immediate exhaustion");
 });
@@ -833,47 +829,19 @@ test("Bark reads UTF-8 BOM-prefixed bark.json settings cleanly", async t => {
 });
 
 test("Bark does not replay >24h-old Codex completions during active turns and still delivers fresh long-running tasks", async t => {
-  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-bark-stale-replay-"));
-  const sessions = path.join(home, "codex", "sessions");
-  const env = { CODEX_HOME: path.dirname(sessions), XDG_CONFIG_HOME: path.join(home, "settings") };
-  const folder = path.join(env.XDG_CONFIG_HOME, "codex-copilot-dx");
-  await fs.mkdir(sessions, { recursive: true });
-  await fs.mkdir(folder, { recursive: true });
-  await fs.writeFile(path.join(folder, "bark.json"), JSON.stringify({ enabled: true, minutes: 0, title, body, ref: "f".repeat(32) }));
-
   let clock = Date.now();
-  const rollout = path.join(sessions, "rollout-long-session.jsonl");
+  const f = await createCodexBarkFixture(t, "ccdx-bark-stale-replay-", { now: () => clock });
+  const rollout = path.join(f.sessions, "rollout-long-session.jsonl");
   await fs.writeFile(
     rollout,
     line({ type: "session_meta", payload: { id: "long-lived-session", source: "vscode" } })
-    + line({
-      type: "event_msg",
-      timestamp: new Date(clock + 1000).toISOString(),
-      payload: { type: "task_complete", turn_id: "turn-a", root_turn_id: "turn-a", duration_ms: 5000, last_agent_message: "first done" },
-    })
-    + line({
-      type: "event_msg",
-      timestamp: new Date(clock + 2000).toISOString(),
-      payload: { type: "task_complete", turn_id: "turn-b", root_turn_id: "turn-b", duration_ms: 5000, last_agent_message: "second done" },
-    }),
+    + taskCompleteLine("turn-a", clock + 1000, 5000, "first done")
+    + taskCompleteLine("turn-b", clock + 2000, 5000, "second done"),
   );
+  f.startBark();
 
-  const pushes = [];
-  const bark = createBarkNotifications({
-    env,
-    home,
-    now: () => clock,
-    scanIntervalMs: 25,
-    secretStore: { async get() { return url; } },
-    async fetchImpl(_address, init) {
-      pushes.push(JSON.parse(init.body));
-      return Response.json({ code: 200 });
-    },
-  });
-  t.after(async () => { await bark.close(); await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
-
-  for (let attempt = 0; pushes.length < 2 && attempt < 80; attempt++) await delay(25);
-  assert.equal(pushes.length, 2, "initial two completions should each notify once");
+  await waitFor(() => f.pushes.length >= 2);
+  assert.equal(f.pushes.length, 2, "initial two completions should each notify once");
 
   // Simulate >24h daemon uptime with active Codex writes while turn-a and turn-b remain inside the 1 MiB tail.
   clock += 27 * 60 * 60 * 1000;
@@ -888,138 +856,81 @@ test("Bark does not replay >24h-old Codex completions during active turns and st
     );
     await delay(50);
   }
-  assert.equal(pushes.length, 2, "active Codex writes after >24h uptime must not replay yesterday's task_complete entries");
+  assert.equal(f.pushes.length, 2, "active Codex writes after >24h uptime must not replay yesterday's task_complete entries");
 
   // Even a newly seen file with a stale (>1h old, >= since) task_complete must be suppressed by the rolling recency floor.
-  const staleFile = path.join(sessions, "rollout-stale-backfill.jsonl");
   await fs.writeFile(
-    staleFile,
+    path.join(f.sessions, "rollout-stale-backfill.jsonl"),
     line({ type: "session_meta", payload: { id: "stale-backfill-session", source: "vscode" } })
-    + line({
-      type: "event_msg",
-      timestamp: new Date(clock - 2 * 60 * 60 * 1000).toISOString(),
-      payload: { type: "task_complete", turn_id: "turn-stale", root_turn_id: "turn-stale", duration_ms: 5000, last_agent_message: "stale" },
-    }),
+    + taskCompleteLine("turn-stale", clock - 2 * 60 * 60 * 1000, 5000, "stale"),
   );
   await delay(120);
-  assert.equal(pushes.length, 2, "events older than the 1h rolling floor must never be delivered even without prior offset state");
+  assert.equal(f.pushes.length, 2, "events older than the 1h rolling floor must never be delivered even without prior offset state");
 
   // A genuine new completion from a multi-hour task still notifies once because its completion timestamp is fresh.
-  await fs.appendFile(
-    rollout,
-    line({
-      type: "event_msg",
-      timestamp: new Date(clock + 10000).toISOString(),
-      payload: { type: "task_complete", turn_id: "turn-c", root_turn_id: "turn-c", duration_ms: 3 * 60 * 60 * 1000, last_agent_message: "long task done" },
-    }),
-  );
-  for (let attempt = 0; pushes.length < 3 && attempt < 80; attempt++) await delay(25);
+  await fs.appendFile(rollout, taskCompleteLine("turn-c", clock + 10000, 3 * 60 * 60 * 1000, "long task done"));
+  await waitFor(() => f.pushes.length >= 3);
   await delay(100);
-  assert.equal(pushes.length, 3, "fresh completion from a long-running task should deliver exactly once");
+  assert.equal(f.pushes.length, 3, "fresh completion from a long-running task should deliver exactly once");
 });
 
 test("Bark ledger retains claims for 24h from delivery time rather than stale event timestamps", async t => {
-  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-bark-ledger-claim-time-"));
-  const sessions = path.join(home, "codex", "sessions");
-  const env = { CODEX_HOME: path.dirname(sessions), XDG_CONFIG_HOME: path.join(home, "settings") };
-  const folder = path.join(env.XDG_CONFIG_HOME, "codex-copilot-dx");
-  const ledgerPath = path.join(folder, "bark-delivered.json");
-  await fs.mkdir(sessions, { recursive: true });
-  await fs.mkdir(folder, { recursive: true });
-  await fs.writeFile(path.join(folder, "bark.json"), JSON.stringify({ enabled: true, minutes: 0, title, body, ref: "1".repeat(32) }));
-
   let clock = Date.now();
   const startup = clock;
-  const pushes = [];
-  const bark = createBarkNotifications({
-    env,
-    home,
-    now: () => clock,
-    scanIntervalMs: 25,
-    secretStore: { async get() { return url; } },
-    async fetchImpl(_address, init) {
-      pushes.push(JSON.parse(init.body));
-      return Response.json({ code: 200 });
-    },
-  });
-  t.after(async () => { await bark.close(); await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
+  const f = await createCodexBarkFixture(t, "ccdx-bark-ledger-claim-time-", { ref: "1".repeat(32), now: () => clock });
+  f.startBark();
 
   // Advance 45m so an event from 30m ago is still >= startup and within the 1h rolling recency floor.
   clock = startup + 45 * 60 * 1000;
   const eventTime = clock - 30 * 60 * 1000;
   await fs.writeFile(
-    path.join(sessions, "rollout-delayed-claim.jsonl"),
+    path.join(f.sessions, "rollout-delayed-claim.jsonl"),
     line({ type: "session_meta", payload: { id: "delayed-claim-session", source: "vscode" } })
-    + line({
-      type: "event_msg",
-      timestamp: new Date(eventTime).toISOString(),
-      payload: { type: "task_complete", turn_id: "turn-delayed", root_turn_id: "turn-delayed", duration_ms: 1000, last_agent_message: "delayed" },
-    }),
+    + taskCompleteLine("turn-delayed", eventTime, 1000, "delayed"),
   );
-  for (let attempt = 0; pushes.length < 1 && attempt < 80; attempt++) await delay(25);
-  assert.equal(pushes.length, 1);
+  await waitFor(() => f.pushes.length >= 1);
+  assert.equal(f.pushes.length, 1);
 
-  const ledger = JSON.parse(await fs.readFile(ledgerPath, "utf8"));
+  const ledger = JSON.parse(await fs.readFile(f.ledger, "utf8"));
   assert.equal(ledger.length, 1);
   assert.ok(ledger[0].time >= clock, `expected ledger claim time >= delivery clock (${clock}), got ${ledger[0].time}`);
 
   // 23h 45m after delivery (24h 15m after eventTime), another claim must NOT prune the earlier claim prematurely.
   clock += 23 * 60 * 60 * 1000 + 45 * 60 * 1000;
   await fs.writeFile(
-    path.join(sessions, "rollout-next-day.jsonl"),
+    path.join(f.sessions, "rollout-next-day.jsonl"),
     line({ type: "session_meta", payload: { id: "next-day-session", source: "vscode" } })
-    + line({
-      type: "event_msg",
-      timestamp: new Date(clock).toISOString(),
-      payload: { type: "task_complete", turn_id: "turn-next", root_turn_id: "turn-next", duration_ms: 1000, last_agent_message: "next" },
-    }),
+    + taskCompleteLine("turn-next", clock, 1000, "next"),
   );
-  for (let attempt = 0; pushes.length < 2 && attempt < 80; attempt++) await delay(25);
-  const updatedLedger = JSON.parse(await fs.readFile(ledgerPath, "utf8"));
+  await waitFor(() => f.pushes.length >= 2);
+  const updatedLedger = JSON.parse(await fs.readFile(f.ledger, "utf8"));
   assert.equal(updatedLedger.length, 2, "original claim must remain in ledger for a full 24h from delivery time");
 });
 
 test("Bark Codex incremental cursor preserves partial lines, retries transient failures, and handles truncation", async t => {
-  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-bark-codex-cursor-"));
-  const sessions = path.join(home, "codex", "sessions");
-  const env = { CODEX_HOME: path.dirname(sessions), XDG_CONFIG_HOME: path.join(home, "settings") };
-  const folder = path.join(env.XDG_CONFIG_HOME, "codex-copilot-dx");
-  await fs.mkdir(sessions, { recursive: true });
-  await fs.mkdir(folder, { recursive: true });
-  await fs.writeFile(path.join(folder, "bark.json"), JSON.stringify({ enabled: true, minutes: 0, title, body, ref: "2".repeat(32) }));
-
   let clock = Date.now();
-  const rollout = path.join(sessions, "rollout-cursor.jsonl");
-  await fs.writeFile(rollout, line({ type: "session_meta", payload: { id: "cursor-session", source: "vscode" } }));
-
   let attempts = 0;
   let failOnce = true;
-  const delivered = [];
-  const bark = createBarkNotifications({
-    env,
-    home,
+  const f = await createCodexBarkFixture(t, "ccdx-bark-codex-cursor-", {
+    ref: "2".repeat(32),
     now: () => clock,
-    scanIntervalMs: 25,
-    secretStore: { async get() { return url; } },
     async fetchImpl(_address, init) {
       attempts++;
       if (failOnce) {
         failOnce = false;
         return Response.json({ code: 500 }, { status: 503 });
       }
-      delivered.push(JSON.parse(init.body));
+      f.pushes.push(JSON.parse(init.body));
       return Response.json({ code: 200 });
     },
   });
-  t.after(async () => { await bark.close(); await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
+  const rollout = path.join(f.sessions, "rollout-cursor.jsonl");
+  await fs.writeFile(rollout, line({ type: "session_meta", payload: { id: "cursor-session", source: "vscode" } }));
+  f.startBark();
 
   await delay(80);
   // Write a partial line without trailing newline; cursor must stay at the previous newline boundary.
-  const fullEventLine = line({
-    type: "event_msg",
-    timestamp: new Date(clock + 1000).toISOString(),
-    payload: { type: "task_complete", turn_id: "turn-split", root_turn_id: "turn-split", duration_ms: 1000, last_agent_message: "split" },
-  });
+  const fullEventLine = taskCompleteLine("turn-split", clock + 1000, 1000, "split");
   const cut = Math.floor(fullEventLine.length / 2);
   await fs.appendFile(rollout, fullEventLine.slice(0, cut));
   await delay(80);
@@ -1027,102 +938,65 @@ test("Bark Codex incremental cursor preserves partial lines, retries transient f
 
   // Complete the line: first attempt fails with 503 so offset must not advance, second scan succeeds.
   await fs.appendFile(rollout, fullEventLine.slice(cut));
-  for (let attempt = 0; delivered.length < 1 && attempt < 80; attempt++) await delay(25);
+  await waitFor(() => f.pushes.length >= 1);
   await delay(80);
   assert.equal(attempts, 2, "transient failure must retry without losing the line to cursor advancement");
-  assert.equal(delivered.length, 1);
+  assert.equal(f.pushes.length, 1);
 
   // Truncate and rewrite the same file smaller (simulating log reset): cursor must fall back cleanly.
   const replacement = line({ type: "session_meta", payload: { id: "cursor-session-2", source: "vscode" } })
-    + line({
-      type: "event_msg",
-      timestamp: new Date(clock + 2000).toISOString(),
-      payload: { type: "task_complete", turn_id: "t2", root_turn_id: "t2", duration_ms: 1000, last_agent_message: "ok" },
-    });
+    + taskCompleteLine("t2", clock + 2000, 1000, "ok");
   assert.ok(replacement.length < (await fs.stat(rollout)).size, "replacement must be shorter to exercise truncation fallback");
   await fs.writeFile(rollout, replacement);
-  for (let attempt = 0; delivered.length < 2 && attempt < 80; attempt++) await delay(25);
+  await waitFor(() => f.pushes.length >= 2);
   await delay(80);
-  assert.equal(delivered.length, 2, "truncated file must reset cursor and deliver the new completion");
+  assert.equal(f.pushes.length, 2, "truncated file must reset cursor and deliver the new completion");
 
   // In-place rewrite (same inode) with a new session header, new completion, and trailing logs larger than old offset.
   const statBeforeLargerRewrite = await fs.stat(rollout);
   const largerRewrite = line({ type: "session_meta", payload: { id: "cursor-session-3", source: "vscode" } })
-    + line({
-      type: "event_msg",
-      timestamp: new Date(clock + 3000).toISOString(),
-      payload: { type: "task_complete", turn_id: "t3", root_turn_id: "t3", duration_ms: 1000, last_agent_message: "rewritten longer" },
-    })
-    + line({
-      type: "event_msg",
-      timestamp: new Date(clock + 3100).toISOString(),
-      payload: { type: "agent_message", message: "p".repeat(statBeforeLargerRewrite.size + 512) },
-    });
+    + taskCompleteLine("t3", clock + 3000, 1000, "rewritten longer")
+    + line({ type: "event_msg", timestamp: new Date(clock + 3100).toISOString(), payload: { type: "agent_message", message: "p".repeat(statBeforeLargerRewrite.size + 512) } });
   await fs.writeFile(rollout, largerRewrite);
   const statAfterLargerRewrite = await fs.stat(rollout);
   assert.equal(statAfterLargerRewrite.ino, statBeforeLargerRewrite.ino, "in-place fs.writeFile should preserve inode");
   assert.ok(statAfterLargerRewrite.size > statBeforeLargerRewrite.size, "rewritten file must exceed previous offset");
-  for (let attempt = 0; delivered.length < 3 && attempt < 80; attempt++) await delay(25);
+  await waitFor(() => f.pushes.length >= 3);
   await delay(80);
-  assert.equal(delivered.length, 3, "in-place rewrite growing past previous offset must rescan bounded tail and deliver");
+  assert.equal(f.pushes.length, 3, "in-place rewrite growing past previous offset must rescan bounded tail and deliver");
 
   // In-place rewrite of a >64 KiB file preserving the exact first 64 KiB prefix while changing bytes before old offset.
   const sharedPrefix = line({ type: "session_meta", payload: { id: "cursor-session-large", source: "vscode" } })
-    + line({
-      type: "event_msg",
-      timestamp: new Date(clock + 4000).toISOString(),
-      payload: { type: "agent_message", message: "a".repeat(70 * 1024) },
-    });
-  const largeInitial = sharedPrefix
-    + line({
-      type: "event_msg",
-      timestamp: new Date(clock + 4100).toISOString(),
-      payload: { type: "task_complete", turn_id: "t4", root_turn_id: "t4", duration_ms: 1000, last_agent_message: "large-1" },
-    });
+    + line({ type: "event_msg", timestamp: new Date(clock + 4000).toISOString(), payload: { type: "agent_message", message: "a".repeat(70 * 1024) } });
+  const largeInitial = sharedPrefix + taskCompleteLine("t4", clock + 4100, 1000, "large-1");
   await fs.writeFile(rollout, largeInitial);
-  for (let attempt = 0; delivered.length < 4 && attempt < 80; attempt++) await delay(25);
-  assert.equal(delivered.length, 4);
+  await waitFor(() => f.pushes.length >= 4);
+  assert.equal(f.pushes.length, 4);
 
   const statBeforeLargeAnchorRewrite = await fs.stat(rollout);
   const largeRewritten = sharedPrefix
-    + line({
-      type: "event_msg",
-      timestamp: new Date(clock + 4200).toISOString(),
-      payload: { type: "task_complete", turn_id: "t5", root_turn_id: "t5", duration_ms: 1000, last_agent_message: "large-2" },
-    })
-    + line({
-      type: "event_msg",
-      timestamp: new Date(clock + 4300).toISOString(),
-      payload: { type: "agent_message", message: "b".repeat(2048) },
-    });
+    + taskCompleteLine("t5", clock + 4200, 1000, "large-2")
+    + line({ type: "event_msg", timestamp: new Date(clock + 4300).toISOString(), payload: { type: "agent_message", message: "b".repeat(2048) } });
   await fs.writeFile(rollout, largeRewritten);
   const statAfterLargeAnchorRewrite = await fs.stat(rollout);
   assert.equal(statAfterLargeAnchorRewrite.ino, statBeforeLargeAnchorRewrite.ino);
   assert.ok(statAfterLargeAnchorRewrite.size > statBeforeLargeAnchorRewrite.size);
-  for (let attempt = 0; delivered.length < 5 && attempt < 80; attempt++) await delay(25);
+  await waitFor(() => f.pushes.length >= 5);
   await delay(80);
-  assert.equal(delivered.length, 5, "boundary anchor mismatch beyond 64 KiB prefix must detect in-place rewrite and deliver");
+  assert.equal(f.pushes.length, 5, "boundary anchor mismatch beyond 64 KiB prefix must detect in-place rewrite and deliver");
 
   // Exact-same-size in-place rewrite (same inode, same byte size, newer mtime, different boundary content).
   const statBeforeSameSize = await fs.stat(rollout);
   const sameSizeRewrite = sharedPrefix
-    + line({
-      type: "event_msg",
-      timestamp: new Date(clock + 4400).toISOString(),
-      payload: { type: "task_complete", turn_id: "t6", root_turn_id: "t6", duration_ms: 1000, last_agent_message: "large-3" },
-    })
-    + line({
-      type: "event_msg",
-      timestamp: new Date(clock + 4500).toISOString(),
-      payload: { type: "agent_message", message: "c".repeat(2048) },
-    });
+    + taskCompleteLine("t6", clock + 4400, 1000, "large-3")
+    + line({ type: "event_msg", timestamp: new Date(clock + 4500).toISOString(), payload: { type: "agent_message", message: "c".repeat(2048) } });
   assert.equal(Buffer.byteLength(sameSizeRewrite), statBeforeSameSize.size, "same-size rewrite must match previous byte size");
   await fs.writeFile(rollout, sameSizeRewrite);
   const bumpedMtime = new Date(Math.ceil(statBeforeSameSize.mtimeMs) + 2000);
   await fs.utimes(rollout, bumpedMtime, bumpedMtime);
-  for (let attempt = 0; delivered.length < 6 && attempt < 80; attempt++) await delay(25);
+  await waitFor(() => f.pushes.length >= 6);
   await delay(80);
-  assert.equal(delivered.length, 6, "same-size in-place rewrite with changed boundary content must rescan and deliver");
+  assert.equal(f.pushes.length, 6, "same-size in-place rewrite with changed boundary content must rescan and deliver");
 });
 
 test("Bark rolling recency floor suppresses stale Claude and Antigravity events after >24h uptime while allowing fresh completions", async t => {
@@ -1217,43 +1091,20 @@ test("Bark rolling recency floor suppresses stale Claude and Antigravity events 
 });
 
 test("Bark rescans a >64 KiB Codex rollout rewritten in place with identical size, head, and trailing 512 bytes", async t => {
-  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-bark-same-size-rewrite-"));
-  const sessions = path.join(home, "codex", "sessions");
-  const env = { CODEX_HOME: path.dirname(sessions), XDG_CONFIG_HOME: path.join(home, "settings") };
-  const folder = path.join(env.XDG_CONFIG_HOME, "codex-copilot-dx");
-  await fs.mkdir(sessions, { recursive: true });
-  await fs.mkdir(folder, { recursive: true });
-  await fs.writeFile(path.join(folder, "bark.json"), JSON.stringify({ enabled: true, minutes: 0, title, body, ref: "f".repeat(32) }));
-
   const clock = Date.now();
-  const rollout = path.join(sessions, "rollout-same-size.jsonl");
+  const f = await createCodexBarkFixture(t, "ccdx-bark-same-size-rewrite-", { now: () => clock });
+  const rollout = path.join(f.sessions, "rollout-same-size.jsonl");
   const head = line({ type: "session_meta", payload: { id: "same-size-session", source: "vscode" } })
-    + line({
-      type: "event_msg",
-      timestamp: new Date(clock + 1000).toISOString(),
-      payload: { type: "task_complete", turn_id: "turn-initial", root_turn_id: "turn-initial", duration_ms: 5000, last_agent_message: "initial done" },
-    })
-    + line({
-      type: "event_msg",
-      timestamp: new Date(clock + 1500).toISOString(),
-      payload: { type: "agent_message", message: "H".repeat(66 * 1024) },
-    });
-  const middleCompletion = line({
-    type: "event_msg",
-    timestamp: new Date(clock + 2000).toISOString(),
-    payload: { type: "task_complete", turn_id: "turn-middle-rewrite", root_turn_id: "turn-middle-rewrite", duration_ms: 6000, last_agent_message: "rewritten done" },
-  });
+    + taskCompleteLine("turn-initial", clock + 1000, 5000, "initial done")
+    + line({ type: "event_msg", timestamp: new Date(clock + 1500).toISOString(), payload: { type: "agent_message", message: "H".repeat(66 * 1024) } });
+  const middleCompletion = taskCompleteLine("turn-middle-rewrite", clock + 2000, 6000, "rewritten done");
   const middlePrefix = '{"type":"event_msg","payload":{"type":"agent_message","message":"';
   const middleSuffix = '"}}\n';
   const padLen = Buffer.byteLength(middleCompletion) - Buffer.byteLength(middlePrefix) - Buffer.byteLength(middleSuffix);
   assert.ok(padLen > 0, "middle placeholder must fit exact completion byte length");
   const middlePlaceholder = middlePrefix + "M".repeat(padLen) + middleSuffix;
   assert.equal(Buffer.byteLength(middlePlaceholder), Buffer.byteLength(middleCompletion));
-  const tailSuffix = line({
-    type: "event_msg",
-    timestamp: new Date(clock + 2500).toISOString(),
-    payload: { type: "agent_message", message: "T".repeat(700) },
-  });
+  const tailSuffix = line({ type: "event_msg", timestamp: new Date(clock + 2500).toISOString(), payload: { type: "agent_message", message: "T".repeat(700) } });
 
   const initialContent = Buffer.from(head + middlePlaceholder + tailSuffix, "utf8");
   const rewrittenContent = Buffer.from(head + middleCompletion + tailSuffix, "utf8");
@@ -1264,23 +1115,10 @@ test("Bark rescans a >64 KiB Codex rollout rewritten in place with identical siz
 
   await fs.writeFile(rollout, initialContent);
   const statBefore = await fs.stat(rollout);
+  f.startBark();
 
-  const pushes = [];
-  const bark = createBarkNotifications({
-    env,
-    home,
-    now: () => clock,
-    scanIntervalMs: 25,
-    secretStore: { async get() { return url; } },
-    async fetchImpl(_address, init) {
-      pushes.push(JSON.parse(init.body));
-      return Response.json({ code: 200 });
-    },
-  });
-  t.after(async () => { await bark.close(); await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
-
-  for (let attempt = 0; pushes.length < 1 && attempt < 80; attempt++) await delay(25);
-  assert.equal(pushes.length, 1, "initial completion establishes cached cursor");
+  await waitFor(() => f.pushes.length >= 1);
+  assert.equal(f.pushes.length, 1, "initial completion establishes cached cursor");
 
   // Rewrite the exact same inode in place with identical size, first 64 KiB, and final 512 bytes, changing only mtime and middle bytes.
   const handle = await fs.open(rollout, "r+");
@@ -1296,29 +1134,18 @@ test("Bark rescans a >64 KiB Codex rollout rewritten in place with identical siz
   assert.equal(statAfter.size, statBefore.size);
   assert.notEqual(statAfter.mtimeMs, statBefore.mtimeMs);
 
-  for (let attempt = 0; pushes.length < 2 && attempt < 80; attempt++) await delay(25);
+  await waitFor(() => f.pushes.length >= 2);
   await delay(80);
-  assert.equal(pushes.length, 2, "same-size in-place rewrite must rescan tail and deliver newly inserted task_complete once");
+  assert.equal(f.pushes.length, 2, "same-size in-place rewrite must rescan tail and deliver newly inserted task_complete once");
 });
 
 test("Bark delivers a Codex task_complete starting right after a newline at the 1 MiB tail boundary and drops mid-line fragments", async t => {
-  const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-bark-tail-boundary-"));
-  const sessions = path.join(home, "codex", "sessions");
-  const env = { CODEX_HOME: path.dirname(sessions), XDG_CONFIG_HOME: path.join(home, "settings") };
-  const folder = path.join(env.XDG_CONFIG_HOME, "codex-copilot-dx");
-  await fs.mkdir(sessions, { recursive: true });
-  await fs.mkdir(folder, { recursive: true });
-  await fs.writeFile(path.join(folder, "bark.json"), JSON.stringify({ enabled: true, minutes: 0, title, body, ref: "f".repeat(32) }));
-
   const clock = Date.now();
   const MB = 1024 * 1024;
+  const f = await createCodexBarkFixture(t, "ccdx-bark-tail-boundary-", { now: () => clock });
 
   // File 1: byte [size - 1 MiB - 1] is 0x0a ('\n'), and byte [size - 1 MiB] starts a complete task_complete row.
-  const exactBoundaryCompletion = line({
-    type: "event_msg",
-    timestamp: new Date(clock + 1000).toISOString(),
-    payload: { type: "task_complete", turn_id: "turn-exact-boundary", root_turn_id: "turn-exact-boundary", duration_ms: 5000, last_agent_message: "boundary done" },
-  });
+  const exactBoundaryCompletion = taskCompleteLine("turn-exact-boundary", clock + 1000, 5000, "boundary done");
   const tailWrapperPrefix = '{"type":"event_msg","payload":{"type":"agent_message","message":"';
   const tailWrapperSuffix = '"}}\n';
   const tailPadLen = MB - Buffer.byteLength(exactBoundaryCompletion) - Buffer.byteLength(tailWrapperPrefix) - Buffer.byteLength(tailWrapperSuffix);
@@ -1332,19 +1159,11 @@ test("Bark delivers a Codex task_complete starting right after a newline at the 
     "utf8",
   );
   assert.equal(file1[file1.length - MB - 1], 0x0a, "byte right before 1 MiB tail must be newline");
-  await fs.writeFile(path.join(sessions, "rollout-exact-boundary.jsonl"), file1);
+  await fs.writeFile(path.join(f.sessions, "rollout-exact-boundary.jsonl"), file1);
 
   // File 2: byte [size - 1 MiB - 1] is mid-line (not '\n'), so the split first line must be dropped while a later complete row delivers.
-  const splitLine = line({
-    type: "event_msg",
-    timestamp: new Date(clock + 2000).toISOString(),
-    payload: { type: "task_complete", turn_id: "turn-split", root_turn_id: "turn-split", duration_ms: 5000, last_agent_message: "X".repeat(256) },
-  });
-  const afterSplitCompletion = line({
-    type: "event_msg",
-    timestamp: new Date(clock + 3000).toISOString(),
-    payload: { type: "task_complete", turn_id: "turn-after-split", root_turn_id: "turn-after-split", duration_ms: 5000, last_agent_message: "after split done" },
-  });
+  const splitLine = taskCompleteLine("turn-split", clock + 2000, 5000, "X".repeat(256));
+  const afterSplitCompletion = taskCompleteLine("turn-after-split", clock + 3000, 5000, "after split done");
   const splitOverlap = 40;
   const tail2PadLen = MB - (Buffer.byteLength(splitLine) - splitOverlap) - Buffer.byteLength(afterSplitCompletion) - Buffer.byteLength(tailWrapperPrefix) - Buffer.byteLength(tailWrapperSuffix);
   assert.ok(tail2PadLen > 0);
@@ -1357,23 +1176,10 @@ test("Bark delivers a Codex task_complete starting right after a newline at the 
     "utf8",
   );
   assert.notEqual(file2[file2.length - MB - 1], 0x0a, "byte right before 1 MiB tail must be mid-line");
-  await fs.writeFile(path.join(sessions, "rollout-split-boundary.jsonl"), file2);
+  await fs.writeFile(path.join(f.sessions, "rollout-split-boundary.jsonl"), file2);
 
-  const pushes = [];
-  const bark = createBarkNotifications({
-    env,
-    home,
-    now: () => clock,
-    scanIntervalMs: 25,
-    secretStore: { async get() { return url; } },
-    async fetchImpl(_address, init) {
-      pushes.push(JSON.parse(init.body));
-      return Response.json({ code: 200 });
-    },
-  });
-  t.after(async () => { await bark.close(); await fs.rm(home, { recursive: true, force: true, maxRetries: 8 }); });
-
-  for (let attempt = 0; pushes.length < 2 && attempt < 80; attempt++) await delay(25);
+  f.startBark();
+  await waitFor(() => f.pushes.length >= 2);
   await delay(80);
-  assert.equal(pushes.length, 2, "must deliver both exact-boundary completion and post-split completion while safely ignoring the split line");
+  assert.equal(f.pushes.length, 2, "must deliver both exact-boundary completion and post-split completion while safely ignoring the split line");
 });

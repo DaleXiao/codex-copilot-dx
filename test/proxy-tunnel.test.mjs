@@ -13,6 +13,7 @@ import { createPredictionCertificate } from "../src/native-prediction-profile.mj
 import { resolveNetworkRoute } from "../src/network-route.mjs";
 import { createProxyAgent } from "../src/proxy-tunnel.mjs";
 import { createApiNetwork } from "../src/providers/api-network.mjs";
+import { raceTimeout } from "../test-support/timers.mjs";
 
 let directory, certificate;
 before(() => { directory = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-proxy-tunnel-test-")); certificate = createPredictionCertificate(directory); });
@@ -300,7 +301,7 @@ test("caller AbortSignal cancels a stalled HTTP CONNECT proxy handshake promptly
   controller.abort(reason);
   await assert.rejects(pending, error => error?.name === "AbortError" && error?.cause === reason);
   assert.ok(Date.now() - started < 1000, "stalled CONNECT abort must not wait for 30s timeout");
-  await Promise.race([peerClosed.promise, delay(1000).then(() => assert.fail("proxy socket did not close promptly"))]);
+  await raceTimeout(peerClosed.promise, 1000, "proxy socket did not close promptly", { fail: true });
   assert.equal(openSockets.size, 0);
   assert.equal(agent.totalSocketCount, 0);
   assert.equal(Object.values(agent.sockets).flat().length, 0);
@@ -324,7 +325,7 @@ test("caller AbortSignal cancels a stalled HTTP CONNECT proxy handshake promptly
   assert.equal(error, reason);
   assert.equal(socket, undefined);
   assert.ok(Date.now() - directStarted < 1000);
-  await Promise.race([peerClosed.promise, delay(1000).then(() => assert.fail("direct createConnection socket did not close promptly"))]);
+  await raceTimeout(peerClosed.promise, 1000, "direct createConnection socket did not close promptly", { fail: true });
   await delay(20);
   assert.equal(callbacks, 1);
   assert.equal(openSockets.size, 0);
@@ -374,7 +375,7 @@ test("caller AbortSignal cancels a stalled SOCKS5 handshake during greeting and 
     controller.abort();
     await assert.rejects(pending, { name: "AbortError" });
     assert.ok(Date.now() - started < 1000, `SOCKS5 ${nextStage} abort must not wait for 30s timeout`);
-    await Promise.race([closed.promise, delay(1000).then(() => assert.fail(`SOCKS5 ${nextStage} socket did not close promptly`))]);
+    await raceTimeout(closed.promise, 1000, `SOCKS5 ${nextStage} socket did not close promptly`, { fail: true });
     assert.equal(openSockets.size, 0);
     assert.equal(agent.totalSocketCount, 0);
   }
@@ -410,7 +411,7 @@ test("caller AbortSignal cancels a stalled tunneled TLS handshake immediately af
   controller.abort(reason);
   await assert.rejects(pending, error => error?.name === "AbortError" && error?.cause === reason);
   assert.ok(Date.now() - started < 1000, "stalled tunneled TLS abort must not wait for 30s timeout");
-  await Promise.race([peerClosed.promise, delay(1000).then(() => assert.fail("tunneled TLS proxy socket did not close promptly"))]);
+  await raceTimeout(peerClosed.promise, 1000, "tunneled TLS proxy socket did not close promptly", { fail: true });
   assert.equal(openSockets.size, 0);
   assert.equal(agent.totalSocketCount, 0);
 });

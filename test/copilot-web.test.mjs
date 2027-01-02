@@ -1,10 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import net from "node:net";
-import { setTimeout as delay } from "node:timers/promises";
 import { createCopilotWeb } from "../src/copilot-web.mjs";
 import { createCopilotPageReader } from "../src/copilot-web-fetch.mjs";
 import { githubTokenFingerprint } from "../src/github-identity.mjs";
+import { raceTimeout } from "../test-support/timers.mjs";
 
 const credential = "fixture-github-token";
 const client = { getCopilotToken: async () => "unused-fixture", getApiBase: () => "https://api.enterprise.githubcopilot.com" };
@@ -208,6 +208,6 @@ test("Copilot page reader aborts a stalled HTTPS proxy CONNECT handshake promptl
   controller.abort();
   await assert.rejects(pending, { name: "AbortError" });
   assert.ok(Date.now() - started < 1000, "page reader CONNECT abort must not wait for 8s timeout");
-  await Promise.race([peerClosed.promise, delay(1000).then(() => assert.fail("page reader proxy socket did not close promptly"))]);
+  await raceTimeout(peerClosed.promise, 1000, "page reader proxy socket did not close promptly", { fail: true });
   assert.equal(openSockets.size, 0);
 });

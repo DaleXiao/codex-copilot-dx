@@ -120,7 +120,7 @@ function createReader(claim, publish, warn) {
     jsxBuffer = ""; jsxBytes = 0; jsxOversized = false; jsxLastPublishedLen = 0; jobMode = null;
   }
 
-  function finishJsxLine(newline, complete) {
+  function finishJsxLine(newline) {
     if (!oversized && isClosingFence(record, ccuiFence)) {
       if (jsxOversized) warn?.(job, "oversized_record");
       else if (jsxBuffer.trim() !== "" && publish) publish(job, { jsx: jsxBuffer, jsxFinal: true });
@@ -139,7 +139,7 @@ function createReader(claim, publish, warn) {
         jsxBuffer = "";
       } else {
         jsxBuffer += chunk;
-        if (publish && jsxBuffer.trim() !== "" && (jsxBuffer.length - jsxLastPublishedLen >= 64 || (complete && jsxBuffer.includes(">")))) {
+        if (publish && jsxBuffer.trim() !== "" && (jsxBuffer.length - jsxLastPublishedLen >= 64 || (jsxLastPublishedLen === 0 && jsxBuffer.includes(">")))) {
           jsxLastPublishedLen = jsxBuffer.length;
           publish(job, { jsx: jsxBuffer, jsxFinal: false });
         }
@@ -274,7 +274,7 @@ function createReader(claim, publish, warn) {
           advance(part + newline, true);
           addRecord(part, false, jobMode === "jsx" ? CCUI_JSX_MAX_BYTES : maxRecord);
           if (complete) {
-            if (jobMode === "jsx") finishJsxLine(newline, complete);
+            if (jobMode === "jsx") finishJsxLine(newline);
             else finishRecord();
           }
           atStart = Boolean(newline);
@@ -327,7 +327,7 @@ function createReader(claim, publish, warn) {
         }
         if (candidate) finishCandidate("", true);
         if (job && (record || oversized)) {
-          if (jobMode === "jsx") finishJsxLine("", true);
+          if (jobMode === "jsx") finishJsxLine("");
           else finishRecord();
         }
         if (job) {

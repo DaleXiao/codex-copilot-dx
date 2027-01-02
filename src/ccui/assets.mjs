@@ -494,6 +494,8 @@ export function createCcuiAssetStore(options = {}) {
         if (!claim || typeof claim !== "object" || Array.isArray(claim)) continue;
         const { callId, savedPath: raw } = claim;
         if (typeof callId !== "string" || typeof raw !== "string") continue;
+        const existingRawId = panel.assetLookup.get(raw);
+        if (existingRawId && panel.assets.get(existingRawId)?.sessionId === effectiveSession) continue;
         const verified = resolveAllowedFileSync(raw, effectiveSession, callId);
         if (!verified) continue;
         const existingId = panel.assetLookup.get(verified.fileReal);
@@ -534,13 +536,18 @@ export function createCcuiAssetStore(options = {}) {
       const { rawBytes, mime } = verified;
       let outBytes = rawBytes, outMime = mime;
       if (rawBytes.length > MAX_DELIVERED_BYTES) {
-        const sharp = await loadSharp();
+        let sharp = null;
+        try { sharp = await loadSharp(); } catch { sharp = null; }
         if (sharp) {
-          outBytes = await sharp(rawBytes)
-            .resize({ width: MAX_DIMENSION, height: MAX_DIMENSION, fit: "inside", withoutEnlargement: true })
-            .webp({ quality: 80 })
-            .toBuffer();
-          outMime = "image/webp";
+          try {
+            outBytes = await sharp(rawBytes)
+              .resize({ width: MAX_DIMENSION, height: MAX_DIMENSION, fit: "inside", withoutEnlargement: true })
+              .webp({ quality: 80 })
+              .toBuffer();
+            outMime = "image/webp";
+          } catch {
+            return null;
+          }
         }
       }
       if (outBytes.length > MAX_DELIVERED_BYTES * 2) return null;

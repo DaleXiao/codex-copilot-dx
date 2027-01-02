@@ -2391,7 +2391,7 @@
       const data = result.structuredContent;
       if (result.isError || !data || !Array.isArray(data.patches)) throw Error("CCUI updates are unavailable.");
       const dataRev = Number.isSafeInteger(data.revision) ? data.revision : null;
-      let applied = false, blocked = false;
+      let applied = false, blocked = false, stateBudgetOk = true;
       for (const patch of data.patches) {
         if (!Number.isSafeInteger(patch?.revision) || patch.revision <= revision) continue;
         if (!Array.isArray(patch.ui) && !patch.state && typeof patch.key === "string"
@@ -2404,29 +2404,32 @@
         if (!blocked) revision = patch.revision;
       }
       if (uiRoot && (dataRev === null || dataRev >= revision)) {
-        const confirmedKeys = [];
         if (dataRev !== null && savedKeyRevision.size) {
           for (const [key, rev] of savedKeyRevision) {
-            if (dataRev >= rev) { savedKeyRevision.delete(key); confirmedKeys.push(key); }
+            if (dataRev >= rev) savedKeyRevision.delete(key);
           }
         }
+        const hasState = Boolean(data.state && typeof data.state === "object" && !Array.isArray(data.state));
         let filteredState = null;
-        if (data.state && typeof data.state === "object" && !Array.isArray(data.state)) {
+        if (hasState) {
           filteredState = {};
           for (const [key, value] of Object.entries(data.state)) {
             if (savedKeyRevision.has(key)) continue;
             filteredState[key] = value;
           }
         }
-        let stateBudgetOk = true;
         const willMergeState = Boolean(filteredState && Object.keys(filteredState).length);
+        let caughtUp = false;
         if (data.program) {
           if (uiApplyProgram(filteredState ? { ...data, state: filteredState } : data)) applied = true;
+          else stateBudgetOk = false;
         } else if (data.program === null) {
           if (uiClearProgram()) applied = true;
+          else stateBudgetOk = false;
         } else if (Array.isArray(data.ui)) {
           if (uiApplyPanel(data, willMergeState)) applied = true;
           else if (!panel?.program && JSON.stringify(data.ui) === uiSignature) {
+            caughtUp = true;
             if (filteredState) {
               const reconciled = uiReconcileBackendStateKeys(data.state);
               stateBudgetOk = reconciled.ok;
@@ -2447,15 +2450,28 @@
             return norm.ok && uiStateBlocked(key, norm.value);
           });
           if (uiMergeState(filteredState)) { renderDynamic();applied = true; }
-          else if (Object.keys(filteredState).length <= uiLimits.stateKeys
-            && confirmedKeys.some(key => {
-              if (!Object.hasOwn(filteredState, key)) return false;
-              const norm = uiTryNormalizeStateValue(key, filteredState[key]);
-              return norm.ok && uiStateEqual(uiState.get(key), norm.value);
-            })) applied = true;
+          else if (!blocked) {
+            if (Object.keys(filteredState).length <= uiLimits.stateKeys) {
+              let validCount = 0, allMatched = true;
+              for (const [key, value] of Object.entries(filteredState)) {
+                if (!uiKey(key) || !uiStateValue(value)) continue;
+                const norm = uiTryNormalizeStateValue(key, value);
+                if (!norm.ok) continue;
+                validCount += 1;
+                if ((panel?.job && uiAllowedKeys && !uiAllowedKeys.has(key)) || !uiState.has(key) || !uiStateEqual(uiState.get(key), norm.value)) { allMatched = false;break; }
+              }
+              if (validCount > 0 && allMatched) caughtUp = true;
+              else if (validCount > 0) stateBudgetOk = false;
+            } else {
+              stateBudgetOk = false;
+            }
+          }
+        } else if (stateBudgetOk && hasState && !willMergeState) {
+          caughtUp = true;
         }
+        if (caughtUp && stateBudgetOk && !blocked) applied = true;
       }
-      if (applied && !blocked && dataRev !== null && dataRev > revision) revision = dataRev;
+      if (applied && !blocked && stateBudgetOk && dataRev !== null && dataRev > revision) revision = dataRev;
       syncDiagnostics(data);
       currentStatus = data.status;
       renderControls();
@@ -2467,7 +2483,8 @@
         }
         return;
       }
-      await new Promise(resolve => setTimeout(resolve, canLongPoll ? 50 : 300));
+      const stalled = blocked || !stateBudgetOk || (dataRev !== null && dataRev > revision);
+      await new Promise(resolve => setTimeout(resolve, canLongPoll ? (stalled ? 300 : 50) : 300));
     }
   }
 

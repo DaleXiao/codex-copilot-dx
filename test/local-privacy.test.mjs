@@ -2,29 +2,26 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { createLocalPrivacy } from "../src/local-privacy.mjs";
-import { userSettingsPath, readUserSettings } from "../src/user-settings.mjs";
+import { readUserSettings } from "../src/user-settings.mjs";
 import { createStreamPerformanceMetrics } from "../src/stream-performance.mjs";
 import { runWithRequestContext } from "../src/request-context.mjs";
+import { createPrivacyFixture, enableLocalPrivacy } from "../test-support/privacy-harness.mjs";
 
 function fixture(t, extra = {}, privacyOptions = {}) {
-  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-privacy-")), options = { home, env: {} }, file = userSettingsPath(options);
-  fs.mkdirSync(path.dirname(file), { recursive: true });fs.writeFileSync(file, JSON.stringify({ terminal_color_theme: "pink", future: "retained" }));
-  let state = "not_downloaded", calls = 0, fail = false;
-  const model = { snapshot: () => ({ state }), installed: async () => state !== "not_downloaded", download: async () => { if (fail) throw Error("offline");state = "installed"; }, load: async () => { state = "ready"; },
-    find: async texts => { calls++;if (fail) throw Error("offline");return texts.map(() => []); }, stop: () => { state = "installed"; }, remove: async () => { state = "not_downloaded"; }, close() {}, busy: () => false, ...extra };
-  const privacy = createLocalPrivacy({ ...options, model, ...privacyOptions });t.after(() => { privacy.close();fs.rmSync(home, { recursive: true, force: true }); });
-  return { privacy, model, file, options, calls: () => calls, fail: value => { fail = value; } };
+  const f = createPrivacyFixture(t, {
+    initialSettings: { terminal_color_theme: "pink", future: "retained" },
+    modelOptions: extra,
+    privacyOptions,
+  });
+  return { ...f, calls: () => f.model.counts.finds, fail: value => f.model.setFail(value) };
 }
 async function waitForJobs(jobs, count) {
   for (let attempt = 0; attempt < 30 && jobs.length < count; attempt++) await new Promise(setImmediate);
   assert.equal(jobs.length, count);
 }
 async function enable(f, mode) {
-  await f.privacy.action({ action: "enable", ...(mode ? { mode } : {}), revision: f.privacy.snapshot().revision });
-  for (let i = 0; i < 40 && f.privacy.snapshot().action_pending; i++) await new Promise(resolve => setTimeout(resolve, 5));
+  await enableLocalPrivacy(f.privacy, { mode });
 }
 test("protocol adapters can own a masking session and release its restoration map", async t => {
   const f=fixture(t);await enable(f);
@@ -504,26 +501,18 @@ test("wrap and attachSession do not retain request bodies during streaming while
   const f = fixture(t);
   const localPrivacyUrl = new URL("../src/local-privacy.mjs", import.meta.url).href;
   const userSettingsUrl = new URL("../src/user-settings.mjs", import.meta.url).href;
+  const privacyHarnessUrl = new URL("../test-support/privacy-harness.mjs", import.meta.url).href;
   execFileSync(process.execPath, ["--expose-gc", "--input-type=module", "-e", `
     import assert from "node:assert/strict";
     import { EventEmitter } from "node:events";
     import fs from "node:fs";
     import { createLocalPrivacy } from ${JSON.stringify(localPrivacyUrl)};
     import { userSettingsPath } from ${JSON.stringify(userSettingsUrl)};
+    import { createFakePrivacyModel } from ${JSON.stringify(privacyHarnessUrl)};
 
-    const options = { home: ${JSON.stringify(f.options.home)}, env: {} };
+    const options = { home: ${JSON.stringify(f.options.home)}, env: ${JSON.stringify(f.options.env)} };
     fs.writeFileSync(userSettingsPath(options), JSON.stringify({ privacy_enabled: true }));
-    const model = {
-      snapshot: () => ({ state: "ready" }),
-      installed: async () => true,
-      download: async () => {},
-      load: async () => {},
-      find: async texts => texts.map(() => []),
-      stop() {},
-      remove: async () => {},
-      close() {},
-      busy: () => false,
-    };
+    const model = createFakePrivacyModel({ state: "ready" });
     const privacy = createLocalPrivacy({ ...options, model });
     try {
       const secret = "ghp_" + "r".repeat(36);
@@ -589,25 +578,17 @@ test("prepareSession releases inner session body once caller clears session.body
   const f = fixture(t);
   const localPrivacyUrl = new URL("../src/local-privacy.mjs", import.meta.url).href;
   const userSettingsUrl = new URL("../src/user-settings.mjs", import.meta.url).href;
+  const privacyHarnessUrl = new URL("../test-support/privacy-harness.mjs", import.meta.url).href;
   execFileSync(process.execPath, ["--expose-gc", "--input-type=module", "-e", `
     import assert from "node:assert/strict";
     import fs from "node:fs";
     import { createLocalPrivacy } from ${JSON.stringify(localPrivacyUrl)};
     import { userSettingsPath } from ${JSON.stringify(userSettingsUrl)};
+    import { createFakePrivacyModel } from ${JSON.stringify(privacyHarnessUrl)};
 
-    const options = { home: ${JSON.stringify(f.options.home)}, env: {} };
+    const options = { home: ${JSON.stringify(f.options.home)}, env: ${JSON.stringify(f.options.env)} };
     fs.writeFileSync(userSettingsPath(options), JSON.stringify({ privacy_enabled: true }));
-    const model = {
-      snapshot: () => ({ state: "ready" }),
-      installed: async () => true,
-      download: async () => {},
-      load: async () => {},
-      find: async texts => texts.map(() => []),
-      stop() {},
-      remove: async () => {},
-      close() {},
-      busy: () => false,
-    };
+    const model = createFakePrivacyModel({ state: "ready" });
     const privacy = createLocalPrivacy({ ...options, model });
     try {
       const secret = "ghp_" + "s".repeat(36);

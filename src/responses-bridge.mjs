@@ -591,7 +591,9 @@ function createChatToResponsesStream({
   const toolArgumentGuard = new ToolArgumentDeltaGuard();
   let actualModel = requestModel;
   let finishReason = null;
-  let fullText = "";
+  const completedItems = [];
+  let hasVisibleText = false;
+  let anyItemEmitted = false;
   let messageItem = null;
   let reasoningItem = null;
   let nextOutputIndex = 0;
@@ -606,7 +608,8 @@ function createChatToResponsesStream({
 
   const ensureMessageItem = async () => {
     if (messageItem) return messageItem;
-    messageItem = { id: `msg_${uid()}`, outputIndex: nextOutputIndex++ };
+    messageItem = { id: `msg_${uid()}`, outputIndex: nextOutputIndex++, text: "" };
+    anyItemEmitted = true;
     await emitEvent("response.output_item.added", {
       output_index: messageItem.outputIndex,
       item: { type: "message", id: messageItem.id, role: "assistant", status: "in_progress", content: [] },
@@ -649,8 +652,10 @@ function createChatToResponsesStream({
   };
 
   async function appendReasoning(text) {
+    if (messageItem) await closeMessageItem("completed");
     if (!reasoningItem) {
       reasoningItem = { id: chatReasoningId(), outputIndex: nextOutputIndex++, text: "" };
+      anyItemEmitted = true;
       const { id, outputIndex } = reasoningItem;
       await emitEvent("response.output_item.added", { output_index: outputIndex, item: { type: "reasoning", id, summary: [] } });
       await emitEvent("response.reasoning_summary_part.added", { item_id: id, output_index: outputIndex, summary_index: 0, part: { type: "summary_text", text: "" } });
@@ -689,24 +694,45 @@ function createChatToResponsesStream({
     }
   }
 
+  async function closeReasoningItem() {
+    if (!reasoningItem) return;
+    const { id, text, outputIndex } = reasoningItem;
+    reasoningItem = null;
+    const part = { type: "summary_text", text };
+    const item = { type: "reasoning", id, summary: [part] };
+    const details = { item_id: id, output_index: outputIndex, summary_index: 0 };
+    await emitEvent("response.reasoning_summary_text.done", { ...details, text });
+    await emitEvent("response.reasoning_summary_part.done", { ...details, part });
+    await emitEvent("response.output_item.done", { output_index: outputIndex, item });
+    completedItems[outputIndex] = item;
+  }
+
+  async function closeMessageItem(status, phase) {
+    if (!messageItem) return;
+    const { id, text, outputIndex } = messageItem;
+    messageItem = null;
+    const item = {
+      type: "message",
+      id,
+      role: "assistant",
+      status,
+      ...(phase ? { phase } : {}),
+      content: [{ type: "output_text", text }],
+    };
+    await emitEvent("response.output_text.done", { item_id: id, output_index: outputIndex, content_index: 0, text });
+    await emitEvent("response.content_part.done", { item_id: id, output_index: outputIndex, content_index: 0, part: item.content[0] });
+    await emitEvent("response.output_item.done", { output_index: outputIndex, item });
+    completedItems[outputIndex] = item;
+  }
+
   async function emitTerminal() {
     const terminal = chatTerminal(finishReason);
     const hasTool = toolCalls.size > 0 && [...toolCalls.values()].every(tool => tool.name);
-    checkGeminiTerminal(requestModel, actualModel, finishReason, Boolean(fullText.trim()), hasTool);
+    checkGeminiTerminal(requestModel, actualModel, finishReason, hasVisibleText, hasTool);
     if (hasTool && (isGeminiModelId(requestModel) || isGeminiModelId(actualModel))) markPerformanceOutput();
     if (allowed && terminal.status === "completed" && ([...toolCalls.values()].some(tool => !allowed.has(tool.name)) || allowedRequired && !toolCalls.size)) throw disallowedUpstreamTool();
-    if (!messageItem && !reasoningItem && toolCalls.size === 0) await ensureMessageItem();
-    const output = [];
-    if (reasoningItem) {
-      const { id, text, outputIndex } = reasoningItem;
-      const part = { type: "summary_text", text };
-      const item = { type: "reasoning", id, summary: [part] };
-      const details = { item_id: id, output_index: outputIndex, summary_index: 0 };
-      await emitEvent("response.reasoning_summary_text.done", { ...details, text });
-      await emitEvent("response.reasoning_summary_part.done", { ...details, part });
-      await emitEvent("response.output_item.done", { output_index: outputIndex, item });
-      output[outputIndex] = item;
-    }
+    if (!anyItemEmitted && toolCalls.size === 0) await ensureMessageItem();
+    await closeReasoningItem();
     if (messageItem) {
       const hasNamedToolAfterMessage = [...toolCalls.values()].some(
         tool => tool.outputIndex > messageItem.outputIndex && tool.name.trim().length > 0,
@@ -714,22 +740,11 @@ function createChatToResponsesStream({
       const phase = hasNamedToolAfterMessage ? "commentary"
         : finishReason === "stop" ? "final_answer"
         : undefined;
-      const item = {
-        type: "message",
-        id: messageItem.id,
-        role: "assistant",
-        status: terminal.status,
-        ...(phase ? { phase } : {}),
-        content: [{ type: "output_text", text: fullText }],
-      };
-      await emitEvent("response.output_text.done", { item_id: messageItem.id, output_index: messageItem.outputIndex, content_index: 0, text: fullText });
-      await emitEvent("response.content_part.done", { item_id: messageItem.id, output_index: messageItem.outputIndex, content_index: 0, part: item.content[0] });
-      await emitEvent("response.output_item.done", { output_index: messageItem.outputIndex, item });
-      output[messageItem.outputIndex] = item;
+      await closeMessageItem(terminal.status, phase);
     }
     for (const tool of toolCalls.values()) {
       if (toolAdapter) {
-        output[tool.outputIndex] = await toolAdapter.finish(tool, terminal, emitEvent);
+        completedItems[tool.outputIndex] = await toolAdapter.finish(tool, terminal, emitEvent);
         continue;
       }
       const item = {
@@ -746,7 +761,7 @@ function createChatToResponsesStream({
         arguments: tool.arguments,
       });
       await emitEvent("response.output_item.done", { output_index: tool.outputIndex, item });
-      output[tool.outputIndex] = item;
+      completedItems[tool.outputIndex] = item;
     }
     if (terminal.status === "incomplete") markStreamFailure();
     await emitEvent(`response.${terminal.status}`, {
@@ -757,7 +772,7 @@ function createChatToResponsesStream({
         ...terminal,
         model: actualModel,
         previous_response_id: previousResponseId ?? null,
-        output: output.filter(Boolean),
+        output: completedItems.filter(Boolean),
         usage,
       },
     });
@@ -800,8 +815,10 @@ function createChatToResponsesStream({
       for (const { text, thought } of parts) {
         if (thought) await appendReasoning(text);
         else {
+          if (reasoningItem) await closeReasoningItem();
           const message = await ensureMessageItem();
-          fullText += text;
+          message.text += text;
+          if (!hasVisibleText && text.trim()) hasVisibleText = true;
           await emitEvent("response.output_text.delta", { item_id: message.id, output_index: message.outputIndex, content_index: 0, delta: text });
         }
       }

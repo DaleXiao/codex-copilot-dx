@@ -70,3 +70,30 @@ export function openNativeCompaction(value, options) {
   const text = openContextCompaction(CCDX_COMPACTION_PREFIX + value.slice(CCDX_NATIVE_COMPACTION_PREFIX.length, separator), { ...options, scope: options.scope + "\0native\0" + digest, maxBytes: MAX_MAPPING_BYTES });
   let mappings;try { mappings = JSON.parse(text); } catch { throw fail(); }return { encrypted_content, mappings: checkedMappings(mappings) };
 }
+
+export const COMPACTION_USAGE_RECORDED = Symbol("ccdx-compaction-usage-recorded");
+export const compactionScope = (provider, client, protocol) => JSON.stringify([client, provider.id, provider.profileId?.(protocol) || provider.id]);
+
+export function resolveGatewayCompactionItem(item, { key, scope, onMappings = () => {} } = {}) {
+  if (item?.type !== "compaction" || typeof item.encrypted_content !== "string") return item;
+  const value = item.encrypted_content;
+  if (value.startsWith(CCDX_COMPACTION_PREFIX)) {
+    const content = "[Earlier assistant and tool activity, compressed by CCDX]\n" + openContextCompaction(value, { key: typeof key === "function" ? key() : key, scope });
+    return { type: "message", role: "assistant", content: [{ type: "output_text", text: content }] };
+  }
+  if (value.startsWith(CCDX_NATIVE_COMPACTION_PREFIX)) {
+    const restored = openNativeCompaction(value, { key: typeof key === "function" ? key() : key, scope });onMappings(restored.mappings);
+    return { ...item, encrypted_content: restored.encrypted_content };
+  }
+  return item;
+}
+
+export function protectNativeCompactionResult(response, { key, scope, mappings } = {}) {
+  const index = response.output?.findIndex(item => item?.type === "compaction" && typeof item.encrypted_content === "string"
+    && item.encrypted_content.length > 0
+    && !item.encrypted_content.startsWith(CCDX_COMPACTION_PREFIX) && !item.encrypted_content.startsWith(CCDX_NATIVE_COMPACTION_PREFIX));
+  if (index === undefined || index < 0) return response;
+  const entries = typeof mappings === "function" ? mappings() : mappings;if (!entries?.length) return response;
+  return { ...response, output: response.output.map((item, position) => position === index ? { ...item,
+    encrypted_content: sealNativeCompaction(item.encrypted_content, entries, { key: typeof key === "function" ? key() : key, scope }) } : item) };
+}

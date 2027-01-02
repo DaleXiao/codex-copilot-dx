@@ -59,10 +59,19 @@ export function createApiProvider({ config, secrets, env = process.env, platform
   const profile = config.endpoints.responses ? profiles.responses : config.endpoints.chat ? profiles.chat : profiles.responses;
   const admissionAccount = `api:${config.id}:${config.secret_ref || fingerprint}`;
   const admissionRevision = createHash("sha256").update(JSON.stringify(profiles)).digest("hex");
-  const modelsUrl = config.base_url.replace(/\/+$/, "") + "/models", geminiModelsUrl = config.endpoints.gemini && new URL(config.endpoints.gemini).href;
+  const normalizedBaseUrl = config.base_url.replace(/\/+$/, "");
+  const parsedBaseUrl = new URL(config.base_url);
+  const modelsUrl = normalizedBaseUrl + "/models", geminiModelsUrl = config.endpoints.gemini && new URL(config.endpoints.gemini).href;
+  const fallbackModelsCandidate = /\/v\d+(?:alpha|beta)?$/i.test(parsedBaseUrl.pathname.replace(/\/+$/, "")) ? null : normalizedBaseUrl + "/v1/models";
+  const fallbackModelsUrl = fallbackModelsCandidate
+    && new URL(fallbackModelsCandidate).origin === parsedBaseUrl.origin
+    && new URL(fallbackModelsCandidate).protocol === "https:"
+    && new URL(fallbackModelsCandidate).href !== new URL(modelsUrl).href
+    ? fallbackModelsCandidate : null;
   const responsesUrl = config.endpoints.responses && new URL(config.endpoints.responses);
   const kimiResponses = responsesUrl?.origin === "https://api.kimi.com" && responsesUrl.pathname === "/coding/v1/responses";
   const targets = [...Object.values(config.endpoints), modelsUrl];
+  if (fallbackModelsUrl && !targets.includes(fallbackModelsUrl)) targets.push(fallbackModelsUrl);
   if (config.endpoints.messages) targets.push(config.endpoints.messages.replace(/\/+$/, "") + "/count_tokens");
   if (config.endpoints.responses) targets.push(config.endpoints.responses.replace(/\/+$/, "") + "/compact");
   let network, closed = false;
@@ -424,10 +433,18 @@ export function createApiProvider({ config, secrets, env = process.env, platform
     async discover({ signal } = {}) {
       const gemini = geminiModelsUrl ? await discoverGemini({ signal }) : [];
       if (geminiModelsUrl && !config.endpoints.responses && !config.endpoints.messages && !config.endpoints.chat) return gemini;
-      const models = [], cursors = new Set(), checked_at = new Date().toISOString();let url = modelsUrl, bytes = 0;
+      const models = [], cursors = new Set(), checked_at = new Date().toISOString();
+      let activeModelsUrl = modelsUrl, url = modelsUrl, bytes = 0;
       const catalogProtocol = config.endpoints.responses ? "responses" : config.endpoints.chat ? "chat" : "messages";
       for (let page = 0; page < 25; page++) {
-      const response = await request(url, undefined, { signal }, catalogProtocol);
+      let response = await request(url, undefined, { signal }, catalogProtocol);
+      if (response.status === 404 && page === 0 && fallbackModelsUrl && activeModelsUrl === modelsUrl) {
+        await cancelSourceResponse(response).catch(() => {});
+        signal?.throwIfAborted?.();
+        activeModelsUrl = fallbackModelsUrl;
+        url = fallbackModelsUrl;
+        response = await request(url, undefined, { signal }, catalogProtocol);
+      }
       if (!response.ok) {
         await cancelSourceResponse(response).catch(() => {});const error = accessError(`ccdx_api_catalog_http_${response.status}`, response.status === 401 || response.status === 403 ? response.status : 502);
         const retry = response.headers.get("retry-after"), delay = /^\d{1,8}$/.test(retry || "") ? Number(retry) * 1000 : Date.parse(retry) - Date.now();
@@ -458,7 +475,7 @@ export function createApiProvider({ config, secrets, env = process.env, platform
       // upstream next-page URL that could disclose this source's credential.
       if (!value.data.length || value.last_id !== value.data.at(-1).id || cursors.has(value.last_id) || bytes >= MAX_UPSTREAM_MODEL_CATALOG_BYTES) throw accessError("ccdx_api_catalog_invalid", 502);
       cursors.add(value.last_id);
-      const next = new URL(modelsUrl);next.searchParams.set("after_id", value.last_id);url = next.href;
+      const next = new URL(activeModelsUrl);next.searchParams.set("after_id", value.last_id);url = next.href;
       }
       throw accessError("ccdx_api_catalog_limit", 502);
     },

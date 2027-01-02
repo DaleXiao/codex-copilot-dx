@@ -33,11 +33,8 @@ import { httpError } from "./http-errors.mjs";
 import { createRequestAdmission } from "./request-admission.mjs";
 import { PROVIDER_MANAGEMENT_PATH, handleProviderManagement } from "./provider-management.mjs";
 import { isLoopbackAddress, isLoopbackHostHeader } from "./security.mjs";
-import { createContextCompactionService } from "./context-compaction.mjs";
 import { readClientGatewayKeys } from "./client-gateway-keys.mjs";
-import { createCcuiAssetStore } from "./ccui/assets.mjs";
-import { createCcuiPanels } from "./ccui/panels.mjs";
-import { CCUI_MCP_PATH, createCcuiMcpHandler } from "./ccui/mcp.mjs";
+import { CCUI_MCP_PATH } from "./ccui/protocol.mjs";
 
 export {
   abortErrorStatusCode,
@@ -407,18 +404,49 @@ export function createAdapterHandler(options = {}) {
   const imagePressure = options.imagePressure || createResponsesImagePressureController();
   const responseFailures = options.responseFailures || createResponseFailureDiagnostics();
   const privacy = options.privacy || options.providerRuntime?.privacy || createLocalPrivacy({ env: options.env, home: options.dashboardOptions?.home });
-  const compaction = options.compaction || options.providerRuntime?.compaction || createContextCompactionService({
-    enabled() {
-      try { return readUserSettings({ env: options.env, home: options.dashboardOptions?.home, strict: true }).context_compaction_enabled !== false; }
-      catch { return false; }
+  let carbonSearch = null, carbonSearchLoading = null, copilotWeb = null;
+  let antigravity = null, antigravityLoading = null, disposed = false;
+  let compactionService = null, compactionLoading = null;
+  const compactionEnabled = () => {
+    try { return readUserSettings({ env: options.env, home: options.dashboardOptions?.home, strict: true }).context_compaction_enabled !== false; }
+    catch { return false; }
+  };
+  const loadCompactionService = async () => {
+    if (disposed) throw httpError("Adapter has been closed", 503);
+    if (compactionService) return compactionService;
+    if (!compactionLoading) compactionLoading = (async () => {
+      const { createContextCompactionService } = await import("./context-compaction.mjs");
+      if (disposed) throw httpError("Adapter has been closed", 503);
+      compactionService = createContextCompactionService({ enabled: compactionEnabled });
+      return compactionService;
+    })().catch((error) => {
+      compactionLoading = null;
+      throw error;
+    });
+    return compactionLoading;
+  };
+  const compaction = options.compaction || options.providerRuntime?.compaction || {
+    snapshot() {
+      if (compactionService) return compactionService.snapshot();
+      return {
+        enabled: compactionEnabled() === true,
+        native_attempts: 0,
+        gateway_attempts: 0,
+        failed_operations: 0,
+        active_recoveries: 0,
+        summary_calls: 0,
+        last: null,
+        sources: [],
+      };
     },
-  });
+    async run(input) {
+      return (await loadCompactionService()).run(input);
+    },
+  };
   const compactionOptions = {
     compaction,
     compactionKey: options.compactionKey || (() => readClientGatewayKeys({ env: options.env, home: options.dashboardOptions?.home, create: false }).codex),
   };
-  let carbonSearch = null, carbonSearchLoading = null, copilotWeb = null;
-  let antigravity = null, antigravityLoading = null, disposed = false;
   const geminiRuntime = async () => {
     if (!antigravityLoading) antigravityLoading = (async () => {
       const { createAntigravityRuntime } = await import("./antigravity-runtime.mjs");
@@ -534,14 +562,59 @@ export function createAdapterHandler(options = {}) {
   const codexVisualizeEnabled = options.dashboardOptions?.serviceControl?.codexVisualizeEnabled
     || (() => (options.env || process.env).CCDX_CODEX_VISUALIZE === "1");
   const codexCcuiEnabled = options.dashboardOptions?.serviceControl?.codexCcuiEnabled || (() => false);
-  const ccuiAssets = createCcuiAssetStore({ home: options.dashboardOptions?.home, env: options.env });
-  const ccui = createCcuiPanels(undefined, { assetStore: ccuiAssets });
-  const ccuiMcp = createCcuiMcpHandler(ccui, codexCcuiEnabled);
+  let ccui = options.ccuiPanels || null, ccuiLoading = null, ccuiExtractContinuation = null;
+  let ccuiMcp = null, ccuiMcpLoading = null;
+  const ensureCcuiPanels = async () => {
+    if (disposed) throw httpError("Adapter has been closed", 503);
+    if (ccui && ccuiExtractContinuation) return { panels: ccui, extractContinuation: ccuiExtractContinuation };
+    if (!ccuiLoading) ccuiLoading = (async () => {
+      const [{ createCcuiAssetStore }, { createCcuiPanels, extractCcuiRequestContinuation }] = await Promise.all([
+        import("./ccui/assets.mjs"),
+        import("./ccui/panels.mjs"),
+      ]);
+      if (disposed) throw httpError("Adapter has been closed", 503);
+      ccuiExtractContinuation = extractCcuiRequestContinuation;
+      if (!ccui) {
+        const assetStore = options.ccuiAssetStore || createCcuiAssetStore({ home: options.dashboardOptions?.home, env: options.env });
+        ccui = createCcuiPanels(undefined, { assetStore });
+      }
+      return { panels: ccui, extractContinuation: ccuiExtractContinuation };
+    })().catch((error) => {
+      ccuiLoading = null;
+      throw error;
+    });
+    return ccuiLoading;
+  };
+  const ensureCcuiMcp = async () => {
+    if (disposed) throw httpError("Adapter has been closed", 503);
+    if (ccuiMcp) return ccuiMcp;
+    if (!ccuiMcpLoading) ccuiMcpLoading = (async () => {
+      const [{ panels }, { createCcuiMcpHandler }] = await Promise.all([
+        ensureCcuiPanels(),
+        import("./ccui/mcp.mjs"),
+      ]);
+      if (disposed) throw httpError("Adapter has been closed", 503);
+      ccuiMcp = createCcuiMcpHandler(panels, codexCcuiEnabled);
+      return ccuiMcp;
+    })().catch((error) => {
+      ccuiMcpLoading = null;
+      throw error;
+    });
+    return ccuiMcpLoading;
+  };
   const sharedResponsesOptions = {
     ...compactionOptions,
     privacy,
-    ccuiProjection: (req, continuation) => isNativeLocalRequest(req) ? ccui.projection(continuation) : null,
-    ccuiObserveResponse: (req, continuation, response) => isNativeLocalRequest(req) ? ccui.observeResponse(continuation, response) : undefined,
+    prepareCcui: async (req) => {
+      if (!isNativeLocalRequest(req)) return null;
+      if (!ccui && !ccuiLoading && !codexCcuiEnabled()) return null;
+      const { panels, extractContinuation } = await ensureCcuiPanels();
+      return {
+        extractContinuation,
+        projection: continuation => panels.projection(continuation),
+        observeResponse: (continuation, response) => panels.observeResponse(continuation, response),
+      };
+    },
     codexVisualizeEnabled,
     codexCcuiEnabled,
     validateConversation: (body, headers, source, signal) => options.providerRuntime?.validateConversation?.(body, headers, source, signal),
@@ -605,7 +678,10 @@ export function createAdapterHandler(options = {}) {
     }
     if (pathname === CCUI_MCP_PATH) {
       if (!isNativeLocalRequest(req)) return sendJsonError(res, httpError("CCUI requires a native loopback client", 403));
-      return ccuiMcp(req, res);
+      let mcp;
+      try { mcp = await ensureCcuiMcp(); }
+      catch (error) { if (error?.statusCode === 503) return sendJsonError(res, error, 503); throw error; }
+      return mcp(req, res);
     }
     if (pathname === "/v1/alpha/search") {
       if (req.method !== "POST") { res.setHeader?.("Allow", "POST"); sendJsonError(res, httpError("Search requires POST", 405)); return; }

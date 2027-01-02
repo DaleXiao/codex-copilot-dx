@@ -1,6 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
-import { planContextCompaction, compactionItems, compactionMessage } from "./context-compaction-plan.mjs";
-import { CCDX_COMPACTION_PREFIX, CCDX_NATIVE_COMPACTION_PREFIX, sealContextCompaction, openContextCompaction, sealNativeCompaction, openNativeCompaction } from "./context-compaction-seal.mjs";
+import { planContextCompaction, compactionItems } from "./context-compaction-plan.mjs";
+import {
+  COMPACTION_USAGE_RECORDED,
+  compactionScope,
+  sealContextCompaction,
+  resolveGatewayCompactionItem,
+  protectNativeCompactionResult,
+} from "./context-compaction-seal.mjs";
 import {
   readSafeUpstreamReason,
   UPSTREAM_LIMIT_KIND,
@@ -17,8 +23,7 @@ import { recordUsage } from "./usage-store.mjs";
 import { boundedDiagnosticText } from "./diagnostic-text.mjs";
 import { cancelSourceReader, cancelSourceResponse, cloneSourceResponse, failSourceRead, observeSourceRead, releaseSourceReader, sourceResponseReader, whenSourceReleased } from "./source-response.mjs";
 
-export const COMPACTION_USAGE_RECORDED = Symbol("ccdx-compaction-usage-recorded");
-export const compactionScope = (provider, client, protocol) => JSON.stringify([client, provider.id, provider.profileId?.(protocol) || provider.id]);
+export { COMPACTION_USAGE_RECORDED, compactionScope, resolveGatewayCompactionItem, protectNativeCompactionResult };
 const MAX_ACTIVE = 2, MAX_SUPPORT = 128, RECOVERY_MS = 5 * 60 * 1000;
 const COMPACTION_404_MAX_BYTES = 64 * 1024, COMPACTION_404_TIMEOUT_MS = 200;
 const COMPACTION_404_INSPECTABLE_CONTENT_TYPE = /^(?:(?:application|text)\/(?:[a-z0-9._-]+\+)?json|text\/plain)(?:$|[\s;])/;
@@ -145,31 +150,10 @@ export function isCompactionRequest(protocol, body, headers = {}) {
     : protocol === "gemini" && ["summarization", "checkpoint"].includes(body?.requestType);
 }
 
-export function resolveGatewayCompactionItem(item, { key, scope, onMappings = () => {} } = {}) {
-  if (item?.type !== "compaction" || typeof item.encrypted_content !== "string") return item;
-  const value = item.encrypted_content;
-  if (value.startsWith(CCDX_COMPACTION_PREFIX)) return compactionMessage("responses", openContextCompaction(value, { key: typeof key === "function" ? key() : key, scope }));
-  if (value.startsWith(CCDX_NATIVE_COMPACTION_PREFIX)) {
-    const restored = openNativeCompaction(value, { key: typeof key === "function" ? key() : key, scope });onMappings(restored.mappings);
-    return { ...item, encrypted_content: restored.encrypted_content };
-  }
-  return item;
-}
-
 export function expandGatewayCompaction(body, options) {
   let changed = false;
   const input = body.input?.map(item => { const next = resolveGatewayCompactionItem(item, options);changed ||= item !== next;return next; });
   return changed ? { ...body, input } : body;
-}
-
-export function protectNativeCompactionResult(response, { key, scope, mappings } = {}) {
-  const index = response.output?.findIndex(item => item?.type === "compaction" && typeof item.encrypted_content === "string"
-    && item.encrypted_content.length > 0
-    && !item.encrypted_content.startsWith(CCDX_COMPACTION_PREFIX) && !item.encrypted_content.startsWith(CCDX_NATIVE_COMPACTION_PREFIX));
-  if (index === undefined || index < 0) return response;
-  const entries = typeof mappings === "function" ? mappings() : mappings;if (!entries?.length) return response;
-  return { ...response, output: response.output.map((item, position) => position === index ? { ...item,
-    encrypted_content: sealNativeCompaction(item.encrypted_content, entries, { key: typeof key === "function" ? key() : key, scope }) } : item) };
 }
 
 export function createContextCompactionService({ enabled = () => true, now = Date.now, recordUsageFn = recordUsage } = {}) {

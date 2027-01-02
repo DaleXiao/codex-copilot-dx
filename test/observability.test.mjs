@@ -1,12 +1,12 @@
-import { EventEmitter, once } from "node:events";
+import { once } from "node:events";
 import http from "node:http";
 import net from "node:net";
-import { Readable } from "node:stream";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createAdapterHandler } from "../src/adapter.mjs";
 import { createManagementHandler } from "../src/management-routes.mjs";
 import { ACTIVITY_EVENTS_PATH } from "../src/activity-events.mjs";
+import { invokeHandler } from "../test-support/adapter.mjs";
 
 test("client catalog runtime metadata excludes executable paths, arbitrary fields and internal-cache claims", () => {
   const payload = runtimeStatusPayload({ codexModelCatalog: { snapshot: () => ({
@@ -34,43 +34,8 @@ async function invoke(handler, {
   remoteAddress = "127.0.0.1",
   headers = {},
 } = {}) {
-  const req = Readable.from([]);
-  req.method = method;
-  req.url = url;
-  req.headers = headers;
-  req.socket = { remoteAddress };
-
-  const res = new EventEmitter();
-  res.statusCode = 200;
-  res.headers = {};
-  res.destroyed = false;
-  res.writableEnded = false;
-  res.writableFinished = false;
-  const chunks = [];
-  res.setHeader = (name, value) => { res.headers[name] = value; };
-  res.writeHead = (statusCode, responseHeaders = {}) => {
-    res.statusCode = statusCode;
-    Object.assign(res.headers, responseHeaders);
-    return res;
-  };
-  res.write = (chunk) => {
-    chunks.push(Buffer.from(chunk));
-    return true;
-  };
-  res.end = (chunk) => {
-    if (chunk !== undefined) chunks.push(Buffer.from(chunk));
-    res.writableEnded = true;
-    res.writableFinished = true;
-    res.emit("finish");
-    return res;
-  };
-
-  await handler(req, res);
-  return {
-    statusCode: res.statusCode,
-    headers: res.headers,
-    body: Buffer.concat(chunks).toString("utf8"),
-  };
+  const result = await invokeHandler(handler, { method, url, remoteAddress, headers });
+  return { statusCode: result.status, headers: result.headers, body: result.text };
 }
 
 test("request metrics use fixed protocol route buckets and complete exactly once", () => {

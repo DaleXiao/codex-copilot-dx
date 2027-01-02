@@ -1,7 +1,5 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
-import { Readable } from "node:stream";
 import {
   clearResponseHistoryForTests,
   createAdapterHandler,
@@ -13,17 +11,22 @@ import { createCcuiPanels, extractCcuiRequestContinuation } from "../src/ccui/pa
 import { createCcuiProjection } from "../src/ccui/stream.mjs";
 import { proxyCopilotResponses } from "../src/responses-proxy.mjs";
 import { createResponseSseTransformer, isResponsesOutputCommitment } from "../src/responses-sse.mjs";
-import { invokeAdapterRequest } from "../test-support/adapter.mjs";
+import { createMockResponse, invokeHandler, sseResponse } from "../test-support/adapter.mjs";
 
 const sse = event => new TextEncoder().encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+const sequencedSse = (events, options) => sseResponse(
+  events.map((event, sequence_number) => ({ ...event, sequence_number })),
+  options,
+);
 
 function invoke(handler, url, body, headers = {}, remoteAddress = "127.0.0.1") {
-  const req = Readable.from([JSON.stringify(body)]);
-  Object.assign(req, {
-    method: "POST", url, socket: { remoteAddress },
+  return invokeHandler(handler, {
+    url,
+    body,
     headers: { host: "127.0.0.1:2026", "content-type": "application/json", ...headers },
+    remoteAddress,
+    waitForFinish: true,
   });
-  return invokeAdapterRequest({}, req, handler);
 }
 
 async function mcp(handler, method, params) {
@@ -134,10 +137,7 @@ async function replayCcui(build) {
   const handler = createAdapterHandler({
     dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
     getCachedModelEndpointsFn: () => ["/responses"],
-    responsesFn: async () => new Response(new ReadableStream({ start(controller) {
-      events.forEach((event, sequence_number) => controller.enqueue(sse({ ...event, sequence_number })));
-      controller.close();
-    } }), { headers: { "content-type": "text/event-stream" } }),
+    responsesFn: async () => sequencedSse(events),
   });
   const call = (name, args) => mcp(handler, "tools/call", { name, arguments: args });
   try {
@@ -592,15 +592,7 @@ test("CCUI stays live across intermediate client tool calls and closes cleanly o
   const handler = createAdapterHandler({
     dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
     getCachedModelEndpointsFn: () => ["/responses"],
-    responsesFn: async () => {
-      const events = turns.shift();
-      return new Response(new ReadableStream({
-        start(controller) {
-          events.forEach((event, sequence_number) => controller.enqueue(sse({ ...event, sequence_number })));
-          controller.close();
-        },
-      }), { headers: { "content-type": "text/event-stream" } });
-    },
+    responsesFn: async () => sequencedSse(turns.shift()),
   });
   const call = (name, args) => mcp(handler, "tools/call", { name, arguments: args });
   try {
@@ -684,15 +676,7 @@ test("CCUI stays live across intermediate client tool calls and closes cleanly o
 
 test("CCUI isolates tool call_id continuation by verified session and source across interleaved conversations", async () => {
   const turns = [];
-  const nextSse = () => {
-    const events = turns.shift();
-    return new Response(new ReadableStream({
-      start(controller) {
-        events.forEach((event, sequence_number) => controller.enqueue(sse({ ...event, sequence_number })));
-        controller.close();
-      },
-    }), { headers: { "content-type": "text/event-stream" } });
-  };
+  const nextSse = () => sequencedSse(turns.shift());
   const makeProvider = (id, profile) => ({
     id,
     profileId: () => profile,
@@ -1004,12 +988,7 @@ test("CCUI still updates the same panel after releasing request bodies on Chat a
     let ctrl1;
     let firstWrite1Done;
     const firstWrite1 = new Promise(resolve => { firstWrite1Done = resolve; });
-    const res1 = Object.assign(new EventEmitter(), {
-      destroyed: false, writableEnded: false, headersSent: false,
-      writeHead() { this.headersSent = true; return this; },
-      write() { firstWrite1Done?.(); return true; },
-      end() { this.writableEnded = true; },
-    });
+    const res1 = createMockResponse({ onWrite: () => { firstWrite1Done?.(); } });
     const pending1 = proxyCopilotResponses(ctx1, {}, res1, async () => new Response(new ReadableStream({
       start(c) { ctrl1 = c; },
     }), { headers: { "content-type": "text/event-stream" } }), {
@@ -1053,12 +1032,7 @@ test("CCUI still updates the same panel after releasing request bodies on Chat a
       input: ctx2.body.input,
     });
     let ctrl2;
-    const res2 = Object.assign(new EventEmitter(), {
-      destroyed: false, writableEnded: false, headersSent: false,
-      writeHead() { this.headersSent = true; return this; },
-      write() { return true; },
-      end() { this.writableEnded = true; },
-    });
+    const res2 = createMockResponse();
     const pending2 = proxyCopilotResponses(ctx2, {}, res2, async () => new Response(new ReadableStream({
       start(c) { ctrl2 = c; },
     }), { headers: { "content-type": "text/event-stream" } }), {
@@ -1093,21 +1067,13 @@ test("CCUI finishes pre-output Responses failure retries cleanly on retry succes
       error: { message: "Encrypted function output content could not be decrypted or decoded." },
     },
   });
-  const sseResponse = events => new Response(new ReadableStream({
-    async start(controller) {
-      await new Promise(resolve => setImmediate(resolve));
-      events.forEach((event, sequence_number) => controller.enqueue(sse({ ...event, sequence_number })));
-      controller.close();
-    },
-  }), { headers: { "content-type": "text/event-stream" } });
-
   const script = [];
   const handler = createAdapterHandler({
     dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } },
     getCachedModelEndpointsFn: () => ["/responses"],
     responsesFn: async () => {
       const next = script.shift();
-      return typeof next === "function" ? next() : sseResponse(next);
+      return typeof next === "function" ? next() : sequencedSse(next, { defer: true });
     },
   });
   const call = (name, args) => mcp(handler, "tools/call", { name, arguments: args });
@@ -1239,13 +1205,7 @@ test("CCUI finishes pre-output Responses failure retries cleanly on retry succes
 
 test("CCUI continuation fails cleanly to interrupted on pre-open Native Responses streaming and non-streaming failures", async () => {
   clearResponseHistoryForTests();
-  const sseResponse = events => new Response(new ReadableStream({
-    async start(controller) {
-      await new Promise(resolve => setImmediate(resolve));
-      events.forEach((event, sequence_number) => controller.enqueue(sse({ ...event, sequence_number })));
-      controller.close();
-    },
-  }), { headers: { "content-type": "text/event-stream" } });
+  const deferredSse = events => sequencedSse(events, { defer: true });
   const jsonResponse = (body, status = 200) => new Response(typeof body === "string" ? body : JSON.stringify(body), {
     status,
     headers: { "content-type": "application/json" },
@@ -1272,7 +1232,7 @@ test("CCUI continuation fails cleanly to interrupted on pre-open Native Response
       toolCall,
     ];
     if (stream) {
-      script.push(sseResponse([
+      script.push(deferredSse([
         { type: "response.output_text.delta", item_id: msg.id, output_index: 0, content_index: 0, delta: raw },
         { type: "response.completed", response: { id: parentId, status: "completed", output } },
       ]));
@@ -1703,13 +1663,7 @@ test("CCUI continuation fails cleanly to interrupted on Chat Completions fallbac
 
 test("CCUI pre-open failures stay isolated across sessions/sources and suppress terminal fences on client retry without patching", async () => {
   clearResponseHistoryForTests();
-  const sseResponse = events => new Response(new ReadableStream({
-    async start(controller) {
-      await new Promise(resolve => setImmediate(resolve));
-      events.forEach((event, sequence_number) => controller.enqueue(sse({ ...event, sequence_number })));
-      controller.close();
-    },
-  }), { headers: { "content-type": "text/event-stream" } });
+  const deferredSse = events => sequencedSse(events, { defer: true });
   const scriptA = [];
   const scriptB = [];
   const nextFrom = queue => {
@@ -1752,7 +1706,7 @@ test("CCUI pre-open failures stay isolated across sessions/sources and suppress 
     const rawA1 = "Step 1.\n```ccui " + jobA + '\n{"key":"stage","label":"Stage","value":1}\n```\n';
     const msgA1 = { id: "msg_iso_a1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: rawA1 }] };
     const callA1 = { id: "fc_iso_a1", type: "function_call", call_id: "call_iso_1", name: "lookup", arguments: "{}", status: "completed" };
-    scriptA.push(sseResponse([
+    scriptA.push(deferredSse([
       { type: "response.output_text.delta", item_id: msgA1.id, output_index: 0, content_index: 0, delta: rawA1 },
       { type: "response.completed", response: { id: "resp_iso_a1", status: "completed", output: [msgA1, callA1] } },
     ]));
@@ -1824,7 +1778,7 @@ test("CCUI pre-open failures stay isolated across sessions/sources and suppress 
     const retryItem = { id: "msg_iso_retry", type: "message", role: "assistant", status: "completed", content: [retryPart] };
     const retryContent = { item_id: retryItem.id, output_index: 0, content_index: 0 };
     const retryChunks = retryRaw.match(/[\s\S]{1,11}/g);
-    scriptA.push(sseResponse([
+    scriptA.push(deferredSse([
       ...retryChunks.map(delta => ({ type: "response.output_text.delta", ...retryContent, delta })),
       { type: "response.output_text.done", ...retryContent, text: retryRaw },
       { type: "response.content_part.done", ...retryContent, part: retryPart },
@@ -1894,7 +1848,7 @@ test("CCUI pre-open failures stay isolated across sessions/sources and suppress 
     const c1Msg = { id: "msg_compat_1", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: c1Raw }] };
     const c1Reason = { type: "reasoning", encrypted_content: "stale_compat_enc", summary: [] };
     const c1Call = { id: "fc_compat_1", type: "function_call", call_id: "call_compat_1", name: "lookup", arguments: "{}", status: "completed" };
-    scriptA.push(sseResponse([
+    scriptA.push(deferredSse([
       { type: "response.output_text.delta", item_id: c1Msg.id, output_index: 0, content_index: 0, delta: c1Raw },
       { type: "response.completed", response: { id: "resp_compat_parent", status: "completed", output: [c1Reason, c1Msg, c1Call] } },
     ]));
@@ -1907,7 +1861,7 @@ test("CCUI pre-open failures stay isolated across sessions/sources and suppress 
     scriptA.push(Response.json({
       error: { message: "Encrypted function output content could not be decrypted or decoded." },
     }, { status: 400 }));
-    scriptA.push(sseResponse([
+    scriptA.push(deferredSse([
       { type: "response.output_text.delta", item_id: c2Msg.id, output_index: 0, content_index: 0, delta: c2Raw },
       { type: "response.completed", response: { id: "resp_compat_2", status: "completed", output: [c2Msg] } },
     ]));
@@ -1942,7 +1896,7 @@ test("CCUI pre-open failures stay isolated across sessions/sources and suppress 
       lateJob = opened.structuredContent.job;
       const raw = "```ccui " + lateJob + '\n{"key":"late","label":"Late","value":42}\n```\nLate done.';
       const msg = { id: "msg_late", type: "message", role: "assistant", status: "completed", content: [{ type: "output_text", text: raw }] };
-      return sseResponse([
+      return deferredSse([
         { type: "response.output_text.delta", item_id: msg.id, output_index: 0, content_index: 0, delta: raw },
         { type: "response.completed", response: { id: "resp_late", status: "completed", output: [msg] } },
       ]);
@@ -1966,13 +1920,7 @@ test("CCUI pre-open failures stay isolated across sessions/sources and suppress 
 
 test("CCUI strips protocol fences from non-streaming failed Responses JSON and response history without patching panels", async () => {
   clearResponseHistoryForTests();
-  const sseResponse = events => new Response(new ReadableStream({
-    async start(controller) {
-      await new Promise(resolve => setImmediate(resolve));
-      events.forEach((event, sequence_number) => controller.enqueue(sse({ ...event, sequence_number })));
-      controller.close();
-    },
-  }), { headers: { "content-type": "text/event-stream" } });
+  const deferredSse = events => sequencedSse(events, { defer: true });
   const jsonResponse = (body, status = 200) => new Response(JSON.stringify(body), {
     status,
     headers: { "content-type": "application/json" },
@@ -2230,7 +2178,7 @@ test("CCUI strips protocol fences from non-streaming failed Responses JSON and r
     // 3. Streaming response.failed parity: strips CCUI fence from response.failed without patching and marks live panel interrupted.
     const { structuredContent: { job: streamFailJob } } = await call("open_panel", { title: "Streaming failed panel" });
     const streamFailRaw = "Stream partial.\n```ccui " + streamFailJob + '\n{"key":"s","label":"S","value":5}\n```\nStream tail.';
-    script.push(sseResponse([
+    script.push(deferredSse([
       { type: "response.created", response: { id: "resp_stream_fail_ccui", status: "in_progress", output: [] } },
       {
         type: "response.failed",
@@ -2345,12 +2293,7 @@ test("CCUI strips protocol fences from non-streaming failed Responses JSON and r
       input: ctx.body.input,
     });
     const raw = "Value {{TOKEN_1}}.\n```ccui " + privacyJob + '\n{"key":"k","label":"{{TOKEN_1}}","value":1}\n```\nDone.';
-    let endedBody = "";
-    const res = Object.assign(new EventEmitter(), {
-      destroyed: false, writableEnded: false, headersSent: false,
-      writeHead() { this.headersSent = true; return this; },
-      end(chunk = "") { endedBody += chunk; this.writableEnded = true; },
-    });
+    const res = createMockResponse();
     const result = await proxyCopilotResponses(ctx, {}, res, async () => jsonResponse({
       id: "resp_privacy_fail_json",
       status: "failed",
@@ -2361,6 +2304,7 @@ test("CCUI strips protocol fences from non-streaming failed Responses JSON and r
       ccuiProjection: () => panels.projection(cont),
     });
     assert.deepEqual(result, { successful: false, compacted: false });
+    const endedBody = res.text();
     const clientJson = JSON.parse(endedBody);
     assert.equal(clientJson.output[0].content[0].text, "Value {{TOKEN_1}}.\nDone.");
     assert.equal(clientJson.output_text, "Value {{TOKEN_1}}.\nDone.");
@@ -2491,14 +2435,6 @@ test("non-delta CCUI done events lock the Responses retry boundary while empty d
       error: { message: "Encrypted function output content could not be decrypted or decoded." },
     },
   });
-  const sseResponse = events => new Response(new ReadableStream({
-    async start(controller) {
-      await new Promise(resolve => setImmediate(resolve));
-      events.forEach((event, sequence_number) => controller.enqueue(sse({ ...event, sequence_number })));
-      controller.close();
-    },
-  }), { headers: { "content-type": "text/event-stream" } });
-
   const script = [];
   let upstreamCalls = 0;
   const handler = createAdapterHandler({
@@ -2508,7 +2444,7 @@ test("non-delta CCUI done events lock the Responses retry boundary while empty d
       upstreamCalls += 1;
       const next = script.shift();
       assert.ok(next, "unexpected extra upstream retry call");
-      return sseResponse(next);
+      return sequencedSse(next, { defer: true });
     },
   });
   const call = (name, args) => mcp(handler, "tools/call", { name, arguments: args });

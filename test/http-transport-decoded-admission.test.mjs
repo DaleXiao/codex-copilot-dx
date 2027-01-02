@@ -1,21 +1,16 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Readable } from "node:stream";
 import { promisify } from "node:util";
 import * as zlib from "node:zlib";
 import { createRequestAdmission } from "../src/request-admission.mjs";
 import { inspectCompressedDecodedSizeHint, readJsonBody } from "../src/http-transport.mjs";
+import { jsonRequest as rawJsonRequest } from "../test-support/adapter.mjs";
 
 const gzipAsync = promisify(zlib.gzip);
 const zstdCompressAsync = zlib.zstdCompress ? promisify(zlib.zstdCompress) : null;
 
 function jsonRequest(body, encoding = "gzip") {
-  const req = Readable.from([body]);
-  req.headers = {
-    "content-encoding": encoding,
-    "content-length": String(body.length),
-  };
-  return req;
+  return rawJsonRequest(body, encoding, { "content-length": String(body.length) });
 }
 
 async function compressedRequest(value) {

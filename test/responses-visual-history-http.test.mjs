@@ -1,18 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Readable } from "node:stream";
 import { clearResponseHistoryForTests } from "../src/response-history.mjs";
 import { prepareResponsesRequest, rememberResponseHistory } from "../src/responses-request.mjs";
 import { responsesHistoricalImageStats } from "../src/responses-byte-budget.mjs";
 import { createResponsesImagePressureController } from "../src/responses-image-pressure.mjs";
 import { invokeAdapter } from "../test-support/adapter.mjs";
-
-function jsonRequest(body, contentEncoding, headers = {}) {
-  const req = Readable.from([body]);
-  req.headers = { ...headers };
-  if (contentEncoding) req.headers["content-encoding"] = contentEncoding;
-  return req;
-}
 
 test("HTTP responses route preserves 0.4.23 image_gen compatibility", async () => {
   let upstreamBody;

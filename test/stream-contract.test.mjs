@@ -1,13 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
-import { Readable } from "node:stream";
 import { rm } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
   clearResponseHistoryForTests,
-  createAdapterHandler,
   prepareResponsesRequest,
   responseHistoryStats,
 } from "../src/adapter.mjs";
@@ -17,52 +14,7 @@ import {
   upstreamChatStreamError,
 } from "../src/stream-contract.mjs";
 import { flushUsageWritesForTests, readUsageRecords } from "../src/usage.mjs";
-
-async function invokeAdapter(options, { url = "/v1/responses", body } = {}) {
-  const req = Readable.from([Buffer.from(JSON.stringify(body))]);
-  req.headers = { "content-type": "application/json" };
-  req.method = "POST";
-  req.url = url;
-
-  const res = new EventEmitter();
-  res.destroyed = false;
-  res.writableEnded = false;
-  res.headersSent = false;
-  res.statusCode = 200;
-  res.headers = {};
-  const chunks = [];
-  res.setHeader = (name, value) => { res.headers[name] = value; };
-  res.writeHead = (statusCode, headers = {}) => {
-    res.statusCode = statusCode;
-    res.headers = { ...res.headers, ...headers };
-    res.headersSent = true;
-    return res;
-  };
-  res.write = (chunk) => {
-    chunks.push(Buffer.from(chunk));
-    return true;
-  };
-  let finish;
-  const finished = new Promise((resolve) => { finish = resolve; });
-  res.end = (chunk) => {
-    if (chunk !== undefined) chunks.push(Buffer.from(chunk));
-    res.writableEnded = true;
-    finish();
-    return res;
-  };
-
-  const pending = createAdapterHandler(options)(req, res);
-  await Promise.all([pending, finished]);
-  return {
-    status: res.statusCode,
-    headers: res.headers,
-    text: Buffer.concat(chunks).toString("utf8"),
-  };
-}
-
-function sseResponse(body) {
-  return new Response(body, { status: 200, headers: { "Content-Type": "text/event-stream; charset=utf-8" } });
-}
+import { invokeAdapter, sseResponse } from "../test-support/adapter.mjs";
 
 test("native Responses turns upstream error frames into complete failures without waiting for EOF", async () => {
   for (const ending of ["\n", "\r\n", "\r"]) {

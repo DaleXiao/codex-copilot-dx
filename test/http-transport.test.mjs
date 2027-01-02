@@ -14,6 +14,7 @@ import {
 } from "../src/http-transport.mjs";
 import { runWithRequestContext } from "../src/request-context.mjs";
 import { createRequestAdmission } from "../src/request-admission.mjs";
+import { createMockResponse, jsonRequest } from "../test-support/adapter.mjs";
 
 const gzipAsync = promisify(zlib.gzip);
 const zstdCompressAsync = zlib.zstdCompress ? promisify(zlib.zstdCompress) : null;
@@ -31,17 +32,9 @@ test("client cancellations are informational while timeouts and transport failur
   logRequestFailure("Models", new Error("connection failed"));assert.equal(error.mock.calls.length, 1);
 });
 
-function jsonRequest(body, contentEncoding, headers = {}) {
-  const req = Readable.from([body]);
-  req.headers = { ...headers };
-  if (contentEncoding) req.headers["content-encoding"] = contentEncoding;
-  return req;
-}
-
 test("createRequestAbort: records client close reason", () => {
   const req = new EventEmitter();
-  const res = new EventEmitter();
-  res.writableEnded = false;
+  const res = createMockResponse();
 
   const abort = createRequestAbort(req, res);
   res.emit("close");
@@ -53,7 +46,7 @@ test("createRequestAbort: records client close reason", () => {
 
 test("createRequestAbort: ignores normal response close after end", () => {
   const req = new EventEmitter();
-  const res = new EventEmitter();
+  const res = createMockResponse();
   res.writableEnded = true;
 
   const abort = createRequestAbort(req, res);
@@ -66,8 +59,7 @@ test("createRequestAbort: ignores normal response close after end", () => {
 
 test("createRequestAbort: records timeout reason", async () => {
   const req = new EventEmitter();
-  const res = new EventEmitter();
-  res.writableEnded = false;
+  const res = createMockResponse();
 
   const abort = createRequestAbort(req, res);
   abort.setTimeout(1);
@@ -338,14 +330,13 @@ test("readJsonBody: parses zstd-compressed JSON request bodies", async () => {
 });
 
 test("writeOrDrain: waits for drain when response backpressure is active", async () => {
-  const res = new EventEmitter();
-  res.destroyed = false;
-  res.writableEnded = false;
   let writes = 0;
-  res.write = () => {
-    writes += 1;
-    return false;
-  };
+  const res = createMockResponse({
+    onWrite: () => {
+      writes += 1;
+      return false;
+    },
+  });
 
   const waiting = writeOrDrain(res, "chunk");
   res.emit("drain");
@@ -463,8 +454,7 @@ test("unknown-length JSON and gzip keep the per-request caps and the independent
 });
 
 test("createRequestAbort refreshes identical timers in place and still aborts after inactivity or reason changes", async () => {
-  const req = new EventEmitter(), res = new EventEmitter();
-  res.writableEnded = false;
+  const req = new EventEmitter(), res = createMockResponse();
   const abort = createRequestAbort(req, res);
   try {
     abort.setTimeout(60, "stream_idle_timeout");

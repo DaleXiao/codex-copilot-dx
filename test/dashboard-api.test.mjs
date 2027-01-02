@@ -1,7 +1,5 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { EventEmitter } from "node:events";
-import { Readable } from "node:stream";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,6 +9,7 @@ import { userSettingsPath } from "../src/user-settings.mjs";
 import { summarizeUsage } from "../src/usage.mjs";
 import { readCopilotBilling } from "../src/copilot-billing.mjs";
 import { updateAccessSettings } from "../src/access-settings.mjs";
+import { invokeHandler } from "../test-support/adapter.mjs";
 
 test("usage source, model and calendar filters agree across summary and analytics",async()=>{
   const today=new Date().toISOString().slice(0,10),yesterday=new Date(Date.now()-86400000).toISOString().slice(0,10);
@@ -85,31 +84,19 @@ async function invoke(handler, {
   contentType = "application/json",
   dashboardHeader = "1",
 } = {}) {
-  const req = Readable.from(body === undefined ? [] : [JSON.stringify(body)]);
-  req.method = method;
-  req.url = url;
-  req.socket = { remoteAddress };
-  req.headers = { host, ...(dashboardHeader ? { "x-ccdx-dashboard": dashboardHeader } : {}), ...(origin ? { origin } : {}), ...(body === undefined ? {} : { "content-type": contentType }) };
-  const res = new EventEmitter();
-  res.statusCode = 200;
-  res.headers = {};
-  res.destroyed = false;
-  res.writableEnded = false;
-  res.writableFinished = false;
-  const chunks = [];
-  res.setHeader = (name, value) => { res.headers[name] = value; };
-  res.writeHead = (code, headers = {}) => { res.statusCode = code; Object.assign(res.headers, headers); return res; };
-  res.write = (chunk) => { chunks.push(Buffer.from(chunk)); return true; };
-  res.end = (chunk) => {
-    if (chunk !== undefined) chunks.push(Buffer.from(chunk));
-    res.writableEnded = true;
-    res.writableFinished = true;
-    res.emit("finish");
-    return res;
-  };
-  await handler(req, res);
-  const text = Buffer.concat(chunks).toString("utf8");
-  return { status: res.statusCode, headers: res.headers, body: JSON.parse(text) };
+  const result = await invokeHandler(handler, {
+    method,
+    url,
+    body,
+    remoteAddress,
+    headers: {
+      host,
+      ...(dashboardHeader ? { "x-ccdx-dashboard": dashboardHeader } : {}),
+      ...(origin ? { origin } : {}),
+      ...(body === undefined ? {} : { "content-type": contentType }),
+    },
+  });
+  return { status: result.status, headers: result.headers, body: result.res.json() };
 }
 
 test("Copilot billing reads only the current saved account and returns only AI Credit quota fields", async t => {

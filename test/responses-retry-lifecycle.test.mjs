@@ -2,7 +2,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { Readable } from "node:stream";
 import {
   clearResponseHistoryForTests,
   createAdapterHandler,
@@ -17,6 +16,7 @@ import { isResponsesOutputCommitment } from "../src/responses-sse.mjs";
 import { createResponseFailureDiagnostics } from "../src/response-failures.mjs";
 import { createSourceAdmission } from "../src/source-admission.mjs";
 import { isResponsesOutputEvent, responsesTimingSource } from "../src/stream-performance.mjs";
+import { createMockResponse, invokeHandler, sseResponse } from "../test-support/adapter.mjs";
 
 function failureEvent() {
   return {
@@ -37,51 +37,54 @@ function completedEvent() {
   };
 }
 
-function eventResponse(event, beforeBody = async () => {}) {
-  return new Response(new ReadableStream({
-    async start(controller) {
-      // Deliver the body after openCopilotResponse has received the headers.
-      await new Promise((resolve) => setImmediate(resolve));
-      await beforeBody();
-      controller.enqueue(new TextEncoder().encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`));
-      controller.close();
-    },
-  }), { headers: { "content-type": "text/event-stream" } });
+function eventResponse(event, beforeBody) {
+  return sseResponse([event], { defer: true, beforeBody });
 }
 
-async function invoke(options, body, onRequest = () => {}) {
+async function invoke(options, body, onRequest) {
   const wire = Buffer.from(JSON.stringify(body));
-  const req = Readable.from([wire]);
-  Object.assign(req, {
-    method: "POST",
-    url: "/v1/responses",
-    headers: { host: "127.0.0.1:2026", "content-type": "application/json", "content-length": String(wire.length) },
-    socket: { remoteAddress: "127.0.0.1" },
-  });
-  const chunks = [];
-  const res = Object.assign(new EventEmitter(), {
-    destroyed: false,
-    writableEnded: false,
-    headersSent: false,
-    statusCode: 200,
-  });
-  res.writeHead = (statusCode) => {
-    res.statusCode = statusCode;
-    res.headersSent = true;
-    return res;
-  };
-  res.write = (chunk) => { chunks.push(Buffer.from(chunk)); return true; };
-  res.end = (chunk) => {
-    if (chunk !== undefined) chunks.push(Buffer.from(chunk));
-    res.writableEnded = true;
-  };
-  onRequest(req, res);
   const handler = createAdapterHandler(options);
   try {
-    await handler(req, res);
-    return { status: res.statusCode, text: Buffer.concat(chunks).toString("utf8") };
+    const { status, text } = await invokeHandler(handler, {
+      rawBody: wire,
+      headers: { host: "127.0.0.1:2026", "content-type": "application/json", "content-length": String(wire.length) },
+      onRequest,
+    });
+    return { status, text };
   } finally {
     handler.cleanup?.();
+  }
+}
+
+async function runProxyAttempt(options) {
+  const {
+    body = encryptedBody(),
+    resOptions,
+    upstream,
+    now,
+    ccuiProjection,
+    compatibility,
+    wrapAbort,
+  } = options;
+  const streamIdleTimeoutMs = Object.hasOwn(options, "streamIdleTimeoutMs") ? options.streamIdleTimeoutMs : 5000;
+  const req = new EventEmitter();
+  const res = createMockResponse(resOptions);
+  const baseAbort = createRequestAbort(req, res);
+  const abort = wrapAbort ? wrapAbort(baseAbort) : baseAbort;
+  const ctx = prepareResponsesRequest(body, { copilotBoundary: false });
+  ctx.surface = "responses";
+  try {
+    const outcome = await proxyCopilotResponses(ctx, req, res, upstream, {
+      abort,
+      signal: abort.signal,
+      streamIdleTimeoutMs,
+      ...(now ? { now } : {}),
+      ...(ccuiProjection ? { ccuiProjection } : {}),
+      ...(compatibility ? { compatibility } : {}),
+    });
+    return { outcome, output: res.text(), abort: baseAbort, res };
+  } finally {
+    baseAbort.cleanup();
   }
 }
 
@@ -114,13 +117,7 @@ test("an in-stream failure releases the only source slot before dispatching a re
       assert.equal(firstCancelled, true);
       return eventResponse(completedEvent());
     }
-    return new Response(new ReadableStream({
-      start(controller) {
-        const event = failureEvent();
-        controller.enqueue(new TextEncoder().encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`));
-      },
-      cancel() { firstCancelled = true; },
-    }), { headers: { "content-type": "text/event-stream" } });
+    return sseResponse([failureEvent()], { close: false, onCancel: () => { firstCancelled = true; } });
   }, options) }, continuation());
   assert.equal(calls, 2);
   assert.match(result.text, /resp_retry_completed/);
@@ -370,16 +367,7 @@ test("failed stream retry preparation flushes buffered valid prefix and original
         release.reserveResponseHistory = async () => () => {};
         return release;
       },
-      responsesFn: async () => new Response(new ReadableStream({
-        async start(controller) {
-          await new Promise((resolve) => setImmediate(resolve));
-          controller.enqueue(new TextEncoder().encode(
-            `event: ${created.type}\ndata: ${JSON.stringify(created)}\n\n`
-            + `event: ${failed.type}\ndata: ${JSON.stringify(failed)}\n\n`,
-          ));
-          controller.close();
-        },
-      }), { headers: { "content-type": "text/event-stream" } }),
+      responsesFn: async () => sseResponse([created, failed], { defer: true }),
     }, continuation());
     assert.equal(acquisitions, 2);
     assert.equal(result.status, 200);
@@ -415,18 +403,8 @@ test("streaming proxy releases request body once retries close while preserving 
     const directStream = new ReadableStream({
       start(controller) { directController = controller; },
     });
-    const directChunks = [];
-    const directRes = Object.assign(new EventEmitter(), {
-      destroyed: false,
-      writableEnded: false,
-      headersSent: false,
-      writeHead() { this.headersSent = true; return this; },
-      write(chunk) { directChunks.push(Buffer.from(chunk)); return true; },
-      end(chunk) { if (chunk !== undefined) directChunks.push(Buffer.from(chunk)); this.writableEnded = true; },
-    });
-    const directPending = proxyCopilotResponses(directContext, {}, directRes, async () => new Response(directStream, {
-      headers: { "content-type": "text/event-stream" },
-    }));
+    const directRes = createMockResponse();
+    const directPending = proxyCopilotResponses(directContext, {}, directRes, async () => sseResponse(directStream));
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(directContext.body, null, "non-retryable stream must release reqContext.body immediately");
     assert.equal(directContext.historyRouteMetadata, null);
@@ -469,17 +447,8 @@ test("streaming proxy releases request body once retries close while preserving 
     });
     let firstWriteSeen;
     const firstWrite = new Promise((resolve) => { firstWriteSeen = resolve; });
-    const retryRes = Object.assign(new EventEmitter(), {
-      destroyed: false,
-      writableEnded: false,
-      headersSent: false,
-      writeHead() { this.headersSent = true; return this; },
-      write() { firstWriteSeen(); return true; },
-      end() { this.writableEnded = true; },
-    });
-    const retryPending = proxyCopilotResponses(retryableContext, {}, retryRes, async () => new Response(retryStream, {
-      headers: { "content-type": "text/event-stream" },
-    }));
+    const retryRes = createMockResponse({ onWrite: () => { firstWriteSeen(); } });
+    const retryPending = proxyCopilotResponses(retryableContext, {}, retryRes, async () => sseResponse(retryStream));
     await new Promise((resolve) => setImmediate(resolve));
 
     // Prelude-only event keeps holdPrelude active so retry still has reqContext.body.
@@ -877,33 +846,33 @@ test("stream retry computes a fresh prelude deadline, expired prelude aborts imm
   const encoder = new TextEncoder();
   let clock = 1000;
   const timeoutCalls = [];
-  const req = new EventEmitter();
-  const chunks = [];
-  const res = Object.assign(new EventEmitter(), {
-    destroyed: false,
-    writableEnded: false,
-    headersSent: false,
-    writeHead() { this.headersSent = true; return this; },
-    write(chunk) { chunks.push(Buffer.from(chunk)); return true; },
-    end(chunk) { if (chunk !== undefined) chunks.push(Buffer.from(chunk)); this.writableEnded = true; },
-  });
-  const baseAbort = createRequestAbort(req, res);
-  const abort = {
-    ...baseAbort,
-    get reason() { return baseAbort.reason; },
-    setTimeout(ms, reason) {
-      timeoutCalls.push({ clock, ms, reason });
-      baseAbort.setTimeout(ms, reason);
-    },
-  };
   let attempt = 0;
-  const reqContext = prepareResponsesRequest(encryptedBody(), { copilotBoundary: false });
-  reqContext.surface = "responses";
-  try {
-    const result = await proxyCopilotResponses(reqContext, req, res, async () => {
+  const { outcome: result, output } = await runProxyAttempt({
+    now: () => clock,
+    wrapAbort: (baseAbort) => ({
+      ...baseAbort,
+      get reason() { return baseAbort.reason; },
+      setTimeout(ms, reason) {
+        timeoutCalls.push({ clock, ms, reason });
+        baseAbort.setTimeout(ms, reason);
+      },
+    }),
+    compatibility: {
+      hasRetry: (_status, _text, used) => !used.has("test-keep-encrypted"),
+      selectRetry: async (ctx, _status, _text, used) => {
+        used.add("test-keep-encrypted");
+        return {
+          reqContext: { ...ctx, body: structuredClone(ctx.body) },
+          policyId: "test-keep-encrypted",
+          warning: "synthetic retry retaining encrypted state",
+          usedPolicies: used,
+        };
+      },
+    },
+    upstream: async () => {
       attempt += 1;
       if (attempt === 1) {
-        return new Response(new ReadableStream({
+        return sseResponse(new ReadableStream({
           async start(controller) {
             await new Promise((resolve) => setImmediate(resolve));
             clock = 4500;
@@ -913,10 +882,10 @@ test("stream retry computes a fresh prelude deadline, expired prelude aborts imm
             controller.enqueue(encoder.encode(`event: response.failed\ndata: ${JSON.stringify(failureEvent())}\n\n`));
             controller.close();
           },
-        }), { status: 200, headers: { "content-type": "text/event-stream" } });
+        }));
       }
       clock = 4700;
-      return new Response(new ReadableStream({
+      return sseResponse(new ReadableStream({
         async start(controller) {
           await new Promise((resolve) => setImmediate(resolve));
           // Past attempt 1's 6000 deadline, but within attempt 2's fresh 9700 deadline.
@@ -937,111 +906,61 @@ test("stream retry computes a fresh prelude deadline, expired prelude aborts imm
           controller.enqueue(encoder.encode(`event: response.completed\ndata: ${JSON.stringify(completedEvent())}\n\n`));
           controller.close();
         },
-      }), { status: 200, headers: { "content-type": "text/event-stream" } });
-    }, {
-      abort,
-      signal: abort.signal,
-      streamIdleTimeoutMs: 5000,
-      now: () => clock,
-      compatibility: {
-        hasRetry: (_status, _text, used) => !used.has("test-keep-encrypted"),
-        selectRetry: async (ctx, _status, _text, used) => {
-          used.add("test-keep-encrypted");
-          return {
-            reqContext: { ...ctx, body: structuredClone(ctx.body) },
-            policyId: "test-keep-encrypted",
-            warning: "synthetic retry retaining encrypted state",
-            usedPolicies: used,
-          };
-        },
-      },
-    });
-    assert.deepEqual(result, { successful: true, compacted: false });
-    assert.equal(attempt, 2);
-    assert.match(Buffer.concat(chunks).toString("utf8"), /recovered/);
-    assert.deepEqual(timeoutCalls, [
-      { clock: 1000, ms: 5000, reason: "stream_idle_timeout" },
-      { clock: 4500, ms: 1500, reason: "stream_idle_timeout" },
-      { clock: 4700, ms: 5000, reason: "stream_idle_timeout" },
-      { clock: 6200, ms: 3500, reason: "stream_idle_timeout" },
-      { clock: 7000, ms: 5000, reason: "stream_idle_timeout" },
-      { clock: 15000, ms: 5000, reason: "stream_idle_timeout" },
-    ]);
-  } finally {
-    baseAbort.cleanup();
-  }
+      }));
+    },
+  });
+  assert.deepEqual(result, { successful: true, compacted: false });
+  assert.equal(attempt, 2);
+  assert.match(output, /recovered/);
+  assert.deepEqual(timeoutCalls, [
+    { clock: 1000, ms: 5000, reason: "stream_idle_timeout" },
+    { clock: 4500, ms: 1500, reason: "stream_idle_timeout" },
+    { clock: 4700, ms: 5000, reason: "stream_idle_timeout" },
+    { clock: 6200, ms: 3500, reason: "stream_idle_timeout" },
+    { clock: 7000, ms: 5000, reason: "stream_idle_timeout" },
+    { clock: 15000, ms: 5000, reason: "stream_idle_timeout" },
+  ]);
 
   // Immediate synchronous abort when now() >= preludeDeadline while still in holdPrelude.
   {
     let expiredClock = 0;
     let cancelled = false;
-    const expiredChunks = [];
-    const expiredReq = new EventEmitter();
-    const expiredRes = Object.assign(new EventEmitter(), {
-      destroyed: false,
-      writableEnded: false,
-      headersSent: false,
-      writeHead() { this.headersSent = true; return this; },
-      write(chunk) { expiredChunks.push(Buffer.from(chunk)); return true; },
-      end(chunk) { if (chunk !== undefined) expiredChunks.push(Buffer.from(chunk)); this.writableEnded = true; },
-    });
-    const expiredAbort = createRequestAbort(expiredReq, expiredRes);
-    const expiredCtx = prepareResponsesRequest(encryptedBody(), { copilotBoundary: false });
-    expiredCtx.surface = "responses";
-    let bodyStream;
-    try {
-      const outcome = await proxyCopilotResponses(expiredCtx, expiredReq, expiredRes, async () => {
-        bodyStream = new ReadableStream({
-          async start(controller) {
-            await new Promise((resolve) => setImmediate(resolve));
-            expiredClock = 5000;
-            controller.enqueue(encoder.encode(": ping-at-deadline\n\n"));
-          },
-          cancel() { cancelled = true; },
+    let response;
+    const { outcome, output: expiredOutput, abort: expiredAbort } = await runProxyAttempt({
+      now: () => expiredClock,
+      upstream: async () => {
+        response = sseResponse([": ping-at-deadline\n\n"], {
+          defer: true,
+          close: false,
+          beforeBody: () => { expiredClock = 5000; },
+          onCancel: () => { cancelled = true; },
         });
-        return new Response(bodyStream, { status: 200, headers: { "content-type": "text/event-stream" } });
-      }, {
-        abort: expiredAbort,
-        signal: expiredAbort.signal,
-        streamIdleTimeoutMs: 5000,
-        now: () => expiredClock,
-      });
-      assert.deepEqual(outcome, { successful: false, compacted: false });
-      assert.equal(expiredAbort.reason, "stream_idle_timeout");
-      assert.equal(cancelled, true);
-      assert.equal(bodyStream.locked, false);
-      assert.match(Buffer.concat(expiredChunks).toString("utf8"), /stream_idle_timeout/);
-    } finally {
-      expiredAbort.cleanup();
-    }
+        return response;
+      },
+    });
+    assert.deepEqual(outcome, { successful: false, compacted: false });
+    assert.equal(expiredAbort.reason, "stream_idle_timeout");
+    assert.equal(cancelled, true);
+    assert.equal(response.body.locked, false);
+    assert.match(expiredOutput, /stream_idle_timeout/);
   }
 
   // Disabled or non-finite streamIdleTimeoutMs preserves disabled-timeout behavior.
   for (const disabledValue of [0, undefined, Number.NaN, Number.POSITIVE_INFINITY]) {
     let disabledClock = 0;
     const disabledCalls = [];
-    const disabledReq = new EventEmitter();
-    const disabledRes = Object.assign(new EventEmitter(), {
-      destroyed: false,
-      writableEnded: false,
-      headersSent: false,
-      writeHead() { this.headersSent = true; return this; },
-      write() { return true; },
-      end() { this.writableEnded = true; },
-    });
-    const disabledAbort = createRequestAbort(disabledReq, disabledRes);
-    const wrappedAbort = {
-      ...disabledAbort,
-      get reason() { return disabledAbort.reason; },
-      setTimeout(ms, reason) {
-        disabledCalls.push({ ms, reason });
-        disabledAbort.setTimeout(ms, reason);
-      },
-    };
-    const ctx = prepareResponsesRequest(encryptedBody(), { copilotBoundary: false });
-    ctx.surface = "responses";
-    try {
-      const outcome = await proxyCopilotResponses(ctx, disabledReq, disabledRes, async () => new Response(new ReadableStream({
+    const { outcome } = await runProxyAttempt({
+      streamIdleTimeoutMs: disabledValue,
+      now: () => disabledClock,
+      wrapAbort: (baseAbort) => ({
+        ...baseAbort,
+        get reason() { return baseAbort.reason; },
+        setTimeout(ms, reason) {
+          disabledCalls.push({ ms, reason });
+          baseAbort.setTimeout(ms, reason);
+        },
+      }),
+      upstream: async () => sseResponse(new ReadableStream({
         async start(controller) {
           await new Promise((resolve) => setImmediate(resolve));
           disabledClock = 10_000_000;
@@ -1050,130 +969,77 @@ test("stream retry computes a fresh prelude deadline, expired prelude aborts imm
           controller.enqueue(encoder.encode(`event: response.completed\ndata: ${JSON.stringify(completedEvent())}\n\n`));
           controller.close();
         },
-      }), { status: 200, headers: { "content-type": "text/event-stream" } }), {
-        abort: wrappedAbort,
-        signal: wrappedAbort.signal,
-        streamIdleTimeoutMs: disabledValue,
-        now: () => disabledClock,
-      });
-      assert.deepEqual(outcome, { successful: true, compacted: false }, `disabledValue=${String(disabledValue)}`);
-      assert.deepEqual(disabledCalls, [{ ms: 0, reason: "stream_idle_timeout" }], `disabledValue=${String(disabledValue)}`);
-    } finally {
-      disabledAbort.cleanup();
-    }
+      })),
+    });
+    assert.deepEqual(outcome, { successful: true, compacted: false }, `disabledValue=${String(disabledValue)}`);
+    assert.deepEqual(disabledCalls, [{ ms: 0, reason: "stream_idle_timeout" }], `disabledValue=${String(disabledValue)}`);
   }
 });
 
 test("proxyCopilotResponses rejects late first semantic output, late terminal frames, and mid-chunk deadline expiry during holdPrelude", async () => {
   const encoder = new TextEncoder();
 
-  const makeMockRes = (chunks) => Object.assign(new EventEmitter(), {
-    destroyed: false,
-    writableEnded: false,
-    headersSent: false,
-    writeHead() { this.headersSent = true; return this; },
-    write(chunk) { chunks.push(Buffer.from(chunk)); return true; },
-    end(chunk) { if (chunk !== undefined) chunks.push(Buffer.from(chunk)); this.writableEnded = true; },
-  });
-
   // 1. Late first semantic output arriving after preludeDeadline must abort with stream_idle_timeout.
   {
     let clock = 0;
     let cancelled = false;
-    const chunks = [];
-    const req = new EventEmitter();
-    const res = makeMockRes(chunks);
-    const abort = createRequestAbort(req, res);
-    const ctx = prepareResponsesRequest(encryptedBody(), { copilotBoundary: false });
-    ctx.surface = "responses";
-    let bodyStream;
-    try {
-      const outcome = await proxyCopilotResponses(ctx, req, res, async () => {
-        bodyStream = new ReadableStream({
-          async start(controller) {
-            await new Promise((resolve) => setImmediate(resolve));
-            clock = 5001;
-            controller.enqueue(encoder.encode(
-              `event: response.output_text.delta\ndata: ${JSON.stringify({
-                type: "response.output_text.delta",
-                sequence_number: 1,
-                output_index: 0,
-                delta: "late-semantic-output",
-              })}\n\n`,
-            ));
-          },
-          cancel() { cancelled = true; },
+    let response;
+    const { outcome, output, abort } = await runProxyAttempt({
+      now: () => clock,
+      upstream: async () => {
+        response = sseResponse([{
+          type: "response.output_text.delta",
+          sequence_number: 1,
+          output_index: 0,
+          delta: "late-semantic-output",
+        }], {
+          defer: true,
+          close: false,
+          beforeBody: () => { clock = 5001; },
+          onCancel: () => { cancelled = true; },
         });
-        return new Response(bodyStream, { status: 200, headers: { "content-type": "text/event-stream" } });
-      }, {
-        abort,
-        signal: abort.signal,
-        streamIdleTimeoutMs: 5000,
-        now: () => clock,
-      });
-      const output = Buffer.concat(chunks).toString("utf8");
-      assert.deepEqual(outcome, { successful: false, compacted: false });
-      assert.equal(abort.reason, "stream_idle_timeout");
-      assert.equal(cancelled, true);
-      assert.equal(bodyStream.locked, false);
-      assert.match(output, /stream_idle_timeout/);
-      assert.doesNotMatch(output, /late-semantic-output/);
-    } finally {
-      abort.cleanup();
-    }
+        return response;
+      },
+    });
+    assert.deepEqual(outcome, { successful: false, compacted: false });
+    assert.equal(abort.reason, "stream_idle_timeout");
+    assert.equal(cancelled, true);
+    assert.equal(response.body.locked, false);
+    assert.match(output, /stream_idle_timeout/);
+    assert.doesNotMatch(output, /late-semantic-output/);
   }
 
   // 2. Late first terminal frame (response.completed) arriving after preludeDeadline must abort, not return successful.
   {
     let clock = 0;
     let cancelled = false;
-    const chunks = [];
-    const req = new EventEmitter();
-    const res = makeMockRes(chunks);
-    const abort = createRequestAbort(req, res);
-    const ctx = prepareResponsesRequest(encryptedBody(), { copilotBoundary: false });
-    ctx.surface = "responses";
-    let bodyStream;
-    try {
-      const outcome = await proxyCopilotResponses(ctx, req, res, async () => {
-        bodyStream = new ReadableStream({
-          async start(controller) {
-            await new Promise((resolve) => setImmediate(resolve));
-            clock = 5001;
-            controller.enqueue(encoder.encode(`event: response.completed\ndata: ${JSON.stringify(completedEvent())}\n\n`));
-          },
-          cancel() { cancelled = true; },
+    let response;
+    const { outcome, output, abort } = await runProxyAttempt({
+      now: () => clock,
+      upstream: async () => {
+        response = sseResponse([completedEvent()], {
+          defer: true,
+          close: false,
+          beforeBody: () => { clock = 5001; },
+          onCancel: () => { cancelled = true; },
         });
-        return new Response(bodyStream, { status: 200, headers: { "content-type": "text/event-stream" } });
-      }, {
-        abort,
-        signal: abort.signal,
-        streamIdleTimeoutMs: 5000,
-        now: () => clock,
-      });
-      const output = Buffer.concat(chunks).toString("utf8");
-      assert.deepEqual(outcome, { successful: false, compacted: false });
-      assert.equal(abort.reason, "stream_idle_timeout");
-      assert.equal(cancelled, true);
-      assert.equal(bodyStream.locked, false);
-      assert.match(output, /stream_idle_timeout/);
-      assert.doesNotMatch(output, /response\.completed/);
-    } finally {
-      abort.cleanup();
-    }
+        return response;
+      },
+    });
+    assert.deepEqual(outcome, { successful: false, compacted: false });
+    assert.equal(abort.reason, "stream_idle_timeout");
+    assert.equal(cancelled, true);
+    assert.equal(response.body.locked, false);
+    assert.match(output, /stream_idle_timeout/);
+    assert.doesNotMatch(output, /response\.completed/);
   }
 
   // 3. Buffered terminal frame flushed on EOF (done: true) after preludeDeadline must abort before transformer.finish().
   {
     let clock = 0;
-    const chunks = [];
-    const req = new EventEmitter();
-    const res = makeMockRes(chunks);
-    const abort = createRequestAbort(req, res);
-    const ctx = prepareResponsesRequest(encryptedBody(), { copilotBoundary: false });
-    ctx.surface = "responses";
-    try {
-      const outcome = await proxyCopilotResponses(ctx, req, res, async () => new Response(new ReadableStream({
+    const { outcome, output, abort } = await runProxyAttempt({
+      now: () => clock,
+      upstream: async () => sseResponse(new ReadableStream({
         async start(controller) {
           await new Promise((resolve) => setImmediate(resolve));
           clock = 4000;
@@ -1183,31 +1049,17 @@ test("proxyCopilotResponses rejects late first semantic output, late terminal fr
           clock = 5001;
           controller.close();
         },
-      }), { status: 200, headers: { "content-type": "text/event-stream" } }), {
-        abort,
-        signal: abort.signal,
-        streamIdleTimeoutMs: 5000,
-        now: () => clock,
-      });
-      const output = Buffer.concat(chunks).toString("utf8");
-      assert.deepEqual(outcome, { successful: false, compacted: false });
-      assert.equal(abort.reason, "stream_idle_timeout");
-      assert.match(output, /stream_idle_timeout/);
-      assert.doesNotMatch(output, /response\.completed/);
-    } finally {
-      abort.cleanup();
-    }
+      })),
+    });
+    assert.deepEqual(outcome, { successful: false, compacted: false });
+    assert.equal(abort.reason, "stream_idle_timeout");
+    assert.match(output, /stream_idle_timeout/);
+    assert.doesNotMatch(output, /response\.completed/);
   }
 
   // 4. Multi-slice chunk (> 64 KiB) whose clock crosses preludeDeadline between slice 1 and slice 2 must abort before slice 2.
   {
     let nowCalls = 0;
-    const chunks = [];
-    const req = new EventEmitter();
-    const res = makeMockRes(chunks);
-    const abort = createRequestAbort(req, res);
-    const ctx = prepareResponsesRequest(encryptedBody(), { copilotBoundary: false });
-    ctx.surface = "responses";
     // Build a > 64 KiB chunk: first 64 KiB is SSE comment padding, second slice holds semantic output + terminal event.
     const commentPad = `:${"p".repeat(65 * 1024)}\n\n`;
     const lateTail =
@@ -1218,59 +1070,26 @@ test("proxyCopilotResponses rejects late first semantic output, late terminal fr
         delta: "late-second-slice",
       })}\n\n` +
       `event: response.completed\ndata: ${JSON.stringify(completedEvent())}\n\n`;
-    try {
-      const outcome = await proxyCopilotResponses(ctx, req, res, async () => new Response(new ReadableStream({
-        async start(controller) {
-          await new Promise((resolve) => setImmediate(resolve));
-          controller.enqueue(encoder.encode(commentPad + lateTail));
-          controller.close();
-        },
-      }), { status: 200, headers: { "content-type": "text/event-stream" } }), {
-        abort,
-        signal: abort.signal,
-        streamIdleTimeoutMs: 5000,
-        // Calls: 1 = preludeDeadline init (0), 2 = pre-chunk (4900), 3 = slice 1 pre-push (4900),
-        // 4 = slice 1 post-push (4900), 5+ = slice 2 pre-push (5001 >= 5000).
-        now: () => {
-          nowCalls += 1;
-          if (nowCalls === 1) return 0;
-          if (nowCalls <= 4) return 4900;
-          return 5001;
-        },
-      });
-      const output = Buffer.concat(chunks).toString("utf8");
-      assert.deepEqual(outcome, { successful: false, compacted: false });
-      assert.equal(abort.reason, "stream_idle_timeout");
-      assert.match(output, /stream_idle_timeout/);
-      assert.doesNotMatch(output, /late-second-slice/);
-      assert.doesNotMatch(output, /response\.completed/);
-    } finally {
-      abort.cleanup();
-    }
+    const { outcome, output, abort } = await runProxyAttempt({
+      upstream: async () => sseResponse([commentPad + lateTail], { defer: true }),
+      // Calls: 1 = preludeDeadline init (0), 2 = pre-chunk (4900), 3 = slice 1 pre-push (4900),
+      // 4 = slice 1 post-push (4900), 5+ = slice 2 pre-push (5001 >= 5000).
+      now: () => {
+        nowCalls += 1;
+        if (nowCalls === 1) return 0;
+        if (nowCalls <= 4) return 4900;
+        return 5001;
+      },
+    });
+    assert.deepEqual(outcome, { successful: false, compacted: false });
+    assert.equal(abort.reason, "stream_idle_timeout");
+    assert.match(output, /stream_idle_timeout/);
+    assert.doesNotMatch(output, /late-second-slice/);
+    assert.doesNotMatch(output, /response\.completed/);
   }
 });
 
 test("CCUI panel finishes as interrupted when response.completed is parsed but never delivered, and complete/live only when delivered", async () => {
-  const encoder = new TextEncoder();
-  const makeMockRes = (chunks, { failWrite = false } = {}) => Object.assign(new EventEmitter(), {
-    destroyed: false,
-    writableEnded: false,
-    headersSent: false,
-    writeHead() { this.headersSent = true; return this; },
-    write(chunk) {
-      if (failWrite) {
-        this.destroyed = true;
-        queueMicrotask(() => this.emit("close"));
-        return false;
-      }
-      chunks.push(Buffer.from(chunk));
-      return true;
-    },
-    end(chunk) {
-      if (chunk !== undefined && !failWrite) chunks.push(Buffer.from(chunk));
-      this.writableEnded = true;
-    },
-  });
   const makeCcuiRecorder = () => {
     const finishes = [];
     return {
@@ -1286,111 +1105,55 @@ test("CCUI panel finishes as interrupted when response.completed is parsed but n
   // client receives response.failed (stream_idle_timeout) and CCUI must finish as "interrupted", not "complete".
   {
     let nowCalls = 0;
-    const chunks = [];
-    const req = new EventEmitter();
-    const res = makeMockRes(chunks);
-    const abort = createRequestAbort(req, res);
     const ccui = makeCcuiRecorder();
-    const ctx = prepareResponsesRequest(encryptedBody(), { copilotBoundary: false });
-    ctx.surface = "responses";
-    const completedSse = `event: response.completed\ndata: ${JSON.stringify(completedEvent())}\n\n`;
-    try {
-      const outcome = await proxyCopilotResponses(ctx, req, res, async () => new Response(new ReadableStream({
-        async start(controller) {
-          await new Promise((resolve) => setImmediate(resolve));
-          controller.enqueue(encoder.encode(completedSse));
-          controller.close();
-        },
-      }), { status: 200, headers: { "content-type": "text/event-stream" } }), {
-        abort,
-        signal: abort.signal,
-        streamIdleTimeoutMs: 5000,
-        ccuiProjection: ccui.projection,
-        // Calls: 1 = preludeDeadline init (0), 2 = pre-chunk (4900), 3 = pre-push (4900), 4+ = post-push (5001 >= 5000).
-        now: () => {
-          nowCalls += 1;
-          return nowCalls === 1 ? 0 : nowCalls <= 3 ? 4900 : 5001;
-        },
-      });
-      const output = Buffer.concat(chunks).toString("utf8");
-      assert.deepEqual(outcome, { successful: false, compacted: false });
-      assert.equal(abort.reason, "stream_idle_timeout");
-      assert.match(output, /event: response\.failed/);
-      assert.match(output, /stream_idle_timeout/);
-      assert.doesNotMatch(output, /event: response\.completed/);
-      assert.deepEqual(ccui.finishes, [{ status: "interrupted", continuation: null }]);
-    } finally {
-      abort.cleanup();
-    }
+    const { outcome, output, abort } = await runProxyAttempt({
+      ccuiProjection: ccui.projection,
+      upstream: async () => sseResponse([completedEvent()], { defer: true }),
+      // Calls: 1 = preludeDeadline init (0), 2 = pre-chunk (4900), 3 = pre-push (4900), 4+ = post-push (5001 >= 5000).
+      now: () => {
+        nowCalls += 1;
+        return nowCalls === 1 ? 0 : nowCalls <= 3 ? 4900 : 5001;
+      },
+    });
+    assert.deepEqual(outcome, { successful: false, compacted: false });
+    assert.equal(abort.reason, "stream_idle_timeout");
+    assert.match(output, /event: response\.failed/);
+    assert.match(output, /stream_idle_timeout/);
+    assert.doesNotMatch(output, /event: response\.completed/);
+    assert.deepEqual(ccui.finishes, [{ status: "interrupted", continuation: null }]);
   }
 
   // 2. response.completed parsed in transformer.finish() on EOF (no trailing blank line), then preludeDeadline expires before forwardFrame.
   {
     let nowCalls = 0;
-    const chunks = [];
-    const req = new EventEmitter();
-    const res = makeMockRes(chunks);
-    const abort = createRequestAbort(req, res);
     const ccui = makeCcuiRecorder();
-    const ctx = prepareResponsesRequest(encryptedBody(), { copilotBoundary: false });
-    ctx.surface = "responses";
-    const eofCompletedSse = `event: response.completed\ndata: ${JSON.stringify(completedEvent())}`;
-    try {
-      const outcome = await proxyCopilotResponses(ctx, req, res, async () => new Response(new ReadableStream({
-        async start(controller) {
-          await new Promise((resolve) => setImmediate(resolve));
-          controller.enqueue(encoder.encode(eofCompletedSse));
-          controller.close();
-        },
-      }), { status: 200, headers: { "content-type": "text/event-stream" } }), {
-        abort,
-        signal: abort.signal,
-        streamIdleTimeoutMs: 5000,
-        ccuiProjection: ccui.projection,
-        // Calls: 1 = init (0), 2..5 = first chunk + updatePreludeTimeout (4900), 6 = EOF pre-finish (4900), 7+ = EOF post-finish (5001).
-        now: () => {
-          nowCalls += 1;
-          return nowCalls === 1 ? 0 : nowCalls <= 6 ? 4900 : 5001;
-        },
-      });
-      const output = Buffer.concat(chunks).toString("utf8");
-      assert.deepEqual(outcome, { successful: false, compacted: false });
-      assert.equal(abort.reason, "stream_idle_timeout");
-      assert.match(output, /event: response\.failed/);
-      assert.doesNotMatch(output, /event: response\.completed/);
-      assert.deepEqual(ccui.finishes, [{ status: "interrupted", continuation: null }]);
-    } finally {
-      abort.cleanup();
-    }
+    const { outcome, output, abort } = await runProxyAttempt({
+      ccuiProjection: ccui.projection,
+      upstream: async () => sseResponse([`event: response.completed\ndata: ${JSON.stringify(completedEvent())}`], { defer: true }),
+      // Calls: 1 = init (0), 2..5 = first chunk + updatePreludeTimeout (4900), 6 = EOF pre-finish (4900), 7+ = EOF post-finish (5001).
+      now: () => {
+        nowCalls += 1;
+        return nowCalls === 1 ? 0 : nowCalls <= 6 ? 4900 : 5001;
+      },
+    });
+    assert.deepEqual(outcome, { successful: false, compacted: false });
+    assert.equal(abort.reason, "stream_idle_timeout");
+    assert.match(output, /event: response\.failed/);
+    assert.doesNotMatch(output, /event: response\.completed/);
+    assert.deepEqual(ccui.finishes, [{ status: "interrupted", continuation: null }]);
   }
 
   // 3. response.completed parsed but client write fails before delivery -> CCUI must finish as "interrupted".
   {
-    const chunks = [];
-    const req = new EventEmitter();
-    const res = makeMockRes(chunks, { failWrite: true });
-    const abort = createRequestAbort(req, res);
     const ccui = makeCcuiRecorder();
-    const ctx = prepareResponsesRequest({ model: "gpt-5.6-sol", stream: true, input: "hello" }, { copilotBoundary: false });
-    ctx.surface = "responses";
-    const completedSse = `event: response.completed\ndata: ${JSON.stringify(completedEvent())}\n\n`;
-    try {
-      const outcome = await proxyCopilotResponses(ctx, req, res, async () => new Response(new ReadableStream({
-        start(controller) {
-          controller.enqueue(encoder.encode(completedSse));
-          controller.close();
-        },
-      }), { status: 200, headers: { "content-type": "text/event-stream" } }), {
-        abort,
-        signal: abort.signal,
-        streamIdleTimeoutMs: 5000,
-        ccuiProjection: ccui.projection,
-      });
-      assert.deepEqual(outcome, { successful: false, compacted: false });
-      assert.deepEqual(ccui.finishes, [{ status: "interrupted", continuation: null }]);
-    } finally {
-      abort.cleanup();
-    }
+    const { outcome } = await runProxyAttempt({
+      body: { model: "gpt-5.6-sol", stream: true, input: "hello" },
+      resOptions: { failWrite: true },
+      ccuiProjection: ccui.projection,
+      upstream: async () => sseResponse([completedEvent()]),
+    });
+    assert.deepEqual(outcome, { successful: false, compacted: false });
+    assert.deepEqual(ccui.finishes, [{ status: "interrupted", continuation: null }]);
   }
 
   // 4. Normally delivered response.completed (both plain and client tool-call continuation) still finishes CCUI as "complete" / "live".
@@ -1415,39 +1178,20 @@ test("CCUI panel finishes as interrupted when response.completed is parsed but n
       expectContinuation: true,
     },
   ]) {
-    const chunks = [];
-    const req = new EventEmitter();
-    const res = makeMockRes(chunks);
-    const abort = createRequestAbort(req, res);
     const ccui = makeCcuiRecorder();
-    const ctx = prepareResponsesRequest(encryptedBody(), { copilotBoundary: false });
-    ctx.surface = "responses";
-    const completedSse = `event: response.completed\ndata: ${JSON.stringify(variant.event)}\n\n`;
-    try {
-      const outcome = await proxyCopilotResponses(ctx, req, res, async () => new Response(new ReadableStream({
-        start(controller) {
-          controller.enqueue(encoder.encode(completedSse));
-          controller.close();
-        },
-      }), { status: 200, headers: { "content-type": "text/event-stream" } }), {
-        abort,
-        signal: abort.signal,
-        streamIdleTimeoutMs: 5000,
-        ccuiProjection: ccui.projection,
-      });
-      const output = Buffer.concat(chunks).toString("utf8");
-      assert.deepEqual(outcome, { successful: true, compacted: false }, variant.name);
-      assert.match(output, /event: response\.completed/, variant.name);
-      assert.equal(ccui.finishes.length, 1, variant.name);
-      assert.equal(ccui.finishes[0].status, variant.expectedStatus, variant.name);
-      if (variant.expectContinuation) {
-        assert.equal(ccui.finishes[0].continuation?.responseId, "resp_tool_live", variant.name);
-        assert.deepEqual([...ccui.finishes[0].continuation.pendingCallIds], ["call_ccui_1"], variant.name);
-      } else {
-        assert.equal(ccui.finishes[0].continuation, null, variant.name);
-      }
-    } finally {
-      abort.cleanup();
+    const { outcome, output } = await runProxyAttempt({
+      ccuiProjection: ccui.projection,
+      upstream: async () => sseResponse([variant.event]),
+    });
+    assert.deepEqual(outcome, { successful: true, compacted: false }, variant.name);
+    assert.match(output, /event: response\.completed/, variant.name);
+    assert.equal(ccui.finishes.length, 1, variant.name);
+    assert.equal(ccui.finishes[0].status, variant.expectedStatus, variant.name);
+    if (variant.expectContinuation) {
+      assert.equal(ccui.finishes[0].continuation?.responseId, "resp_tool_live", variant.name);
+      assert.deepEqual([...ccui.finishes[0].continuation.pendingCallIds], ["call_ccui_1"], variant.name);
+    } else {
+      assert.equal(ccui.finishes[0].continuation, null, variant.name);
     }
   }
 });
@@ -1522,16 +1266,7 @@ test("non-delta output_text/refusal/content_part/output_item done events commit 
   assert.equal(responsesTimingSource({ type: "response.content_part.done", part: { type: "refusal", refusal: "" } }), null);
   assert.equal(responsesTimingSource({ type: "response.output_item.done", item: { type: "message", role: "assistant", content: [{ type: "refusal", refusal: "" }] } }), null);
 
-  const sseStream = events => new Response(new ReadableStream({
-    async start(controller) {
-      await new Promise(resolve => setImmediate(resolve));
-      const encoder = new TextEncoder();
-      for (const event of events) {
-        controller.enqueue(encoder.encode(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`));
-      }
-      controller.close();
-    },
-  }), { headers: { "content-type": "text/event-stream" } });
+  const sseStream = events => sseResponse(events, { defer: true });
 
   const created = {
     type: "response.created",

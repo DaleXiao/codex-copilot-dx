@@ -3,8 +3,6 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { EventEmitter } from "node:events";
-import { Readable } from "node:stream";
 import sharp from "sharp";
 import {
   computeAntigravityReasoningOverhead,
@@ -16,6 +14,7 @@ import { createAntigravityHandler } from "../src/antigravity-handler.mjs";
 import { withChatStreamUsage } from "../src/stream-contract.mjs";
 import { createAntigravityContinuationStore } from "../src/antigravity-continuation-store.mjs";
 import { antigravityCopilotModels } from "../src/antigravity-models.mjs";
+import { createMockResponse, jsonRequest, sseResponse } from "../test-support/adapter.mjs";
 
 const catalog = {
   data: [
@@ -30,10 +29,10 @@ const catalog = {
   ],
 };
 const alias = antigravityCopilotModels(catalog)[2].id;
-const sse = (content = "ok") => new Response(
-  "data: " + JSON.stringify({ choices: [{ delta: { content }, finish_reason: "stop" }] }) + "\n\ndata: [DONE]\n\n",
-  { headers: { "content-type": "text/event-stream" } },
-);
+const sse = (content = "ok") => sseResponse([
+  { choices: [{ delta: { content }, finish_reason: "stop" }] },
+  "data: [DONE]\n\n",
+]);
 
 async function makeLargePngBase64(width = 640, height = 480, seed = 1) {
   const raw = Buffer.allocUnsafe(width * height * 3);
@@ -58,51 +57,19 @@ function fakeImageDataUrl(tag, payloadLength = 200) {
 }
 
 function invoke(handler, value, { url = "/antigravity/v1internal:streamGenerateContent?alt=sse", headers = {}, gateway } = {}) {
-  const req = Readable.from([Buffer.from(JSON.stringify(value))]);
-  req.method = "POST";
-  req.url = url;
-  req.headers = {
+  const req = jsonRequest(Buffer.from(JSON.stringify(value)), undefined, {
     host: "127.0.0.1:2026",
     "content-type": "application/json",
     authorization: "Bearer GOOGLE_FIXTURE",
     ...headers,
-  };
-  req.socket = { remoteAddress: "127.0.0.1" };
-  const res = new EventEmitter();
-  const chunks = [];
-  Object.assign(res, {
-    destroyed: false,
-    writableEnded: false,
-    headersSent: false,
-    statusCode: 200,
-    headers: {},
-    writeHead(status, responseHeaders) {
-      this.statusCode = status;
-      this.headers = responseHeaders;
-      this.headersSent = true;
-      return this;
-    },
-    flushHeaders() {
-      this.emit("headers-flushed");
-    },
-    write(chunk) {
-      chunks.push(Buffer.from(chunk));
-      return true;
-    },
-    end(chunk) {
-      if (chunk) this.write(chunk);
-      this.writableEnded = true;
-      this.writableFinished = true;
-      this.emit("finish");
-    },
-    destroy() {
-      this.destroyed = true;
-      this.emit("close");
-    },
   });
+  req.method = "POST";
+  req.url = url;
+  req.socket = { remoteAddress: "127.0.0.1" };
+  const res = createMockResponse({ onFlushHeaders: (r) => r.emit("headers-flushed") });
   const done = handler(req, res, gateway).then(() => ({
     status: res.statusCode,
-    text: Buffer.concat(chunks).toString("utf8"),
+    text: res.text(),
     res,
   }));
   return { done, req, res };

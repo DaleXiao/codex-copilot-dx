@@ -16,16 +16,11 @@ import { prepareResponsesRequest, rememberResponseHistory } from "../src/respons
 import { createResponsesImagePressureController } from "../src/responses-image-pressure.mjs";
 import { RUNTIME_DEFAULTS } from "../src/runtime-config.mjs";
 import { createResponseFailureDiagnostics } from "../src/response-failures.mjs";
-import { invokeAdapterRequest, invokeAdapter } from "../test-support/adapter.mjs";
+import { invokeAdapter, invokeAdapterRequest, invokeHandler, sseResponse } from "../test-support/adapter.mjs";
 import { createAdapterHandler } from "../src/adapter.mjs";
 
 function responsesSse(...events) {
-  return new Response(events.map((event) => (
-    `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`
-  )).join(""), {
-    status: 200,
-    headers: { "Content-Type": "text/event-stream", "X-Request-Id": "upstream-stream-request" },
-  });
+  return sseResponse(events, { headers: { "X-Request-Id": "upstream-stream-request" } });
 }
 
 test("the WebUI request snapshot retains the actual Copilot MAI model on completion", async () => {
@@ -35,12 +30,13 @@ test("the WebUI request snapshot retains the actual Copilot MAI model on complet
     getCachedModelEndpointsFn: () => ["/responses"],
     responsesFn: async () => Response.json({ id: "resp_mai_display", model, status: "completed", output: [] }),
   });
-  const invoke = async (method, url, body) => {
-    const request = Readable.from(body ? [Buffer.from(JSON.stringify(body))] : []);
-    Object.assign(request, { method, url, headers: { host: "127.0.0.1:2026", "content-type": "application/json" },
-      socket: { remoteAddress: "127.0.0.1" } });
-    return invokeAdapterRequest({}, request, handler);
-  };
+  const invoke = (method, url, body) => invokeHandler(handler, {
+    method,
+    url,
+    body,
+    headers: { host: "127.0.0.1:2026", "content-type": "application/json" },
+    waitForFinish: true,
+  });
   try {
     assert.equal((await invoke("POST", "/v1/responses", { model, input: "Synthetic request" })).status, 200);
     const result = await invoke("GET", "/_ccdx/status");
@@ -175,13 +171,6 @@ function encryptedFailure(responseId = "resp_failed") {
       },
     },
   };
-}
-
-function jsonRequest(body, contentEncoding, headers = {}) {
-  const req = Readable.from([body]);
-  req.headers = { ...headers };
-  if (contentEncoding) req.headers["content-encoding"] = contentEncoding;
-  return req;
 }
 
 test("HTTP 200 response.failed retries an exact encrypted continuation before downstream output", async () => {
@@ -1012,21 +1001,17 @@ test("Codex /v1/responses and /v1/responses/compact hot-reload codex_raw_body_li
   });
   t.after(() => handler.cleanup?.());
 
-  const postCompressed = (url, buffer, advertisedLength) => {
-    const request = Readable.from([buffer]);
-    Object.assign(request, {
-      method: "POST",
-      url,
-      headers: {
-        host: "127.0.0.1:2026",
-        "content-type": "application/json",
-        "content-encoding": "gzip",
-        "content-length": String(advertisedLength),
-      },
-      socket: { remoteAddress: "127.0.0.1" },
-    });
-    return invokeAdapterRequest({}, request, handler);
-  };
+  const postCompressed = (url, buffer, advertisedLength, targetHandler = handler) => invokeHandler(targetHandler, {
+    url,
+    rawBody: buffer,
+    contentEncoding: "gzip",
+    headers: {
+      host: "127.0.0.1:2026",
+      "content-type": "application/json",
+      "content-length": String(advertisedLength),
+    },
+    waitForFinish: true,
+  });
 
   // Default 64 MiB rejects a 65 MiB compressed Codex request on both /v1/responses and /v1/responses/compact.
   const deniedDefault = await postCompressed("/v1/responses", gzippedResponses, 65 * MIB);
@@ -1054,19 +1039,7 @@ test("Codex /v1/responses and /v1/responses/compact hot-reload codex_raw_body_li
     responsesFn: async () => Response.json({ id: "resp_codex_raw_env", model: "gpt-6.2-sol", status: "completed", output: [] }),
   });
   t.after(() => envHandler.cleanup?.());
-  const envRequest = Readable.from([gzippedResponses]);
-  Object.assign(envRequest, {
-    method: "POST",
-    url: "/v1/responses",
-    headers: {
-      host: "127.0.0.1:2026",
-      "content-type": "application/json",
-      "content-encoding": "gzip",
-      "content-length": String(100 * MIB),
-    },
-    socket: { remoteAddress: "127.0.0.1" },
-  });
-  const deniedByEnv = await invokeAdapterRequest({}, envRequest, envHandler);
+  const deniedByEnv = await postCompressed("/v1/responses", gzippedResponses, 100 * MIB, envHandler);
   assert.equal(deniedByEnv.status, 413);
   assert.equal(JSON.parse(deniedByEnv.text).error, `Raw request body exceeds ${96 * MIB} bytes`);
 });

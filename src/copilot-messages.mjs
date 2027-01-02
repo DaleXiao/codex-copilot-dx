@@ -3,6 +3,7 @@ import { httpError, readBoundedResponseText } from "./http-transport.mjs";
 import { observeSourceStreamFailure } from "./source-admission.mjs";
 import { cancelSourceResponse, holdSourceResponse, notifyUpstreamErrorHeaders, settleSourceResponse, sourceResponseAccepted, sourceResponseFailed } from "./source-response.mjs";
 import { webSseData } from "./stream.mjs";
+import { createChatToolCallSlotResolver } from "./stream-contract.mjs";
 import { markUpstreamHeaders } from "./stream-performance.mjs";
 import { isZeroTotalChatUsage } from "./usage-normalization.mjs";
 import {
@@ -211,6 +212,12 @@ function toolBlock(call, serialized = call.function?.arguments) {
 async function* messageEvents(upstream, model, { signal } = {}) {
   let started = false, textIndex = null, nextIndex = 0, finish, usage, complete = false, accepted = false, failedEvent = null;
   const calls = new Map(), encoder = new TextEncoder();
+  const resolveToolCallSlot = createChatToolCallSlotResolver({
+    maxSlots: 128,
+    maxRawIndex: 127,
+    onInvalidIndex: invalidReply,
+    onSlotLimit: invalidReply,
+  });
   const event = (type, fields = {}) => encoder.encode(`event: ${type}\ndata: ${JSON.stringify({ type, ...fields })}\n\n`);
   try {
     for await (const data of webSseData(upstream)) {
@@ -238,13 +245,14 @@ async function* messageEvents(upstream, model, { signal } = {}) {
         yield event("content_block_delta", { index: textIndex, delta: { type: "text_delta", text: delta.content } });
       }
       for (const fragment of delta?.tool_calls || []) {
-        if (!Number.isSafeInteger(fragment.index) || fragment.index < 0 || fragment.index >= 128) throw invalidReply();
-        const call = calls.get(fragment.index) || { function: { arguments: "" } };
+        if (fragment?.id != null && typeof fragment.id !== "string") throw invalidReply();
+        const slot = resolveToolCallSlot(fragment);
+        const call = calls.get(slot) || { function: { arguments: "" } };
         if (fragment.id) call.id = fragment.id;
         if (fragment.function?.name) call.function.name = fragment.function.name;
         call.function.arguments += fragment.function?.arguments || "";
         if (call.function.arguments.length > 1024 * 1024) throw invalidReply();
-        calls.set(fragment.index, call);
+        calls.set(slot, call);
       }
       finish = choice.finish_reason || finish;
     }
@@ -348,6 +356,12 @@ export async function copilotMessages(client, body, options = {}, protocol = "ch
         }),
         { upstreamStatus: upstream.status, origin: "upstream_response" },
       );
+    }
+    if (body.max_tokens === 1 && Array.isArray(value.choices) && value.choices.length === 0) {
+      accepted = true;
+      sourceResponseAccepted(upstream);
+      return Response.json({ ...messageHead(body.model, value.id), usage: usageFor(value.usage), stop_reason: "max_tokens", content: [] },
+        { headers: bridgeResponseHeaders(upstream.headers, "application/json") });
     }
     const choice = value.choices?.[0], message = choice?.message, reason = stopReason(choice?.finish_reason);
     if (!message || !reason) {

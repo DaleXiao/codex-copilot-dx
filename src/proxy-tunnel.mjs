@@ -91,7 +91,7 @@ async function connectProxy(target, route, timeoutMs, pending, signal) {
   const proxyHost = proxy.hostname.replace(/^\[|\]$/g, "");
   const socket = proxy.protocol === "https:"
     ? tls.connect({ host: proxyHost, port: Number(proxy.port || 443), servername: net.isIP(proxyHost) ? undefined : proxyHost, rejectUnauthorized: true })
-    : net.connect({ host: proxyHost, port: Number(proxy.port || (proxy.protocol.startsWith("socks") ? 1080 : 80)) });
+    : net.connect({ host: proxyHost, port: Number(proxy.port || (proxy.protocol.startsWith("socks") ? 1080 : 80)), noDelay: true });
   let socketError = null;
   const recordError = (error) => { socketError = error; };
   socket.on("error", recordError);
@@ -133,6 +133,7 @@ async function connectProxy(target, route, timeoutMs, pending, signal) {
       signal?.addEventListener("abort", aborted, { once: true });
     });
     if (signal?.aborted) throw abortError(signal.reason);
+    socket.setNoDelay?.(true);
     if (proxy.protocol.startsWith("socks5")) {
       const user = Buffer.from(decodeURIComponent(proxy.username)), password = Buffer.from(decodeURIComponent(proxy.password));
       if (user.length > 255 || password.length > 255) throw new Error("SOCKS5 proxy credentials are too long");
@@ -184,7 +185,7 @@ async function connectProxy(target, route, timeoutMs, pending, signal) {
 export function createProxyAgent(plan, { timeoutMs = 30_000, freeSocketTimeoutMs = 60_000, targetAddress } = {}) {
   const pending = new Set();
   let closed = false;
-  const agent = new https.Agent({ keepAlive: true, maxSockets: 32, maxFreeSockets: 4 });
+  const agent = new https.Agent({ keepAlive: true, maxSockets: 32, maxFreeSockets: 8 });
   const keepSocketAlive = agent.keepSocketAlive, reuseSocket = agent.reuseSocket;
   const idleListeners = new WeakMap();
   const clearIdleListeners = (socket) => {
@@ -276,7 +277,11 @@ export function createProxyAgent(plan, { timeoutMs = 30_000, freeSocketTimeoutMs
     if (signal?.aborted) { queueMicrotask(() => finish(abortError(signal.reason))); return undefined; }
     const host = connectOptions.hostname || connectOptions.host;
     const target = new URL(`https://${net.isIP(host) === 6 ? `[${host}]` : host}:${connectOptions.port || 443}`), route = networkProxyFor(target, plan);
-    if (!route) return direct(connectOptions, callback);
+    if (!route) {
+      const socket = direct({ ...connectOptions, noDelay: true }, callback);
+      socket?.setNoDelay?.(true);
+      return socket;
+    }
     const deadline = Date.now() + timeoutMs;
     const tunnelTarget = targetAddress ? new URL(`https://${net.isIP(targetAddress) === 6 ? `[${targetAddress}]` : targetAddress}:${connectOptions.port || 443}`) : target;
     void connectProxy(tunnelTarget, route, timeoutMs, pending, signal).then(socket => {
@@ -331,6 +336,7 @@ export function createProxyAgent(plan, { timeoutMs = 30_000, freeSocketTimeoutMs
           finish(reason);
           return;
         }
+        secure.setNoDelay?.(true);
         finish(null, secure);
       };
       secure.once("error", fail);

@@ -113,6 +113,13 @@ async function readRequestBuffer(req, maxBytes, signal, growUpload) {
   return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks, total);
 }
 
+const MAX_PREALLOCATED_IDENTITY_BYTES = 64 * 1024 * 1024;
+
+function decodeIdentityBuffer(buffer, end = buffer.length) {
+  const start = end >= 3 && buffer[0] === 0xef && buffer[1] === 0xbb && buffer[2] === 0xbf ? 3 : 0;
+  return buffer.toString("utf8", start, end);
+}
+
 async function readIdentityText(req, maxBodyBytes, maxDecodedBodyBytes, signal, admission) {
   const contentLength = requestContentLength(req);
   if (Number.isFinite(contentLength) && contentLength > maxBodyBytes) {
@@ -122,16 +129,17 @@ async function readIdentityText(req, maxBodyBytes, maxDecodedBodyBytes, signal, 
     throw payloadTooLarge("Decoded", maxDecodedBodyBytes);
   }
 
-  // Larger preallocations raise peak RSS; keep the streaming path for those bodies.
+  // Avoid giant V8 ConsString flattening on JSON.parse by assembling raw bytes
+  // and decoding once into a flat UTF-8 string. Preallocate bounded known-length
+  // bodies directly; collect chunks for small, chunked, or oversized bodies.
   const preallocatedLength = Number.isFinite(contentLength)
     && contentLength >= 1024 * 1024
-    && contentLength <= 24 * 1024 * 1024
+    && contentLength <= MAX_PREALLOCATED_IDENTITY_BYTES
     ? contentLength
     : 0;
   let allocated = null;
   let overflow = null;
-  const decoder = preallocatedLength ? null : new TextDecoder();
-  let text = "";
+  const chunks = preallocatedLength ? null : [];
   let total = 0;
   const appendChunk = (chunk, chunkOffset) => {
     if (preallocatedLength) {
@@ -144,7 +152,7 @@ async function readIdentityText(req, maxBodyBytes, maxDecodedBodyBytes, signal, 
       }
       return;
     }
-    text += decoder.decode(chunk, { stream: true });
+    chunks.push(chunk);
   };
   await consumeRequestChunks(req, {
     signal,
@@ -161,9 +169,24 @@ async function readIdentityText(req, maxBodyBytes, maxDecodedBodyBytes, signal, 
   admission?.resize?.(total);
   if (preallocatedLength) {
     if (!allocated) return "";
-    return new TextDecoder().decode(overflow ? Buffer.concat(overflow, total) : allocated.subarray(0, total));
+    let buffer = overflow ? Buffer.concat(overflow, total) : allocated;
+    allocated = null;
+    overflow = null;
+    const text = decodeIdentityBuffer(buffer, total);
+    buffer = null;
+    return text;
   }
-  return text + decoder.decode();
+  if (chunks.length === 0) return "";
+  if (chunks.length === 1) {
+    const only = chunks[0];
+    chunks.length = 0;
+    return decodeIdentityBuffer(only, only.length);
+  }
+  let merged = Buffer.concat(chunks, total);
+  chunks.length = 0;
+  const text = decodeIdentityBuffer(merged, total);
+  merged = null;
+  return text;
 }
 
 export function inspectCompressedDecodedSizeHint(buffer, contentEncoding) {

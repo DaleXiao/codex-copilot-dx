@@ -29,7 +29,7 @@ import { prepareResponsesCompactionRequest } from "./responses-compaction.mjs";
 import { clearResponsesToolOutputPartsCache } from "./responses-content.mjs";
 import { adaptivePayloadTargetBytes } from "./responses-image-pressure.mjs";
 import { proxyCopilotResponses } from "./responses-proxy.mjs";
-import { ccuiResponseOutcome, extractCcuiRequestContinuation } from "./ccui/panels.mjs";
+import { ccuiResponseOutcome } from "./ccui/protocol.mjs";
 import { requestApplication } from "./request-application.mjs";
 import { withCodexVisualizeRule } from "./responses-visualize.mjs";
 import { resolveReasoningIncludedScope } from "./reasoning-included.mjs";
@@ -49,8 +49,7 @@ import { endStreamWithError } from "./stream-errors.mjs";
 import { createSseKeepalive } from "./sse-keepalive.mjs";
 import { safeUpstreamResponseHeaders } from "./upstream-headers.mjs";
 import { recordResponsesUsage } from "./usage-store.mjs";
-import { compactionScope, resolveGatewayCompactionItem, protectNativeCompactionResult, COMPACTION_USAGE_RECORDED } from "./context-compaction.mjs";
-import { compactionSummarizer } from "./context-compaction-wire.mjs";
+import { compactionScope, resolveGatewayCompactionItem, protectNativeCompactionResult, COMPACTION_USAGE_RECORDED } from "./context-compaction-seal.mjs";
 import { catalogCapabilities, compactionWindowLimits } from "./model-capabilities.mjs";
 import {
   markResponseErrorOrigin,
@@ -99,8 +98,9 @@ function adaptiveResponsesCompaction(options, state) {
     const result = await options.compaction.run({ body: value, protocol: "responses", scope: state.context.scope, key: state.context.key, source: state.provider.id, client: "codex",
       nativeKind: state.kind, ...compactionWindowLimits(limits), outputAllowance: value.max_output_tokens || 0,
       native: !carriesResponses && (state.kind === "inline" || state.provider.configuredModels === true) ? undefined : state.native, options: callOptions,
-      summarize(text, summaryOptions) {
+      async summarize(text, summaryOptions) {
         if (!summarize) {
+          const { compactionSummarizer } = await import("./context-compaction-wire.mjs");
           const route = state.provider.route({ model: value.model, input: [], reasoning: value.reasoning }, { requestedModel: value.model, upstreamModel: value.model, forceResponses: state.forceResponses,
             surface: "responses", getCachedModelEndpoints: state.getCachedModelEndpoints });
           const chat = route.protocol === "openai-chat-completions", template = chat ? { model: value.model, max_completion_tokens: value.max_output_tokens, reasoning_effort: value.reasoning?.effort, service_tier: value.service_tier } : value;
@@ -827,33 +827,45 @@ export function createResponsesHandler(options) {
         primaryFn: useVisualize ? (body, requestOptions) => upstreamResponses(withCodexVisualizeRule(body, { ccuiEnabled: Boolean(options.codexCcuiEnabled?.()) }), requestOptions) : upstreamResponses,
         wrapChat: true,
       });
-      const resolvedCcuiProtocol = routePlan.protocol === "openai-chat-completions" ? "chat" : "responses";
       const ccuiContext = currentRequestContext();
-      const ccuiSourceScope = JSON.stringify([
-        ccuiContext?.verifiedApplication || "",
-        active.provider?.id || "unknown",
-        (typeof routePlan?.profile === "string" && routePlan.profile)
-          || (typeof active.provider?.profileId === "function" && active.provider.profileId(resolvedCcuiProtocol))
-          || "",
-        ccuiContext?.historyNamespace || "",
-      ]);
-      const requestContinuation = extractCcuiRequestContinuation({
-        sourceScope: ccuiSourceScope,
-        sessionId: ccuiContinuationSession(req, prepared.body),
-        previousResponseId: prepared.historyParentId || prepared.body?.previous_response_id,
-        input: Array.isArray(prepared.body?.input)
-          && Number.isSafeInteger(prepared.currentInputStart) && prepared.currentInputStart > 0
-          ? prepared.body.input.slice(prepared.currentInputStart)
-          : prepared.body?.input,
-        assetInput: prepared.body?.input,
-      });
       const ccuiConversationEligible = !inlineCompacting && ccuiContext?.purpose === "conversation"
         && requestApplication(req.headers) === "codex_app"
         && (!prepared.body.text?.format || prepared.body.text.format.type === "text");
-      const ccuiProjection = ccuiConversationEligible
-        ? () => options.ccuiProjection?.(req, requestContinuation) : undefined;
-      const ccuiObserveResponse = ccuiConversationEligible
-        ? response => options.ccuiObserveResponse?.(req, requestContinuation, response) : undefined;
+      let ccuiProjection, ccuiObserveResponse;
+      if (ccuiConversationEligible && (options.prepareCcui || options.ccuiProjection || options.ccuiObserveResponse)) {
+        const preparedCcui = options.prepareCcui ? await options.prepareCcui(req) : null;
+        if (preparedCcui || !options.prepareCcui) {
+          const extractContinuation = preparedCcui?.extractContinuation
+            || (await import("./ccui/panels.mjs")).extractCcuiRequestContinuation;
+          assertPrepareActive();
+          const resolvedCcuiProtocol = routePlan.protocol === "openai-chat-completions" ? "chat" : "responses";
+          const ccuiSourceScope = JSON.stringify([
+            ccuiContext?.verifiedApplication || "",
+            active.provider?.id || "unknown",
+            (typeof routePlan?.profile === "string" && routePlan.profile)
+              || (typeof active.provider?.profileId === "function" && active.provider.profileId(resolvedCcuiProtocol))
+              || "",
+            ccuiContext?.historyNamespace || "",
+          ]);
+          const requestContinuation = extractContinuation({
+            sourceScope: ccuiSourceScope,
+            sessionId: ccuiContinuationSession(req, prepared.body),
+            previousResponseId: prepared.historyParentId || prepared.body?.previous_response_id,
+            input: Array.isArray(prepared.body?.input)
+              && Number.isSafeInteger(prepared.currentInputStart) && prepared.currentInputStart > 0
+              ? prepared.body.input.slice(prepared.currentInputStart)
+              : prepared.body?.input,
+            assetInput: prepared.body?.input,
+          });
+          if (preparedCcui) {
+            ccuiProjection = () => preparedCcui.projection(requestContinuation);
+            ccuiObserveResponse = response => preparedCcui.observeResponse(requestContinuation, response);
+          } else {
+            ccuiProjection = options.ccuiProjection ? () => options.ccuiProjection(req, requestContinuation) : undefined;
+            ccuiObserveResponse = options.ccuiObserveResponse ? response => options.ccuiObserveResponse(req, requestContinuation, response) : undefined;
+          }
+        }
+      }
       if (routePlan.protocol === "openai-responses") {
         const restorePlaintextHistory = async (context, { reserveHistory } = {}) => {
           assertPrepareActive();

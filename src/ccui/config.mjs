@@ -7,7 +7,7 @@ import { codexTomlStatements, configValue, parseCodexToml, validateManagedConfig
 import { withFileLockSync } from "../lock.mjs";
 import { adapterBaseUrl, adapterProbeHost } from "../running-adapter.mjs";
 import { isLoopbackHost } from "../security.mjs";
-import { CCUI_MCP_PATH } from "./mcp.mjs";
+import { CCUI_MCP_PATH } from "./protocol.mjs";
 
 const serverPath = ["mcp_servers", "ccui"];
 const settingPath = [...serverPath, "enabled"];

@@ -4,8 +4,9 @@ import { ccuiJsxPromptGuide } from "./catalog.mjs";
 import { CCUI_JSX_MAX_BYTES } from "./compiler.mjs";
 import { CCUI_LABEL_LIMIT, CCUI_MAX_KEYS, CCUI_MAX_TOTAL_UPDATES, CCUI_METRIC_KEY, CCUI_VALUE_LIMIT } from "./panels.mjs";
 import { CCUI_UI_REQUEST_BYTES, ccuiStateSchema, ccuiUiSchema } from "./ui.mjs";
+import { CCUI_MCP_PATH } from "./protocol.mjs";
 
-export const CCUI_MCP_PATH = "/mcp/ccui";
+export { CCUI_MCP_PATH };
 const resourceUri = "ui://ccui/panel.html";
 const mimeType = "text/html;profile=mcp-app";
 const versions = new Set(["2025-03-26", "2025-06-18", "2025-11-25"]);

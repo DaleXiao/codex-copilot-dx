@@ -53,8 +53,8 @@ import {
 } from "./stream-performance.mjs";
 import { safeUpstreamResponseHeaders } from "./upstream-headers.mjs";
 import { recordResponsesUsage } from "./usage-store.mjs";
-import { COMPACTION_USAGE_RECORDED } from "./context-compaction.mjs";
-import { ccuiResponseOutcome } from "./ccui/panels.mjs";
+import { COMPACTION_USAGE_RECORDED } from "./context-compaction-seal.mjs";
+import { ccuiResponseOutcome } from "./ccui/protocol.mjs";
 import { status } from "./status.mjs";
 
 const SSE_WRITE_BATCH_BYTES = 64 * 1024;

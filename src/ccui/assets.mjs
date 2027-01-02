@@ -17,6 +17,9 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { codexPaths } from "../codex-paths.mjs";
+import { isCcuiImagegenCall } from "./protocol.mjs";
+
+export { isCcuiImagegenCall };
 
 export const CCUI_MAX_SOURCE_BYTES = 24 * 1024 * 1024;
 const MAX_SOURCE_BYTES = CCUI_MAX_SOURCE_BYTES;
@@ -245,13 +248,6 @@ async function readRegularFile(filePath, maxBytes) {
   } finally {
     await handle.close();
   }
-}
-
-// Strictly identify Codex native/bridged ccdx_images.imagegen function_call items.
-export function isCcuiImagegenCall(item) {
-  if (!item || typeof item !== "object" || item.type !== "function_call") return false;
-  if (item.namespace === "ccdx_images" && item.name === "imagegen") return true;
-  return !item.namespace && (item.name === "ccdx_images__imagegen" || item.name === "ccdx_images.imagegen");
 }
 
 function collectSavedPathsFromText(text, add) {

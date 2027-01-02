@@ -1,8 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
-import { extractSessionImageClaims, extractToolOutputSavedPaths, isCcuiImagegenCall } from "./assets.mjs";
+import { extractSessionImageClaims, extractToolOutputSavedPaths } from "./assets.mjs";
 import { CCUI_JSX_MAX_BYTES, compileCcuiJsx } from "./compiler.mjs";
+import { CLIENT_TOOL_CALL_TYPES, ccuiResponseOutcome } from "./protocol.mjs";
 import { createCcuiProjection } from "./stream.mjs";
 import { alignCcuiRange, applyCcuiUiPatch, CCUI_UI_BYTES, ccuiStateValueEqual, ccuiUiState, cloneCcuiStateValue, interactiveCcuiUiKeys, isCcuiStateKey, normalizeCcuiRanges, normalizeCcuiState, reconcileCcuiChoiceState, validateCcuiState, validateCcuiUi } from "./ui.mjs";
+
+export { ccuiResponseOutcome };
 
 const lifetimeMs = 30 * 60_000;
 const maxPanels = 64;
@@ -14,14 +17,6 @@ const maxTotalUpdates = CCUI_MAX_TOTAL_UPDATES;
 export const CCUI_VALUE_LIMIT = 1e12;
 export const CCUI_LABEL_LIMIT = 100;
 export const CCUI_METRIC_KEY = /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/;
-const CLIENT_TOOL_CALL_TYPES = new Set([
-  "function_call",
-  "custom_tool_call",
-  "local_shell_call",
-  "shell_call",
-  "computer_call",
-  "mcp_approval_request",
-]);
 const CLIENT_TOOL_OUTPUT_TYPES = new Set([
   "function_call_output",
   "custom_tool_call_output",
@@ -512,39 +507,6 @@ export function extractCcuiRequestContinuation({ sourceScope, sessionId, previou
     sessionImagePaths,
     toolOutputSavedPaths: extractToolOutputSavedPaths(input),
   };
-}
-
-export function ccuiResponseOutcome(response) {
-  if (!response || response.status !== "completed") return { status: "interrupted", continuation: null };
-  let pendingCallIds = null;
-  let pendingImagegenCallIds = null;
-  if (Array.isArray(response.output)) {
-    for (const item of response.output) {
-      if (!item || typeof item !== "object" || !CLIENT_TOOL_CALL_TYPES.has(item.type)) continue;
-      const id = item.call_id || item.id;
-      if (typeof id === "string" && id) {
-        (pendingCallIds ??= new Set()).add(id);
-        if (isCcuiImagegenCall(item) && typeof item.call_id === "string") {
-          const normalizedImagegenCallId = item.call_id.trim();
-          if (normalizedImagegenCallId && normalizedImagegenCallId.length <= 256 && !/[\u0000-\u001f\u007f]/.test(normalizedImagegenCallId)) {
-            (pendingImagegenCallIds ??= new Set()).add(normalizedImagegenCallId);
-          }
-        }
-      }
-    }
-  }
-  if (pendingCallIds) {
-    const responseId = typeof response.id === "string" && response.id ? response.id : null;
-    return {
-      status: "live",
-      continuation: {
-        responseId,
-        pendingCallIds,
-        ...(pendingImagegenCallIds ? { pendingImagegenCallIds } : {}),
-      },
-    };
-  }
-  return { status: "complete", continuation: null };
 }
 
 export function createCcuiPanels(now = Date.now, options = {}) {

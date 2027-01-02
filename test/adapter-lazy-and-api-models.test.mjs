@@ -59,52 +59,32 @@ function makeFakeTransport(handler) {
 
 test("cold import of src/adapter.mjs and disabled traffic never load CCUI or compaction modules until demanded", (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-lazy-probe-"));
+  const logFile = path.join(home, "loaded-urls.log");
   t.after(() => fs.rmSync(home, { recursive: true, force: true, maxRetries: 3 }));
   const probeScript = `
     import assert from "node:assert/strict";
+    import fs from "node:fs";
     import module from "node:module";
-    import { MessageChannel } from "node:worker_threads";
 
-    const loaded = new Set();
-    let flushResolve = null;
-    const { port1, port2 } = new MessageChannel();
-    port1.on("message", (msg) => {
-      if (msg && msg.type === "flushed") {
-        const resolve = flushResolve;
-        flushResolve = null;
-        resolve?.();
-        return;
-      }
-      loaded.add(msg);
-    });
-    port1.unref();
-
-    const flushLoader = () => new Promise((resolve) => {
-      flushResolve = resolve;
-      port1.postMessage({ type: "flush" });
-    });
-
+    const logFile = ${JSON.stringify(logFile)};
     const hookSource = \`
-      let outPort;
-      export function initialize(port) {
-        outPort = port;
-        port.on("message", (msg) => {
-          if (msg && msg.type === "flush") outPort.postMessage({ type: "flushed" });
-        });
-      }
+      import fs from "node:fs";
+      let outPath;
+      export function initialize(filePath) { outPath = filePath; }
       export async function resolve(specifier, context, nextResolve) {
         const result = await nextResolve(specifier, context);
-        if (result?.url?.startsWith("file:")) outPort?.postMessage(result.url);
+        if (result?.url?.startsWith("file:")) fs.appendFileSync(outPath, result.url + "\\\\n");
         return result;
       }
     \`;
     module.register("data:text/javascript," + encodeURIComponent(hookSource), {
       parentURL: import.meta.url,
-      data: port2,
-      transferList: [port2],
+      data: logFile,
     });
 
-    const hasLoaded = (suffix) => [...loaded].some((url) => url.endsWith(suffix));
+    const hasLoaded = (suffix) =>
+      fs.existsSync(logFile) &&
+      fs.readFileSync(logFile, "utf8").split("\\n").some((url) => url.endsWith(suffix));
     const lazyModules = [
       "/src/context-compaction.mjs",
       "/src/context-compaction-plan.mjs",
@@ -117,7 +97,6 @@ test("cold import of src/adapter.mjs and disabled traffic never load CCUI or com
     const { createAdapterHandler } = await import("./src/adapter.mjs");
     const { invokeHandler } = await import("./test-support/adapter.mjs");
 
-    await flushLoader();
     for (const suffix of lazyModules) {
       assert.equal(hasLoaded(suffix), false, "cold import must not load " + suffix);
     }
@@ -171,7 +150,6 @@ test("cold import of src/adapter.mjs and disabled traffic never load CCUI or com
       });
       assert.equal(deniedMcp.status, 403);
 
-      await flushLoader();
       for (const suffix of lazyModules) {
         assert.equal(hasLoaded(suffix), false, "disabled traffic must not load " + suffix);
       }
@@ -196,7 +174,6 @@ test("cold import of src/adapter.mjs and disabled traffic never load CCUI or com
       const compactData = JSON.parse(compact.text);
       assert.ok(compactData.output.some((item) => item.type === "compaction" && item.encrypted_content.startsWith("ccdx-compaction-v1:")));
 
-      await flushLoader();
       assert.equal(hasLoaded("/src/context-compaction.mjs"), true);
       assert.equal(hasLoaded("/src/context-compaction-wire.mjs"), true);
       assert.equal(hasLoaded("/src/ccui/assets.mjs"), false);
@@ -214,13 +191,11 @@ test("cold import of src/adapter.mjs and disabled traffic never load CCUI or com
       assert.equal(mcp.status, 200);
       assert.deepEqual(JSON.parse(mcp.text).result.tools, []);
 
-      await flushLoader();
       assert.equal(hasLoaded("/src/ccui/assets.mjs"), true);
       assert.equal(hasLoaded("/src/ccui/panels.mjs"), true);
       assert.equal(hasLoaded("/src/ccui/mcp.mjs"), true);
     } finally {
       handler.cleanup?.();
-      port1.close();
     }
   `;
 

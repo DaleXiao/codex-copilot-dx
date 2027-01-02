@@ -1,4 +1,6 @@
+import { isAscii } from "node:buffer";
 import { loadRuntimeConfig } from "./runtime-config.mjs";
+import { hasDataPrefix, matchFastResponsesTextDeltaBytes } from "./sse-json-fast.mjs";
 import { httpError } from "./http-errors.mjs";
 import { invalidUpstreamStream } from "./stream-contract.mjs";
 import { responseFailedEvent } from "./stream-errors.mjs";
@@ -234,7 +236,7 @@ export function createResponseSseTransformer(state) {
   let previous2 = -1;
   let previous3 = -1;
   let bareCR = false;
-  let held, retainedBytes = 0, reorder = false;
+  let held, retainedBytes = 0, reorder = false, messageIdDrifts = 0;
 
   const ensureCapacity = (required) => {
     if (required > MAX_SSE_BUFFER_BYTES + 4) {
@@ -278,6 +280,8 @@ export function createResponseSseTransformer(state) {
       changed = true;
     }
     const output = inspectResponseSseEvent(state, eventName, event) || (changed ? event : null);
+    if (event.type === "response.output_item.added") messageIdDrifts = 0;
+    else if (output && !changed && event.type === "response.output_text.delta") messageIdDrifts += 1;
     if (!output) return prefix ? Buffer.concat([...prefix, frame]) : frame;
     const lines = bareCR ? chunk.split(/\r\n|\r|\n/) : chunk.split(/\r?\n/);
     let wroteData = false;
@@ -294,11 +298,57 @@ export function createResponseSseTransformer(state) {
     return prefix ? Buffer.concat([...prefix, rewrittenFrame]) : rewrittenFrame;
   };
 
-  const inspectEvent = (frame, delimiterLength) => {
+  const tryFastTextDelta = (buf, frameStart, contentEnd, asciiKnown = false) => {
+    if (bareCR || state.ccui || held || reorder || state.sawTerminal || !state.sawTiming || !state.sawOutput || messageIdDrifts >= 4) {
+      return false;
+    }
+    let dataStart = -1;
+    let dataEnd = -1;
+    let pos = frameStart;
+    while (pos < contentEnd) {
+      if (hasDataPrefix(buf, pos, contentEnd)) {
+        if (dataStart >= 0) return false;
+        let valStart = pos + 5;
+        while (valStart < contentEnd && (buf[valStart] === 0x20 || buf[valStart] === 0x09)) valStart++;
+        if (contentEnd - valStart < 38 || buf[valStart] !== 0x7b) return false;
+        const b18 = buf[valStart + 18];
+        if (b18 !== 0x6f && b18 !== 0x72) return false;
+        // Common case: single data: line ends the frame at '}' with no trailing lines.
+        // matchFastResponsesTextDeltaBytes rejects any 0x0a/0x0d, so multi-line frames safely fail.
+        if (buf[contentEnd - 1] === 0x7d) {
+          if (!asciiKnown && !isAscii(frameStart === 0 && contentEnd === buf.length ? buf : buf.subarray(frameStart, contentEnd))) return false;
+          return matchFastResponsesTextDeltaBytes(buf, valStart, contentEnd, state, true);
+        }
+        const nl = buf.indexOf(0x0a, valStart);
+        let end;
+        let nextPos;
+        if (nl < 0 || nl >= contentEnd) {
+          end = contentEnd;
+          nextPos = contentEnd;
+        } else {
+          end = nl > pos && buf[nl - 1] === 0x0d ? nl - 1 : nl;
+          nextPos = nl + 1;
+        }
+        dataStart = valStart;
+        dataEnd = end;
+        pos = nextPos;
+      } else {
+        while (pos < contentEnd && buf[pos] !== 0x0a) pos++;
+        if (pos >= contentEnd) break;
+        pos++;
+      }
+    }
+    if (dataStart < 0) return false;
+    if (!asciiKnown && !isAscii(frameStart === 0 && contentEnd === buf.length ? buf : buf.subarray(frameStart, contentEnd))) return false;
+    return matchFastResponsesTextDeltaBytes(buf, dataStart, dataEnd, state, true);
+  };
+
+  const inspectEvent = (frame, delimiterLength, skipFastPath = false) => {
     const contentLength = frame.byteLength - delimiterLength;
     if (contentLength > MAX_SSE_BUFFER_BYTES) {
       throw httpError(`Upstream SSE buffer exceeds ${MAX_SSE_BUFFER_BYTES} bytes`, 502);
     }
+    if (!skipFastPath && tryFastTextDelta(frame, 0, contentLength)) { messageIdDrifts = 0; return frame; }
     const chunk = frame.subarray(0, contentLength).toString("utf8");
     const { eventName, data } = parseResponseSseFields(chunk, bareCR);
     if (!data || state.sawTerminal) return frame;
@@ -370,7 +420,20 @@ export function createResponseSseTransformer(state) {
       if (!Buffer.isBuffer(value)) value = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
       let pending = [];
       let pendingBytes = 0;
+      let runStart = -1;
+      let runEnd = -1;
+      const flushRun = () => {
+        if (runStart < 0) return;
+        const slice = value.subarray(runStart, runEnd);
+        const last = pending.at(-1);
+        if (last && last.buffer === slice.buffer && last.byteOffset + last.byteLength === slice.byteOffset)
+          pending[pending.length - 1] = Buffer.from(last.buffer, last.byteOffset, last.byteLength + slice.byteLength);
+        else pending.push(slice);
+        runStart = -1;
+        runEnd = -1;
+      };
       const flush = () => {
+        flushRun();
         const output = pending.length === 1 ? pending[0] : Buffer.concat(pending, pendingBytes);
         pending = [];
         pendingBytes = 0;
@@ -387,6 +450,7 @@ export function createResponseSseTransformer(state) {
         if (!bareCR) {
           // The common LF/CRLF path searches newline bytes in native code;
           // the three-byte carry keeps delimiters split across reads intact.
+          let chunkAscii = -1;
           for (let index = value.indexOf(0x0a); index >= 0; index = value.indexOf(0x0a, index + 1)) {
             const available = index - segmentStart;
             const p1 = available >= 1 ? value[index - 1] : segmentStart === 0 ? previous1 : -1;
@@ -399,7 +463,28 @@ export function createResponseSseTransformer(state) {
               delimiterLength = p3 === 0x0d ? 4 : 3;
             }
             if (delimiterLength) {
-              let frame = value.subarray(segmentStart, index + 1);
+              const frameStart = segmentStart;
+              const frameEnd = index + 1;
+              let triedFast = false;
+              if (eventLength === 0 && !state.ccui && !held && !reorder && !state.sawTerminal && state.sawTiming && state.sawOutput && messageIdDrifts < 4) {
+                const contentEnd = frameEnd - delimiterLength;
+                if (contentEnd - frameStart <= MAX_SSE_BUFFER_BYTES) {
+                  if (chunkAscii < 0) chunkAscii = isAscii(value) ? 1 : 0;
+                  if (chunkAscii === 1) {
+                    triedFast = true;
+                    if (tryFastTextDelta(value, frameStart, contentEnd, true)) {
+                      messageIdDrifts = 0;
+                      previous1 = -1;previous2 = -1;previous3 = -1;segmentStart = frameEnd;
+                      state.forwardedSequence = state.lastSequence;
+                      if (runEnd === frameStart) runEnd = frameEnd;
+                      else { flushRun(); runStart = frameStart; runEnd = frameEnd; }
+                      pendingBytes += frameEnd - frameStart;
+                      continue;
+                    }
+                  }
+                }
+              }
+              let frame = value.subarray(frameStart, frameEnd);
               if (eventLength > 0) {
                 append(frame);
                 if (eventLength > SSE_WRITE_BATCH_BYTES) {
@@ -407,14 +492,19 @@ export function createResponseSseTransformer(state) {
                   eventBuffer = Buffer.allocUnsafe(Math.min(4096, MAX_SSE_BUFFER_BYTES + 4));
                 } else frame = Buffer.from(eventBuffer.subarray(0, eventLength));
               }
-              eventLength = 0;previous1 = -1;previous2 = -1;previous3 = -1;segmentStart = index + 1;
-              const forwarded = inspectEvent(frame, delimiterLength);
+              eventLength = 0;previous1 = -1;previous2 = -1;previous3 = -1;segmentStart = frameEnd;
+              const forwarded = inspectEvent(frame, delimiterLength, triedFast);
               if (!forwarded) continue;
               state.forwardedSequence = state.lastSequence;
-              const last = pending.at(-1);
-              if (last && last.buffer === forwarded.buffer && last.byteOffset + last.byteLength === forwarded.byteOffset)
-                pending[pending.length - 1] = Buffer.from(last.buffer, last.byteOffset, last.byteLength + forwarded.byteLength);
-              else pending.push(forwarded);
+              if (forwarded === frame && runEnd === frameStart && frame.buffer === value.buffer && frame.byteOffset === value.byteOffset + frameStart) {
+                runEnd = frameEnd;
+              } else {
+                flushRun();
+                const last = pending.at(-1);
+                if (last && last.buffer === forwarded.buffer && last.byteOffset + last.byteLength === forwarded.byteOffset)
+                  pending[pending.length - 1] = Buffer.from(last.buffer, last.byteOffset, last.byteLength + forwarded.byteLength);
+                else pending.push(forwarded);
+              }
               pendingBytes += forwarded.byteLength;
               if (state.sawTerminal) return flush();
             }

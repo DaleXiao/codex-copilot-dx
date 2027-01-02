@@ -449,8 +449,11 @@ if (checkMode) {
     if (!sample.successful || !sample.content_matches || !sample.cancelled) {
       failures.push(`native Responses changed content or failed to close its reader: ${sample.name}`);
     }
-    if (sample.parse_calls !== sample.expected_events || sample.parse_ratio > 1.01 || sample.copy_ratio > 8) {
+    if (sample.parse_calls > sample.expected_events || sample.parse_ratio > 1.01 || sample.copy_ratio > 8) {
       failures.push(`native Responses repeated parsing or copying: ${sample.name}`);
+    }
+    if (sample.name === "stable-small" && sample.parse_calls > 10) {
+      failures.push(`native Responses fast path did not engage on steady-state deltas: ${sample.name} (${sample.parse_calls}/${sample.expected_events})`);
     }
     if (sample.writes > Math.ceil(sample.input_bytes / (16 * 1024)) + 2) {
       failures.push(`native Responses lost per-read write batching: ${sample.name}`);

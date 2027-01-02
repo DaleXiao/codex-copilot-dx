@@ -8,6 +8,7 @@ import { EventEmitter } from "node:events";
 import { createAdapterHandler } from "../src/adapter.mjs";
 import { createConversationSourceGuard } from "../src/conversation-source-guard.mjs";
 import { accessSettingsPath } from "../src/access-settings.mjs";
+import { raceTimeout } from "../test-support/timers.mjs";
 
 test("cancelled Responses and compact requests stop waiting on a contended source lock", async t => {
   const home = await fs.mkdtemp(path.join(os.tmpdir(), "ccdx-cancel-lock-")), env = {};
@@ -28,7 +29,7 @@ test("cancelled Responses and compact requests stop waiting on a contended sourc
     res.writeHead = () => { res.headersSent = true; };res.write = () => true;res.end = () => { res.writableEnded = true;res.emit("finish"); };
     const pending = handler(req, res);await entered;await new Promise(resolve => setTimeout(resolve, 30));
     res.destroyed = true;res.emit("close");
-    await Promise.race([finished, new Promise((_, reject) => setTimeout(() => reject(Error("cancelled request still waits for the source lock")), 400))]);
+    await raceTimeout(finished, 400, "cancelled request still waits for the source lock");
     await pending;assert.equal(failure?.name, "AbortError");assert.equal(upstream, 0);
     assert.equal(JSON.parse(await fs.readFile(lock, "utf8")).owner, "fixture");handler.cleanup();
   }

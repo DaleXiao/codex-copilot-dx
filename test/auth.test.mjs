@@ -29,6 +29,45 @@ function jsonResp(status, body) {
   };
 }
 
+function deviceCodeResponse({ interval = 1, expires_in = 900 } = {}) {
+  return jsonResp(200, {
+    device_code: "device",
+    user_code: "ABCD-1234",
+    verification_uri: "https://github.com/login/device",
+    interval,
+    expires_in,
+  });
+}
+
+function deviceFlowOptions(home, overrides = {}) {
+  return {
+    home,
+    env: { CCDX_DISABLE_TOKEN_DISCOVERY: "1" },
+    log: () => {},
+    openAndCopyFn: () => {},
+    sleepImpl: async () => {},
+    ...overrides,
+  };
+}
+
+function makeStalledBody({ onRead } = {}) {
+  let cancelled = false;
+  const body = {
+    getReader() {
+      return {
+        read: async () => {
+          onRead?.();
+          return new Promise(() => {});
+        },
+        cancel: async () => { cancelled = true; },
+        releaseLock() {},
+      };
+    },
+    cancel: async () => { cancelled = true; },
+  };
+  return { body, isCancelled: () => cancelled };
+}
+
 function writeJson(filePath, data) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.writeFileSync(filePath, JSON.stringify(data, null, 2));
@@ -214,30 +253,18 @@ test("ensureAuth: expires Device Flow without polling or writing after its deadl
   let clock = 0;
   let pollCalls = 0;
 
-  await assert.rejects(ensureAuth({
-    home,
-    env: { CCDX_DISABLE_TOKEN_DISCOVERY: "1" },
-    log: () => {},
-    openAndCopyFn: () => {},
+  await assert.rejects(ensureAuth(deviceFlowOptions(home, {
     now: () => clock,
     sleepImpl: async (ms, { signal } = {}) => {
       assert.equal(signal, undefined);
       clock += ms;
     },
     fetchImpl: async (url) => {
-      if (url.endsWith("/login/device/code")) {
-        return jsonResp(200, {
-          device_code: "device",
-          user_code: "ABCD-1234",
-          verification_uri: "https://github.com/login/device",
-          interval: 5,
-          expires_in: 2,
-        });
-      }
+      if (url.endsWith("/login/device/code")) return deviceCodeResponse({ interval: 5, expires_in: 2 });
       if (url.endsWith("/login/oauth/access_token")) pollCalls += 1;
       throw new Error(`unexpected request ${url}`);
     },
-  }), /Login failed: device code expired/);
+  })), /Login failed: device code expired/);
 
   assert.equal(clock, 2000);
   assert.equal(pollCalls, 0);
@@ -248,30 +275,18 @@ test("ensureAuth: rejects a token that arrives after the Device Flow deadline", 
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-auth-device-late-token-"));
   let clock = 0;
 
-  await assert.rejects(ensureAuth({
-    home,
-    env: { CCDX_DISABLE_TOKEN_DISCOVERY: "1" },
-    log: () => {},
-    openAndCopyFn: () => {},
+  await assert.rejects(ensureAuth(deviceFlowOptions(home, {
     now: () => clock,
     sleepImpl: async (ms) => { clock += ms; },
     fetchImpl: async (url) => {
-      if (url.endsWith("/login/device/code")) {
-        return jsonResp(200, {
-          device_code: "device",
-          user_code: "ABCD-1234",
-          verification_uri: "https://github.com/login/device",
-          interval: 1,
-          expires_in: 2,
-        });
-      }
+      if (url.endsWith("/login/device/code")) return deviceCodeResponse({ interval: 1, expires_in: 2 });
       if (url.endsWith("/login/oauth/access_token")) {
         clock = 2500;
         return jsonResp(200, { access_token: "ghu_too_late" });
       }
       throw new Error(`unexpected request ${url}`);
     },
-  }), /Login failed: device code expired/);
+  })), /Login failed: device code expired/);
 
   assert.equal(fs.existsSync(githubTokenPath(home)), false);
 });
@@ -280,22 +295,9 @@ test("ensureAuth: aborts a pending Device Flow poll at its internal deadline", a
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-auth-device-pending-deadline-"));
   let pollAborted = false;
 
-  await assert.rejects(ensureAuth({
-    home,
-    env: { CCDX_DISABLE_TOKEN_DISCOVERY: "1" },
-    log: () => {},
-    openAndCopyFn: () => {},
-    sleepImpl: async () => {},
+  await assert.rejects(ensureAuth(deviceFlowOptions(home, {
     fetchImpl: async (url, options = {}) => {
-      if (url.endsWith("/login/device/code")) {
-        return jsonResp(200, {
-          device_code: "device",
-          user_code: "ABCD-1234",
-          verification_uri: "https://github.com/login/device",
-          interval: 0.001,
-          expires_in: 0.02,
-        });
-      }
+      if (url.endsWith("/login/device/code")) return deviceCodeResponse({ interval: 0.001, expires_in: 0.02 });
       if (url.endsWith("/login/oauth/access_token")) {
         return new Promise((resolve, reject) => {
           const onAbort = () => {
@@ -308,7 +310,7 @@ test("ensureAuth: aborts a pending Device Flow poll at its internal deadline", a
       }
       throw new Error(`unexpected request ${url}`);
     },
-  }), /Login failed: device code expired/);
+  })), /Login failed: device code expired/);
 
   assert.equal(pollAborted, true);
   assert.equal(fs.existsSync(githubTokenPath(home)), false);
@@ -316,83 +318,37 @@ test("ensureAuth: aborts a pending Device Flow poll at its internal deadline", a
 
 test("ensureAuth: bounds a nonterminating non-OK poll body by the Device Flow deadline", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-auth-device-poll-body-deadline-"));
-  let bodyCancelled = false;
-  const body = {
-    getReader() {
-      return {
-        read: async () => new Promise(() => {}),
-        cancel: async () => { bodyCancelled = true; },
-        releaseLock() {},
-      };
-    },
-    cancel: async () => { bodyCancelled = true; },
-  };
+  const stalled = makeStalledBody();
 
-  await assert.rejects(ensureAuth({
-    home,
-    env: { CCDX_DISABLE_TOKEN_DISCOVERY: "1" },
-    log: () => {},
-    openAndCopyFn: () => {},
-    sleepImpl: async () => {},
+  await assert.rejects(ensureAuth(deviceFlowOptions(home, {
     fetchImpl: async (url) => {
-      if (url.endsWith("/login/device/code")) {
-        return jsonResp(200, {
-          device_code: "device",
-          user_code: "ABCD-1234",
-          verification_uri: "https://github.com/login/device",
-          interval: 0.001,
-          expires_in: 0.02,
-        });
-      }
+      if (url.endsWith("/login/device/code")) return deviceCodeResponse({ interval: 0.001, expires_in: 0.02 });
       if (url.endsWith("/login/oauth/access_token")) {
-        return { ok: false, status: 503, headers: new Headers(), body };
+        return { ok: false, status: 503, headers: new Headers(), body: stalled.body };
       }
       throw new Error(`unexpected request ${url}`);
     },
-  }), /Login failed: device code expired/);
+  })), /Login failed: device code expired/);
 
-  assert.equal(bodyCancelled, true);
+  assert.equal(stalled.isCancelled(), true);
   assert.equal(fs.existsSync(githubTokenPath(home)), false);
 });
 
 test("ensureAuth: bounds a nonterminating successful poll body by the Device Flow deadline", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-auth-device-success-body-deadline-"));
-  let bodyCancelled = false;
-  const body = {
-    getReader() {
-      return {
-        read: async () => new Promise(() => {}),
-        cancel: async () => { bodyCancelled = true; },
-        releaseLock() {},
-      };
-    },
-    cancel: async () => { bodyCancelled = true; },
-  };
+  const stalled = makeStalledBody();
 
-  await assert.rejects(ensureAuth({
-    home,
-    env: { CCDX_DISABLE_TOKEN_DISCOVERY: "1" },
-    log: () => {},
-    openAndCopyFn: () => {},
-    sleepImpl: async () => {},
+  await assert.rejects(ensureAuth(deviceFlowOptions(home, {
     fetchImpl: async (url) => {
-      if (url.endsWith("/login/device/code")) {
-        return jsonResp(200, {
-          device_code: "device",
-          user_code: "ABCD-1234",
-          verification_uri: "https://github.com/login/device",
-          interval: 0.001,
-          expires_in: 0.02,
-        });
-      }
+      if (url.endsWith("/login/device/code")) return deviceCodeResponse({ interval: 0.001, expires_in: 0.02 });
       if (url.endsWith("/login/oauth/access_token")) {
-        return { ok: true, status: 200, headers: new Headers(), body };
+        return { ok: true, status: 200, headers: new Headers(), body: stalled.body };
       }
       throw new Error(`unexpected request ${url}`);
     },
-  }), /Login failed: device code expired/);
+  })), /Login failed: device code expired/);
 
-  assert.equal(bodyCancelled, true);
+  assert.equal(stalled.isCancelled(), true);
   assert.equal(fs.existsSync(githubTokenPath(home)), false);
 });
 
@@ -400,50 +356,24 @@ test("ensureAuth: preserves caller abort during a successful poll body", async (
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-auth-device-poll-abort-"));
   const controller = new AbortController();
   const reason = new Error("cancel poll body");
-  let bodyCancelled = false;
   let bodyStarted;
   const bodyIsStarted = new Promise((resolve) => { bodyStarted = resolve; });
-  const body = {
-    getReader() {
-      return {
-        read: async () => {
-          bodyStarted();
-          return new Promise(() => {});
-        },
-        cancel: async () => { bodyCancelled = true; },
-        releaseLock() {},
-      };
-    },
-    cancel: async () => { bodyCancelled = true; },
-  };
-  const pending = ensureAuth({
-    home,
-    env: { CCDX_DISABLE_TOKEN_DISCOVERY: "1" },
+  const stalled = makeStalledBody({ onRead: () => bodyStarted() });
+  const pending = ensureAuth(deviceFlowOptions(home, {
     signal: controller.signal,
-    log: () => {},
-    openAndCopyFn: () => {},
-    sleepImpl: async () => {},
     fetchImpl: async (url) => {
-      if (url.endsWith("/login/device/code")) {
-        return jsonResp(200, {
-          device_code: "device",
-          user_code: "ABCD-1234",
-          verification_uri: "https://github.com/login/device",
-          interval: 0.001,
-          expires_in: 60,
-        });
-      }
+      if (url.endsWith("/login/device/code")) return deviceCodeResponse({ interval: 0.001, expires_in: 60 });
       if (url.endsWith("/login/oauth/access_token")) {
-        return { ok: true, status: 200, headers: new Headers(), body };
+        return { ok: true, status: 200, headers: new Headers(), body: stalled.body };
       }
       throw new Error(`unexpected request ${url}`);
     },
-  });
+  }));
   await bodyIsStarted;
   controller.abort(reason);
 
   await assert.rejects(pending, reason);
-  assert.equal(bodyCancelled, true);
+  assert.equal(stalled.isCancelled(), true);
   assert.equal(fs.existsSync(githubTokenPath(home)), false);
 });
 
@@ -456,28 +386,16 @@ test("ensureAuth: slow_down increases all later Device Flow polling intervals", 
     { access_token: "ghu_device" },
   ];
 
-  await ensureAuth({
-    home,
-    env: { CCDX_DISABLE_TOKEN_DISCOVERY: "1" },
-    log: () => {},
-    openAndCopyFn: () => {},
+  await ensureAuth(deviceFlowOptions(home, {
     now: () => 0,
     sleepImpl: async (ms) => { waits.push(ms); },
     fetchImpl: async (url) => {
-      if (url.endsWith("/login/device/code")) {
-        return jsonResp(200, {
-          device_code: "device",
-          user_code: "ABCD-1234",
-          verification_uri: "https://github.com/login/device",
-          interval: 1,
-          expires_in: 900,
-        });
-      }
+      if (url.endsWith("/login/device/code")) return deviceCodeResponse();
       if (url.endsWith("/login/oauth/access_token")) return jsonResp(200, pollResults.shift());
       if (url.endsWith("/user")) return jsonResp(200, { login: "device-user", id: 1 });
       throw new Error(`unexpected request ${url}`);
     },
-  });
+  }));
 
   assert.deepEqual(waits, [1000, 6000, 6000]);
   assert.equal(fs.readFileSync(githubTokenPath(home), "utf8"), "ghu_device");
@@ -488,31 +406,18 @@ test("ensureAuth: an identity timeout never binds old metadata to a new token", 
   writeToken("ghu_old", home, { login: "old-user", id: 1 });
   fs.writeFileSync(githubTokenPath(home), "");
 
-  await ensureAuth({
-    home,
-    env: { CCDX_DISABLE_TOKEN_DISCOVERY: "1" },
-    log: () => {},
-    openAndCopyFn: () => {},
+  await ensureAuth(deviceFlowOptions(home, {
     now: () => 0,
-    sleepImpl: async () => {},
     githubIdentityTimeoutMs: 10,
     fetchImpl: async (url) => {
-      if (url.endsWith("/login/device/code")) {
-        return jsonResp(200, {
-          device_code: "device",
-          user_code: "ABCD-1234",
-          verification_uri: "https://github.com/login/device",
-          interval: 1,
-          expires_in: 900,
-        });
-      }
+      if (url.endsWith("/login/device/code")) return deviceCodeResponse();
       if (url.endsWith("/login/oauth/access_token")) {
         return jsonResp(200, { access_token: "ghu_new" });
       }
       if (url.endsWith("/user")) return new Promise(() => {});
       throw new Error(`unexpected request ${url}`);
     },
-  });
+  }));
 
   assert.equal(fs.readFileSync(githubTokenPath(home), "utf8"), "ghu_new");
   assert.equal(fs.existsSync(githubTokenMetadataPath(home)), false);
@@ -525,31 +430,19 @@ test("ensureAuth: aborting Device Flow sleep stops before polling or writing", a
   const reason = new Error("stop login");
   let pollCalls = 0;
 
-  await assert.rejects(ensureAuth({
-    home,
-    env: { CCDX_DISABLE_TOKEN_DISCOVERY: "1" },
+  await assert.rejects(ensureAuth(deviceFlowOptions(home, {
     signal: controller.signal,
-    log: () => {},
-    openAndCopyFn: () => {},
     now: () => 0,
     sleepImpl: async (_ms, { signal } = {}) => {
       controller.abort(reason);
       assert.equal(signal.reason, reason);
     },
     fetchImpl: async (url) => {
-      if (url.endsWith("/login/device/code")) {
-        return jsonResp(200, {
-          device_code: "device",
-          user_code: "ABCD-1234",
-          verification_uri: "https://github.com/login/device",
-          interval: 1,
-          expires_in: 900,
-        });
-      }
+      if (url.endsWith("/login/device/code")) return deviceCodeResponse();
       if (url.endsWith("/login/oauth/access_token")) pollCalls += 1;
       throw new Error(`unexpected request ${url}`);
     },
-  }), reason);
+  })), reason);
 
   assert.equal(pollCalls, 0);
   assert.equal(fs.existsSync(githubTokenPath(home)), false);
@@ -560,23 +453,10 @@ test("ensureAuth: consumes non-2xx Device Flow bodies and preserves retry and er
   let retryBodyReads = 0;
   let polls = 0;
 
-  await ensureAuth({
-    home: retryHome,
-    env: { CCDX_DISABLE_TOKEN_DISCOVERY: "1" },
-    log: () => {},
-    openAndCopyFn: () => {},
+  await ensureAuth(deviceFlowOptions(retryHome, {
     now: () => 0,
-    sleepImpl: async () => {},
     fetchImpl: async (url) => {
-      if (url.endsWith("/login/device/code")) {
-        return jsonResp(200, {
-          device_code: "device",
-          user_code: "ABCD-1234",
-          verification_uri: "https://github.com/login/device",
-          interval: 1,
-          expires_in: 900,
-        });
-      }
+      if (url.endsWith("/login/device/code")) return deviceCodeResponse();
       if (url.endsWith("/login/oauth/access_token")) {
         polls += 1;
         if (polls === 1) {
@@ -593,7 +473,7 @@ test("ensureAuth: consumes non-2xx Device Flow bodies and preserves retry and er
       if (url.endsWith("/user")) return jsonResp(200, { login: "retry-user", id: 2 });
       throw new Error(`unexpected request ${url}`);
     },
-  });
+  }));
 
   assert.equal(retryBodyReads, 1);
   assert.equal(fs.readFileSync(githubTokenPath(retryHome), "utf8"), "ghu_after_retry");
@@ -617,17 +497,7 @@ test("ensureAuth: consumes non-2xx Device Flow bodies and preserves retry and er
 
 test("ensureAuth: bounds a nonterminating device-code response with an internal deadline", async () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-auth-device-code-timeout-"));
-  let bodyCancelled = false;
-  const body = {
-    getReader() {
-      return {
-        read: async () => new Promise(() => {}),
-        cancel: async () => { bodyCancelled = true; },
-        releaseLock() {},
-      };
-    },
-    cancel: async () => { bodyCancelled = true; },
-  };
+  const stalled = makeStalledBody();
 
   await assert.rejects(ensureAuth({
     home,
@@ -638,12 +508,12 @@ test("ensureAuth: bounds a nonterminating device-code response with an internal 
       ok: true,
       status: 200,
       headers: new Headers(),
-      body,
+      body: stalled.body,
       json: async () => new Promise(() => {}),
     }),
   }), (error) => error.code === "CCDX_DEVICE_CODE_TIMEOUT");
 
-  assert.equal(bodyCancelled, true);
+  assert.equal(stalled.isCancelled(), true);
   assert.equal(fs.existsSync(githubTokenPath(home)), false);
 });
 
@@ -673,28 +543,15 @@ test("ensureAuth: rejects oversized successful device-code and poll JSON bodies"
   await t.test("poll", async () => {
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-auth-device-poll-oversized-"));
     let cancelled = false;
-    await assert.rejects(ensureAuth({
-      home,
-      env: { CCDX_DISABLE_TOKEN_DISCOVERY: "1" },
-      log: () => {},
-      openAndCopyFn: () => {},
-      sleepImpl: async () => {},
+    await assert.rejects(ensureAuth(deviceFlowOptions(home, {
       fetchImpl: async (url) => {
-        if (url.endsWith("/login/device/code")) {
-          return jsonResp(200, {
-            device_code: "device",
-            user_code: "ABCD-1234",
-            verification_uri: "https://github.com/login/device",
-            interval: 1,
-            expires_in: 900,
-          });
-        }
+        if (url.endsWith("/login/device/code")) return deviceCodeResponse();
         if (url.endsWith("/login/oauth/access_token")) {
           return oversizedResponse(() => { cancelled = true; });
         }
         throw new Error(`unexpected request ${url}`);
       },
-    }), (error) => error.code === "ccdx_upstream_response_too_large");
+    })), (error) => error.code === "ccdx_upstream_response_too_large");
     assert.equal(cancelled, true);
     assert.equal(fs.existsSync(githubTokenPath(home)), false);
   });

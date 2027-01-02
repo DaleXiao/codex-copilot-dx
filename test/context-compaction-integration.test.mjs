@@ -28,6 +28,51 @@ async function adapter(t, client, options = {}) {
   return { call, provider, records, compaction };
 }
 
+async function withApiAdapter({ id, name, secret, fetch: fetchImpl }, run) {
+  const records = [];
+  const provider = createApiProvider({
+    config: {
+      id,
+      name,
+      base_url: "https://api.test",
+      endpoints: { responses: "https://api.test/v1/responses" },
+      models: [{ id: model, protocols: ["responses"], capabilities: { context_window: 16000 } }],
+    },
+    secrets: { get: async () => secret },
+    env: {},
+    networkFactory: async () => ({
+      healthy: () => true,
+      close() {},
+      retire: async () => {},
+      fetch: fetchImpl,
+    }),
+  });
+  const compaction = createContextCompactionService({ recordUsageFn: value => records.push(value) });
+  const handler = createAdapterHandler({
+    codexClient: provider.client,
+    provider,
+    compaction,
+    compactionKey: () => key,
+    modelRegistry: { models: { data: [{ id: model, capabilities: { limits: { max_context_window_tokens: 16000 } } }] } },
+  });
+  const server = http.createServer(handler);
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  const call = (url, body) => fetch(`http://127.0.0.1:${server.address().port}${url}`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  try {
+    await run({ call, records, compaction });
+  } finally {
+    server.closeAllConnections();
+    await new Promise(resolve => server.close(resolve));
+    handler.cleanup?.();
+    provider.close();
+    clearResponseHistoryForTests();
+  }
+}
+
 test("Responses JSON and SSE tool metadata stops waiting on the matching next input", async t => {
   for (const stream of [false, true]) {
     const metrics = createStreamPerformanceMetrics();let first = true;
@@ -142,94 +187,60 @@ test("Custom API provider Codex compact falls back to plain-text summary on vagu
     { status: 422, body: { error: { message: "input[1].type must be one of 'message', 'function_call', 'function_call_output' (got 'agent_message')" } } },
   ]) {
     const sent = [];
-    const records = [];
-    const provider = createApiProvider({
-      config: {
-        id: "api_billing_proxy",
-        name: "Billing Proxy",
-        base_url: "https://api.test",
-        endpoints: { responses: "https://api.test/v1/responses" },
-        models: [{ id: model, protocols: ["responses"], capabilities: { context_window: 16000 } }],
-      },
-      secrets: { get: async () => "sk-synthetic-test" },
-      env: {},
-      networkFactory: async () => ({
-        healthy: () => true,
-        close() {},
-        retire: async () => {},
-        async fetch(url, init) {
-          const parsed = JSON.parse(init.body);
-          sent.push({ url, body: parsed });
-          if (url.endsWith("/responses/compact")) {
-            return Response.json(upstreamFailure.body, { status: upstreamFailure.status });
-          }
-          if (parsed.stream) {
-            return event({
-              type: "response.completed",
-              response: {
-                id: "summary_ok",
-                object: "response",
-                status: "completed",
-                model,
-                output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "worker checked auth.mjs" }] }],
-                usage: { input_tokens: 11, output_tokens: 5, input_tokens_details: { cached_tokens: 0 } },
-              },
-            });
-          }
-          return Response.json({
-            id: "continued_ok",
-            object: "response",
-            status: "completed",
-            model,
-            output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "done" }] }],
+    await withApiAdapter({
+      id: "api_billing_proxy",
+      name: "Billing Proxy",
+      secret: "sk-synthetic-test",
+      async fetch(url, init) {
+        const parsed = JSON.parse(init.body);
+        sent.push({ url, body: parsed });
+        if (url.endsWith("/responses/compact")) {
+          return Response.json(upstreamFailure.body, { status: upstreamFailure.status });
+        }
+        if (parsed.stream) {
+          return event({
+            type: "response.completed",
+            response: {
+              id: "summary_ok",
+              object: "response",
+              status: "completed",
+              model,
+              output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "worker checked auth.mjs" }] }],
+              usage: { input_tokens: 11, output_tokens: 5, input_tokens_details: { cached_tokens: 0 } },
+            },
           });
-        },
-      }),
-    });
-    const compaction = createContextCompactionService({ recordUsageFn: value => records.push(value) });
-    const handler = createAdapterHandler({
-      codexClient: provider.client,
-      provider,
-      compaction,
-      compactionKey: () => key,
-      modelRegistry: { models: { data: [{ id: model, capabilities: { limits: { max_context_window_tokens: 16000 } } }] } },
-    });
-    const server = http.createServer(handler);
-    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-    t.after(async () => {
-      server.closeAllConnections();
-      await new Promise(resolve => server.close(resolve));
-      handler.cleanup?.();
-      provider.close();
-      clearResponseHistoryForTests();
-    });
-    const call = (url, body) => fetch(`http://127.0.0.1:${server.address().port}${url}`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    });
+        }
+        return Response.json({
+          id: "continued_ok",
+          object: "response",
+          status: "completed",
+          model,
+          output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "done" }] }],
+        });
+      },
+    }, async ({ call, records, compaction }) => {
+      const input = [
+        { type: "message", role: "user", content: [{ type: "input_text", text: "audit auth.mjs" }] },
+        { type: "agent_message", author: "worker", recipient: "root", content: [{ type: "output_text", text: "worker checked auth.mjs" }] },
+        { type: "message", role: "user", content: [{ type: "input_text", text: "continue" }] },
+      ];
+      const response = await call("/v1/responses/compact", { model, input, max_output_tokens: 1024 });
+      assert.equal(response.status, 200);
+      const compacted = await response.json();
+      assert.ok(compacted.output.some(item => item.type === "compaction" && item.encrypted_content.startsWith("ccdx-compaction-v1:")));
+      assert.equal(records.length, 1);
+      assert.equal(compaction.snapshot().sources.some(source => source.native === "unavailable"), false);
 
-    const input = [
-      { type: "message", role: "user", content: [{ type: "input_text", text: "audit auth.mjs" }] },
-      { type: "agent_message", author: "worker", recipient: "root", content: [{ type: "output_text", text: "worker checked auth.mjs" }] },
-      { type: "message", role: "user", content: [{ type: "input_text", text: "continue" }] },
-    ];
-    const response = await call("/v1/responses/compact", { model, input, max_output_tokens: 1024 });
-    assert.equal(response.status, 200);
-    const compacted = await response.json();
-    assert.ok(compacted.output.some(item => item.type === "compaction" && item.encrypted_content.startsWith("ccdx-compaction-v1:")));
-    assert.equal(records.length, 1);
-    assert.equal(compaction.snapshot().sources.some(source => source.native === "unavailable"), false);
-
-    const continuation = await call("/v1/responses", {
-      model,
-      stream: false,
-      input: [...compacted.output, { type: "message", role: "user", content: [{ type: "input_text", text: "next" }] }],
+      const continuation = await call("/v1/responses", {
+        model,
+        stream: false,
+        input: [...compacted.output, { type: "message", role: "user", content: [{ type: "input_text", text: "next" }] }],
+      });
+      assert.equal(continuation.status, 200);
+      await continuation.text();
+      assert.doesNotMatch(JSON.stringify(sent.at(-1).body), /ccdx-compaction-v1:/);
+      assert.match(JSON.stringify(sent.at(-1).body), /worker checked auth\.mjs/);
     });
-    assert.equal(continuation.status, 200);
-    await continuation.text();
-    assert.doesNotMatch(JSON.stringify(sent.at(-1).body), /ccdx-compaction-v1:/);
-    assert.match(JSON.stringify(sent.at(-1).body), /worker checked auth\.mjs/);
   }
 });
 
@@ -281,62 +292,36 @@ test("raw and Custom API /v1/responses/compact preserve structured content_filte
     // 1. Real Custom API adapter path: returns 400/422, X-Should-Retry: false, upstream_code: content_policy_violation, 0 summaries.
     let phase = "ok";
     const upstreamUrls = [];
-    const provider = createApiProvider({
-      config: {
-        id: "api_structured_filter_compact",
-        name: "Structured Filter Proxy",
-        base_url: "https://api.test",
-        endpoints: { responses: "https://api.test/v1/responses" },
-        models: [{ id: model, protocols: ["responses"], capabilities: { context_window: 16000 } }],
-      },
-      secrets: { get: async () => "synthetic-provider-key" },
-      env: {},
-      networkFactory: async () => ({
-        healthy: () => true,
-        close() {},
-        retire: async () => {},
-        async fetch(url) {
-          upstreamUrls.push(url);
-          if (url.endsWith("/responses/compact")) {
-            if (phase === "ok") {
-              return Response.json({
-                id: "resp_native_ok",
-                object: "response.compaction",
-                output: [{ type: "compaction", id: "cmp_ok", encrypted_content: "vendor-ok" }],
-              });
-            }
-            return Response.json(entry.upstreamBody, { status: entry.status });
+    await withApiAdapter({
+      id: "api_structured_filter_compact",
+      name: "Structured Filter Proxy",
+      secret: "synthetic-provider-key",
+      async fetch(url) {
+        upstreamUrls.push(url);
+        if (url.endsWith("/responses/compact")) {
+          if (phase === "ok") {
+            return Response.json({
+              id: "resp_native_ok",
+              object: "response.compaction",
+              output: [{ type: "compaction", id: "cmp_ok", encrypted_content: "vendor-ok" }],
+            });
           }
-          return event({
-            type: "response.completed",
-            response: {
-              id: "summary_unexpected",
-              object: "response",
-              status: "completed",
-              model,
-              output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "must not summarize" }] }],
-              usage: { input_tokens: 10, output_tokens: 4, input_tokens_details: { cached_tokens: 0 } },
-            },
-          });
-        },
-      }),
-    });
-    const compaction = createContextCompactionService({ recordUsageFn() {} });
-    const handler = createAdapterHandler({
-      codexClient: provider.client,
-      provider,
-      compaction,
-      compactionKey: () => key,
-      modelRegistry: { models: { data: [{ id: model, capabilities: { limits: { max_context_window_tokens: 16000 } } }] } },
-    });
-    const server = http.createServer(handler);
-    await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
-    try {
-      const postCompact = () => fetch(`http://127.0.0.1:${server.address().port}/v1/responses/compact`, {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ model, input, max_output_tokens: 1024 }),
-      });
+          return Response.json(entry.upstreamBody, { status: entry.status });
+        }
+        return event({
+          type: "response.completed",
+          response: {
+            id: "summary_unexpected",
+            object: "response",
+            status: "completed",
+            model,
+            output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "must not summarize" }] }],
+            usage: { input_tokens: 10, output_tokens: 4, input_tokens_details: { cached_tokens: 0 } },
+          },
+        });
+      },
+    }, async ({ call, compaction }) => {
+      const postCompact = () => call("/v1/responses/compact", { model, input, max_output_tokens: 1024 });
 
       const accepted = await postCompact();
       assert.equal(accepted.status, 200, entry.label);
@@ -356,13 +341,7 @@ test("raw and Custom API /v1/responses/compact preserve structured content_filte
       assert.deepEqual(upstreamUrls, ["https://api.test/v1/responses/compact", "https://api.test/v1/responses/compact"], entry.label);
       assert.equal(compaction.snapshot().summary_calls, 0, entry.label);
       assert.deepEqual(compaction.snapshot().sources, beforeSources, entry.label);
-    } finally {
-      server.closeAllConnections();
-      await new Promise(resolve => server.close(resolve));
-      handler.cleanup?.();
-      provider.close();
-      clearResponseHistoryForTests();
-    }
+    });
 
     // 2. Raw direct/Copilot adapter path: preserves verbatim 400/422, 0 summaries, no unavailable cache pollution.
     let summaryHits = 0;

@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { accessSettingsPath } from "../src/access-settings.mjs";
 import { repairCodexConfig } from "../src/codex-config-doctor.mjs";
 import { repairDoctor } from "../src/doctor-repair.mjs";
 import { runDoctor, collectDoctorChecks, inspectAdapterCompatibility, inspectGitHubTokenOnline } from "../src/doctor.mjs";
@@ -15,6 +17,28 @@ function fixture(t, content) {
   const file = path.join(home, ".codex", "config.toml");
   if (content !== undefined) { fs.mkdirSync(path.dirname(file), { recursive: true });fs.writeFileSync(file, content); }
   return { home, file, env: {} };
+}
+
+function repairOptions(home, env, overrides = {}) {
+  return {
+    home,
+    env,
+    command: () => ({ status: "not_applicable" }),
+    config: () => ({ status: "unchanged" }),
+    inspectConfig: () => [],
+    savedToken: () => "fixture",
+    predictionSettings: () => ({ enabled: false }),
+    ...overrides,
+  };
+}
+
+function continuationDbFixture(t, { mode } = {}) {
+  const f = fixture(t, initialCodexConfig(2026, "127.0.0.1"));
+  const env = { XDG_CONFIG_HOME: path.join(f.home, ".config") };
+  const file = path.join(path.dirname(accessSettingsPath({ home: f.home, env })), "antigravity-continuation.sqlite");
+  const dir = path.dirname(file);
+  fs.mkdirSync(dir, mode ? { recursive: true, mode } : { recursive: true });
+  return { home: f.home, env, file, dir };
 }
 
 test("Windows source checkouts are informational, not broken global command installations", async t => {
@@ -62,10 +86,10 @@ test("repairs run once, recheck owned results once, preserve credentials and dis
 
 test("partial repair reports a required App relaunch rather than claiming prediction visibility", async t => {
   const f = fixture(t);let fixes = 0;
-  const checks = await repairDoctor({ ...f, command: () => ({ status: "not_applicable" }), config: () => ({ status: "unchanged" }),
-    inspectConfig: () => [], savedToken: () => "fixture", predictionSettings: () => ({ enabled: true }),
-    fixPrediction: async () => { fixes++;return { status: "needs_app_relaunch" }; },
-  });
+  const checks = await repairDoctor(repairOptions(f.home, f.env, {
+    predictionSettings: () => ({ enabled: true }),
+    fixPrediction: async () => { fixes++; return { status: "needs_app_relaunch" }; },
+  }));
   assert.equal(fixes, 1);assert.equal(checks.at(-1).kind, "warn");
   assert.equal(checks.at(-1).result, "needs_app_relaunch");
   assert.match(checks.at(-1).message, /visibility is not verified/);
@@ -146,14 +170,7 @@ test("repairDoctor reclaims unreferenced Antigravity catalog slots only when Ant
   });
   store.close();
 
-  const baseRepairOptions = {
-    home: f.home, env,
-    command: () => ({ status: "not_applicable" }),
-    config: () => ({ status: "unchanged" }),
-    inspectConfig: () => [],
-    savedToken: () => "fixture",
-    predictionSettings: () => ({ enabled: false }),
-  };
+  const baseRepairOptions = repairOptions(f.home, env);
 
   // Running Antigravity refuses cleanup and leaves all 91 slots intact.
   const runningChecks = await repairDoctor({
@@ -242,49 +259,31 @@ test("doctor --fix cleans stale partial and verified-unused legacy unowned runti
   fs.utimesSync(incomplete, ancient, ancient);
 
   // If process inspection fails, complete legacy unowned runtimes are preserved (fail-closed).
-  const failClosed = await repairDoctor({
-    ...f,
+  const failClosed = await repairDoctor(repairOptions(f.home, f.env, {
     adapterRunning: false,
-    command: () => ({ status: "not_applicable" }),
-    config: () => ({ status: "unchanged" }),
-    inspectConfig: () => [],
-    savedToken: () => "fixture",
-    predictionSettings: () => ({ enabled: false }),
     listProcessCommands: async () => null,
-  });
+  }));
   assert.match(failClosed.find(check => check.id === "nightly-runtimes")?.message, /removed 1 stale directory/);
   assert.equal(fs.existsSync(incomplete), false);
   assert.equal(fs.existsSync(oldOrphan), true);
   assert.equal(fs.existsSync(activeOrphan), true);
 
   // While adapter is running and snapshot is post-boot, legacy unowned snapshot is preserved with needs_service_stop.
-  const runningPostBoot = await repairDoctor({
-    ...f,
+  const runningPostBoot = await repairDoctor(repairOptions(f.home, f.env, {
     adapterRunning: true,
     bootTimeMs: ancient.getTime() - 60_000,
-    command: () => ({ status: "not_applicable" }),
-    config: () => ({ status: "unchanged" }),
-    inspectConfig: () => [],
-    savedToken: () => "fixture",
-    predictionSettings: () => ({ enabled: false }),
     listProcessCommands: async () => [],
-  });
+  }));
   const runningCheck = runningPostBoot.find(check => check.id === "nightly-runtimes");
   assert.equal(runningCheck?.kind, "warn");
   assert.equal(runningCheck?.result, "needs_service_stop");
   assert.equal(fs.existsSync(oldOrphan), true);
 
   // With adapter stopped and verified process table, unused >24h orphan is reclaimed while active and recent survive.
-  const checks = await repairDoctor({
-    ...f,
+  const checks = await repairDoctor(repairOptions(f.home, f.env, {
     adapterRunning: false,
-    command: () => ({ status: "not_applicable" }),
-    config: () => ({ status: "unchanged" }),
-    inspectConfig: () => [],
-    savedToken: () => "fixture",
-    predictionSettings: () => ({ enabled: false }),
     listProcessCommands: async () => [`node ${path.join(activeOrphan, "codex-copilot-dx", "bin", "cli.mjs")}`],
-  });
+  }));
   const runtimeCheck = checks.find(check => check.id === "nightly-runtimes");
   assert.equal(runtimeCheck?.kind, "ok");
   assert.equal(runtimeCheck?.result, "fixed_verified");
@@ -317,28 +316,18 @@ test("doctor --fix refreshes stale native image host launchers before reclaiming
   fs.writeFileSync(launcherPath, `#!/bin/sh\n# CCDX native image host\nif [ -f '${snapEntry}' ]; then\n  exec '${process.execPath}' '${snapEntry}' '--codex' '${fakeCodex}' '--base-url' 'http://127.0.0.1:2026/v1' '--' "$@"\nfi\nexec '${fakeCodex}' "$@"\n`, { mode: 0o700 });
 
   // When launcher refresh fails (e.g. App unavailable), snapshot referenced by launcher must NOT be deleted.
-  const failedChecks = await repairDoctor({
-    home: f.home, env, platform: "darwin",
-    command: () => ({ status: "not_applicable" }),
-    config: () => ({ status: "unchanged" }),
-    inspectConfig: () => [],
-    savedToken: () => "fixture",
-    predictionSettings: () => ({ enabled: false }),
+  const failedChecks = await repairDoctor(repairOptions(f.home, env, {
+    platform: "darwin",
     inspectImageLauncher: opts => inspectImageHostLauncher({ ...opts, entry: stableEntry }),
     prepareImageLauncher: async () => { throw new Error("App unavailable"); },
     listProcessCommands: async () => [],
-  });
+  }));
   assert.equal(failedChecks.find(check => check.id === "image-host-launcher")?.kind, "warn");
   assert.equal(fs.existsSync(snapDir), true, "snapshot referenced by unrefreshed launcher must be excluded from pruning");
 
   // When launcher refresh succeeds, the wrapper updates to the installed entry and verified-unused snapshot is reclaimed.
-  const okChecks = await repairDoctor({
-    home: f.home, env, platform: "darwin",
-    command: () => ({ status: "not_applicable" }),
-    config: () => ({ status: "unchanged" }),
-    inspectConfig: () => [],
-    savedToken: () => "fixture",
-    predictionSettings: () => ({ enabled: false }),
+  const okChecks = await repairDoctor(repairOptions(f.home, env, {
+    platform: "darwin",
     inspectImageLauncher: opts => inspectImageHostLauncher({ ...opts, entry: stableEntry }),
     prepareImageLauncher: opts => prepareImageHostLaunch({
       ...opts,
@@ -348,38 +337,26 @@ test("doctor --fix refreshes stale native image host launchers before reclaiming
       exec: async () => ({ stdout: "codex-cli 0.166.0" }),
     }),
     listProcessCommands: async () => [],
-  });
+  }));
   assert.equal(okChecks.find(check => check.id === "image-host-launcher")?.result, "fixed_verified");
   assert.equal(okChecks.find(check => check.id === "nightly-runtimes")?.result, "fixed_verified");
   assert.equal(fs.existsSync(snapDir), false, "unreferenced stale snapshot should be cleaned after launcher refresh");
 
   // Custom non-CCDX launcher is preserved without overwriting.
   fs.writeFileSync(launcherPath, "#!/bin/sh\nexec /custom/codex \"$@\"\n", { mode: 0o700 });
-  const customChecks = await repairDoctor({
-    home: f.home, env, platform: "darwin",
-    command: () => ({ status: "not_applicable" }),
-    config: () => ({ status: "unchanged" }),
-    inspectConfig: () => [],
-    savedToken: () => "fixture",
-    predictionSettings: () => ({ enabled: false }),
-  });
+  const customChecks = await repairDoctor(repairOptions(f.home, env, { platform: "darwin" }));
   assert.equal(customChecks.find(check => check.id === "image-host-launcher")?.result, "preserved");
   assert.match(fs.readFileSync(launcherPath, "utf8"), /\/custom\/codex/);
 });
 
 test("doctor warns on legacy auto_vacuum=NONE continuation DB and doctor --fix migrates only when adapter is stopped", async t => {
-  const { DatabaseSync } = await import("node:sqlite");
-  const { accessSettingsPath } = await import("../src/access-settings.mjs");
-  const f = fixture(t, initialCodexConfig(2026, "127.0.0.1"));
-  const env = { XDG_CONFIG_HOME: path.join(f.home, ".config") };
-  const file = path.join(path.dirname(accessSettingsPath({ home: f.home, env })), "antigravity-continuation.sqlite");
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const { home, env, file } = continuationDbFixture(t);
   const db = new DatabaseSync(file);
   db.exec("PRAGMA auto_vacuum = NONE; CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO t VALUES (1, 'hello');");
   db.close();
 
   const doctorChecks = await collectDoctorChecks({
-    home: f.home, env, checkAdapter: false,
+    home, env, checkAdapter: false,
     inspectUpdateEnvironmentFn: () => ({ state: "matched" }),
     inspectCredentialPermissionsFn: () => "private",
   });
@@ -387,14 +364,7 @@ test("doctor warns on legacy auto_vacuum=NONE continuation DB and doctor --fix m
   assert.equal(warn?.kind, "warn");
   assert.equal(warn?.fix, "ccdx doctor --fix");
 
-  const baseRepair = {
-    home: f.home, env,
-    command: () => ({ status: "not_applicable" }),
-    config: () => ({ status: "unchanged" }),
-    inspectConfig: () => [],
-    savedToken: () => "fixture",
-    predictionSettings: () => ({ enabled: false }),
-  };
+  const baseRepair = repairOptions(home, env);
 
   // Running adapter refuses VACUUM migration.
   const busyChecks = await repairDoctor({ ...baseRepair, adapterRunning: true });
@@ -415,12 +385,7 @@ test("doctor warns on legacy auto_vacuum=NONE continuation DB and doctor --fix m
 });
 
 test("doctor warns on bloated auto_vacuum=2 continuation DB and stale recoveries, and doctor --fix compacts only when stopped", async t => {
-  const { DatabaseSync } = await import("node:sqlite");
-  const { accessSettingsPath } = await import("../src/access-settings.mjs");
-  const f = fixture(t, initialCodexConfig(2026, "127.0.0.1"));
-  const env = { XDG_CONFIG_HOME: path.join(f.home, ".config") };
-  const file = path.join(path.dirname(accessSettingsPath({ home: f.home, env })), "antigravity-continuation.sqlite");
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const { home, env, file } = continuationDbFixture(t);
   const db = new DatabaseSync(file);
   const oldAccessed = Date.now() - 10 * 86_400_000;
   db.exec(`
@@ -444,7 +409,7 @@ test("doctor warns on bloated auto_vacuum=2 continuation DB and stale recoveries
   assert.ok(sizeBefore > 32 * 1024 * 1024);
 
   const doctorChecks = await collectDoctorChecks({
-    home: f.home, env, checkAdapter: false,
+    home, env, checkAdapter: false,
     inspectUpdateEnvironmentFn: () => ({ state: "matched" }),
     inspectCredentialPermissionsFn: () => "private",
   });
@@ -458,14 +423,7 @@ test("doctor warns on bloated auto_vacuum=2 continuation DB and stale recoveries
   assert.match(staleWarn?.message || "", /1 stale recovery record older than 7 days/);
   assert.equal(staleWarn?.fix, "ccdx app antigravity recover --prune-stale");
 
-  const baseRepair = {
-    home: f.home, env,
-    command: () => ({ status: "not_applicable" }),
-    config: () => ({ status: "unchanged" }),
-    inspectConfig: () => [],
-    savedToken: () => "fixture",
-    predictionSettings: () => ({ enabled: false }),
-  };
+  const baseRepair = repairOptions(home, env);
 
   // Running adapter refuses VACUUM compaction.
   const busyChecks = await repairDoctor({ ...baseRepair, adapterRunning: true });
@@ -487,12 +445,7 @@ test("doctor warns on bloated auto_vacuum=2 continuation DB and stale recoveries
 });
 
 test("doctor aligns antigravity-stale-recoveries guidance with active running adapter owners", async t => {
-  const { DatabaseSync } = await import("node:sqlite");
-  const { accessSettingsPath } = await import("../src/access-settings.mjs");
-  const f = fixture(t, initialCodexConfig(2026, "127.0.0.1"));
-  const env = { XDG_CONFIG_HOME: path.join(f.home, ".config") };
-  const file = path.join(path.dirname(accessSettingsPath({ home: f.home, env })), "antigravity-continuation.sqlite");
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+  const { home, env, file } = continuationDbFixture(t);
   const db = new DatabaseSync(file);
   const oldAccessed = Date.now() - 10 * 86_400_000;
   db.exec(`
@@ -509,7 +462,7 @@ test("doctor aligns antigravity-stale-recoveries guidance with active running ad
   db.close();
 
   const runDoctor = gemini => collectDoctorChecks({
-    home: f.home,
+    home,
     env,
     checkAdapter: true,
     checkRunningAdapterFn: async () => ({
@@ -551,26 +504,12 @@ test("doctor aligns antigravity-stale-recoveries guidance with active running ad
 });
 
 test("doctor --fix surfaces continuation storage backup_failed cleanly and notes preserved backups on post-backup failure", async t => {
-  const { DatabaseSync } = await import("node:sqlite");
-  const { accessSettingsPath } = await import("../src/access-settings.mjs");
-  const f = fixture(t, initialCodexConfig(2026, "127.0.0.1"));
-  const env = { XDG_CONFIG_HOME: path.join(f.home, ".config") };
-  const file = path.join(path.dirname(accessSettingsPath({ home: f.home, env })), "antigravity-continuation.sqlite");
-  const dir = path.dirname(file);
-  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const { home, env, file, dir } = continuationDbFixture(t, { mode: 0o700 });
   const db = new DatabaseSync(file);
   db.exec("PRAGMA auto_vacuum = NONE; CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO t VALUES (1, 'hello');");
   db.close();
 
-  const baseRepair = {
-    home: f.home, env,
-    adapterRunning: false,
-    command: () => ({ status: "not_applicable" }),
-    config: () => ({ status: "unchanged" }),
-    inspectConfig: () => [],
-    savedToken: () => "fixture",
-    predictionSettings: () => ({ enabled: false }),
-  };
+  const baseRepair = repairOptions(home, env, { adapterRunning: false });
 
   // 1. Cross-platform injected backup_failed surfaces as a clear warning without crashing.
   const injectedChecks = await repairDoctor({
@@ -633,5 +572,5 @@ test("doctor --fix surfaces continuation storage backup_failed cleanly and notes
   assert.equal(postWarn?.kind, "warn");
   assert.equal(postWarn?.result, "needs_review");
   assert.match(postWarn?.message || "", new RegExp(`pre-migration backup preserved as ${preservedName}`));
-  assert.equal(postWarn?.message.includes(f.home), false, "message should report backup basename rather than full home path");
+  assert.equal(postWarn?.message.includes(home), false, "message should report backup basename rather than full home path");
 });

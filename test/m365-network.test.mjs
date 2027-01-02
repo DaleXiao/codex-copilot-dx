@@ -6,6 +6,7 @@ import { PassThrough } from "node:stream";
 import { setTimeout as delay } from "node:timers/promises";
 import { createM365Network, requestFetch } from "../src/providers/m365-network.mjs";
 import { m365NetworkDiagnostic, m365NetworkMessage, m365ProxyFailure } from "../src/providers/m365-network-diagnostic.mjs";
+import { raceTimeout } from "../test-support/timers.mjs";
 
 const target = "https://loki.delve.office.com/api/v1/llmapi/models";
 test("reported macOS exceptions work without any proxy-enable flags or a real HTTP request", async () => {
@@ -174,7 +175,7 @@ test("M365 caller AbortSignal cancels a stalled proxy CONNECT handshake promptly
   controller.abort(reason);
   await assert.rejects(pending, err => err === reason);
   assert.ok(Date.now() - started < 1000, "M365 proxy CONNECT abort must not wait for 30s timeout");
-  await Promise.race([peerClosed.promise, delay(1000).then(() => assert.fail("M365 proxy socket did not close promptly"))]);
+  await raceTimeout(peerClosed.promise, 1000, "M365 proxy socket did not close promptly", { fail: true });
   assert.equal(openSockets.size, 0);
   assert.equal(network.healthy(), true);
 });

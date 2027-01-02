@@ -7,28 +7,155 @@ import { dashboardLanguage } from "../test-support/dashboard-language.mjs";
 
 const html = readFileSync(new URL("../src/dashboard/index.html", import.meta.url), "utf8");
 const script = readFileSync(new URL("../src/dashboard/ui.js", import.meta.url), "utf8");
+const languageScript = readFileSync(new URL("../src/dashboard/language.js", import.meta.url), "utf8");
+const privacyScript = readFileSync(new URL("../src/dashboard/privacy.js", import.meta.url), "utf8");
+const featuresScript = readFileSync(new URL("../src/dashboard/features.js", import.meta.url), "utf8");
 const viewScripts = ["view-boundary", "status", "usage"].map(name => readFileSync(new URL(`../src/dashboard/${name}.js`, import.meta.url), "utf8")).join("\n");
 const renderScript = viewScripts + "\n" + script.split('\nelement("refresh").addEventListener(')[0]
   + script.slice(script.indexOf("function emptyTable("), script.indexOf("async function loadModels("));
 
-test("Antigravity overview uses common icons and reports local service separately from observed requests",()=>{
-  const nodes=new Map(),calls=[];
-  const createNode=()=>({textContent:"",children:[],attributes:{},setAttribute(key,value){this.attributes[key]=value},replaceChildren(...children){this.children=children},append(...children){this.children.push(...children)}});
-  const document={getElementById(id){if(!nodes.has(id))nodes.set(id,createNode());return nodes.get(id)},createElement:createNode};
-  const icons={kind:state=>state,set(target,key,kind){calls.push([key,kind]);target.textContent=dashboardLanguage.format(key)}};
-  const renderProviders=runInNewContext(`${renderScript}\nrenderProviders;`,{document,ccdxLanguage:dashboardLanguage,ccdxIcons:icons});
-  renderProviders({providers:[],gemini:{configured:true,enabled:true,route_observed:true,activity:{active:0}}});
-  const cells=nodes.get("provider-clients").children[0].children;
-  assert.deepEqual(calls,[["configured","configured"],["running","ok"]]);assert.equal(cells[3].textContent,"Running");assert.equal(cells[1].textContent,"Google + GitHub Copilot");
-  calls.length=0;renderProviders({providers:[],gemini:{configured:true,enabled:false,route_observed:false}});
-  assert.deepEqual(calls,[["access_paused","paused"],["running","ok"]]);
+const PRIVACY_PANEL_IDS = [
+  "privacy-settings", "privacy-enabled", "privacy-personal", "privacy-options",
+  "privacy-mode-balanced", "privacy-mode-strict", "privacy-mode-hint", "privacy-mode-confirm",
+  "privacy-mode-confirm-cancel", "privacy-mode-confirm-apply", "privacy-preview-box",
+  "privacy-cancel", "privacy-retry", "privacy-clear-cache", "privacy-remove",
+  "privacy-cache-size", "privacy-legacy-cache-note", "privacy-legacy-cache-actions",
+  "privacy-clear-legacy-cache", "privacy-legacy-cache-confirm", "privacy-legacy-cache-confirm-text",
+  "privacy-legacy-cache-confirm-cancel", "privacy-legacy-cache-confirm-apply",
+  "privacy-status", "privacy-device", "privacy-error", "privacy-dialog",
+  "privacy-dialog-mode-balanced", "privacy-dialog-mode-strict", "privacy-dialog-mode-hint",
+  "privacy-dialog-cancel", "privacy-dialog-confirm", "privacy-preview",
+  "privacy-text", "privacy-result", "privacy-preview-count", "refresh",
+];
+
+function createDashboardDom(extraNodeProps = {}, { documentProps = {} } = {}) {
+  const nodes = new Map();
+  const createNode = () => ({
+    textContent: "",
+    children: [],
+    attributes: {},
+    dataset: {},
+    hidden: false,
+    value: "",
+    closest() { return null; },
+    querySelectorAll() { return []; },
+    get lastElementChild() { return this.children.at(-1) || null; },
+    setAttribute(key, value) { this.attributes[key] = value; },
+    getAttribute(key) { return Object.hasOwn(this.attributes, key) ? this.attributes[key] : null; },
+    addEventListener(type, fn) { this[type] = fn; },
+    replaceChildren(...children) { this.children = children; },
+    append(...children) { this.children.push(...children); },
+    ...extraNodeProps,
+  });
+  const document = {
+    getElementById(id) {
+      if (!nodes.has(id)) nodes.set(id, createNode());
+      return nodes.get(id);
+    },
+    createElement: createNode,
+    ...documentProps,
+  };
+  return { nodes, document, createNode };
+}
+
+function createZhLanguage() {
+  const ctx = { document: { documentElement: {}, addEventListener() {} }, localStorage: { getItem: () => "zh" } };
+  runInNewContext(languageScript, ctx);
+  return {
+    format: ctx.ccdxLanguage.format,
+    set(target, key, values, attribute = "textContent") {
+      const value = ctx.ccdxLanguage.format(key, values);
+      if (attribute === "textContent") target.textContent = value;
+      else target.setAttribute(attribute, value);
+    },
+  };
+}
+
+async function mountPrivacyPanel({ ids = PRIVACY_PANEL_IDS, serverState, fetchImpl, timers } = {}) {
+  const nodes = new Map();
+  const makeNode = () => ({
+    textContent: "", value: "", checked: false, disabled: false, hidden: false, focused: false,
+    attributes: {}, listeners: {},
+    closest() { return null; },
+    setAttribute(k, v) { this.attributes[k] = v; },
+    getAttribute(k) { return this.attributes[k] ?? null; },
+    removeAttribute(k) { delete this.attributes[k]; },
+    addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); },
+    click() { for (const fn of this.listeners.click || []) fn(); },
+    trigger(type) { for (const fn of this.listeners[type] || []) fn(); },
+    focus() { this.focused = true; },
+    showModal() { this.open = true; },
+    close() { this.open = false; },
+  });
+  for (const id of ids) nodes.set(id, makeNode());
+  const context = {
+    document: {
+      visibilityState: "visible",
+      getElementById: id => nodes.get(id) || null,
+      addEventListener() {},
+      dispatchEvent() {},
+    },
+    window: { addEventListener() {} },
+    CustomEvent: class CustomEvent { constructor(type, detail) { this.type = type; this.detail = detail; } },
+    AbortSignal,
+    fetch: fetchImpl || (async () => ({ ok: true, json: async () => serverState })),
+    ccdxLanguage: dashboardLanguage,
+    setTimeout: timers ? (fn => { timers.push(fn); return timers.length; }) : (() => 1),
+    clearTimeout() {},
+  };
+  context.globalThis = context;
+  runInNewContext(privacyScript, context);
+  await new Promise(setImmediate);
+  return { nodes, context };
+}
+
+function mountFeaturesPanel({ min, max, change }) {
+  const nodes = new Map();
+  const makeNode = id => ({
+    id, value: "", valueAsNumber: NaN, disabled: false, checked: false, hidden: false,
+    dataset: {}, listeners: {},
+    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
+    checkValidity() { return Number.isSafeInteger(this.valueAsNumber) && this.valueAsNumber >= min && this.valueAsNumber <= max; },
+    contains() { return false; },
+    closest() { return null; },
+    querySelectorAll() { return []; },
+    replaceChildren() {},
+    append() {},
+    setAttribute() {},
+    getAttribute() { return null; },
+    removeAttribute() {},
+  });
+  const el = id => { if (!nodes.has(id)) nodes.set(id, makeNode(id)); return nodes.get(id); };
+  const localized = new Map();
+  const context = {
+    document: { activeElement: null, createElement: () => makeNode("dyn") },
+    window: { confirm: () => true },
+    ccdxLanguage: dashboardLanguage,
+    setTimeout,
+  };
+  runInNewContext(featuresScript, context);
+  const features = context.ccdxDashboardFeatures.create({
+    element: el,
+    localize(node, key) { localized.set(node.id, key); },
+    change,
+  });
+  return { el, localized, features };
+}
+
+test("Antigravity overview uses common icons and reports local service separately from observed requests", () => {
+  const { nodes, document } = createDashboardDom();
+  const calls = [];
+  const icons = { kind: state => state, set(target, key, kind) { calls.push([key, kind]); target.textContent = dashboardLanguage.format(key); } };
+  const renderProviders = runInNewContext(`${renderScript}\nrenderProviders;`, { document, ccdxLanguage: dashboardLanguage, ccdxIcons: icons });
+  renderProviders({ providers: [], gemini: { configured: true, enabled: true, route_observed: true, activity: { active: 0 } } });
+  const cells = nodes.get("provider-clients").children[0].children;
+  assert.deepEqual(calls, [["configured", "configured"], ["running", "ok"]]); assert.equal(cells[3].textContent, "Running"); assert.equal(cells[1].textContent, "Google + GitHub Copilot");
+  calls.length = 0; renderProviders({ providers: [], gemini: { configured: true, enabled: false, route_observed: false } });
+  assert.deepEqual(calls, [["access_paused", "paused"], ["running", "ok"]]);
 });
 
 test("provider status explains a local proxy failure with technical codes in its details", () => {
-  const nodes = new Map();
-  const createNode = () => ({ textContent: "", children: [], attributes: {}, setAttribute(key, value) { this.attributes[key] = value; },
-    replaceChildren(...children) { this.children = children; }, append(...children) { this.children.push(...children); } });
-  const document = { getElementById(id) { if (!nodes.has(id)) nodes.set(id, createNode());return nodes.get(id); }, createElement: createNode };
+  const { nodes, document } = createDashboardDom();
   const renderProviders = runInNewContext(`${renderScript}\nrenderProviders;`, { document, ccdxLanguage: dashboardLanguage });
   renderProviders({ providers: [{ id: "m365", name: "Microsoft 365", state: "unavailable", reason: "m365_proxy_settings_unsupported",
     network_diagnostic: { source: "system", stage: "proxy_config", cause_code: "proxy_bypass_invalid" } }] });
@@ -39,9 +166,7 @@ test("provider status explains a local proxy failure with technical codes in its
 });
 
 test("Overview formats the current-run token ratio without turning unknown values into zero", () => {
-  const nodes = new Map();
-  const createNode = () => ({ textContent: "", children: [], querySelectorAll() { return []; }, replaceChildren(...children) { this.children = children; }, append(...children) { this.children.push(...children); } });
-  const document = { getElementById(id) { if (!nodes.has(id)) nodes.set(id, createNode());return nodes.get(id); }, createElement: createNode };
+  const { nodes, document } = createDashboardDom();
   const render = runInNewContext(`${renderScript}\nrender;`, { document, ccdxLanguage: dashboardLanguage });
   for (const [rate, partial, expected] of [[2 / 3, false, "66.7%"], [0, false, "0.0%"], [0.25, true, "~25.0%"], [null, true, "—"], [undefined, false, "—"], [1.01, false, "—"], [-0.1, false, "—"]]) {
     render({ runtime_usage: { records: 2, input_tokens: 300, cached_input_tokens: 200, output_tokens: 10, cache_hit_rate: rate, cache_hit_rate_partial: partial } });
@@ -50,11 +175,7 @@ test("Overview formats the current-run token ratio without turning unknown value
 });
 
 test("request-context rows are lazy, bounded, text-only and distinguish missing values from zero", () => {
-  const nodes = new Map();
-  const createNode = () => ({ textContent: "", children: [], open: false, attributes: {}, setAttribute(key, value) { this.attributes[key] = value; },
-    addEventListener(type, callback) { this[type] = callback; },
-    replaceChildren(...children) { this.children = children; }, append(...children) { this.children.push(...children); } });
-  const document = { getElementById(id) { if (!nodes.has(id)) nodes.set(id, createNode()); return nodes.get(id); }, createElement: createNode };
+  const { nodes, document } = createDashboardDom({ open: false });
   const renderContext = runInNewContext(`${renderScript}\nrenderContext;`, { document, ccdxLanguage: dashboardLanguage });
   renderContext({ recent_requests: [
     { model: "gpt-6.1-sol", outcome: "completed", application: "codex_app", provider: "github", timings_ms: { finished: 120030 }, context: { payload_bytes: 1048576, images: 0, input_tokens: 150, context_window_tokens: 1000, client_tool_errors_received: 2, source_queue_ms: 20, body_queue: { wait_ms: 942, outcome: "admitted", reason: "exclusive_waiter", requested_bytes: 1048576, active_bytes: 4194304, limit_bytes: 33554432 } } },
@@ -116,10 +237,7 @@ test("request-context rows are lazy, bounded, text-only and distinguish missing 
 });
 
 test("Overview groups apps by their selected source without hiding sources or guessing an ambiguous choice", () => {
-  const nodes = new Map();
-  const createNode = () => ({ textContent: "", children: [], attributes: {}, setAttribute(key, value) { this.attributes[key] = value; },
-    replaceChildren(...children) { this.children = children; }, append(...children) { this.children.push(...children); } });
-  const document = { getElementById(id) { if (!nodes.has(id)) nodes.set(id, createNode());return nodes.get(id); }, createElement: createNode };
+  const { nodes, document } = createDashboardDom();
   const renderProviders = runInNewContext(`${renderScript}\nrenderProviders;`, { document, ccdxLanguage: dashboardLanguage });
   const providers = [
     { id: "github", name: "GitHub Copilot", clients: [{ id: "codex", name: "Codex App", selected: false, state: "configured" }] },
@@ -165,22 +283,7 @@ test("dashboard usage renders percentages, zero hits and unknown rates alongside
 test("dashboard shows active per-request caps separately from history occupancy", () => {
   assert.match(html, /Per-request limits<\/span><span id="body-limits">/);
   assert.match(html, /<strong id="history">—<\/strong><progress id="history-meter"/);
-  const nodes = new Map();
-  const createNode = () => ({
-    textContent: "",
-    value: 0,
-    children: [],
-    querySelectorAll() { return []; },
-    replaceChildren(...children) { this.children = children; },
-    append(child) { this.children.push(child); },
-  });
-  const document = {
-    getElementById(id) {
-      if (!nodes.has(id)) nodes.set(id, createNode());
-      return nodes.get(id);
-    },
-    createElement: createNode,
-  };
+  const { nodes, document } = createDashboardDom({ value: 0 });
   const data = {
     version: "test",
     requests: { total: 4, status_4xx: 1, status_5xx: 0, active: 1 },
@@ -212,9 +315,7 @@ test("dashboard shows active per-request caps separately from history occupancy"
 });
 
 test("dashboard timing shows its own sample counts and estimation boundary", () => {
-  const nodes = new Map();
-  const node = () => ({ textContent: "", children: [], open: false, querySelectorAll() { return []; }, replaceChildren() {}, append() {} });
-  const document = { getElementById(id) { if (!nodes.has(id)) nodes.set(id, node()); return nodes.get(id); }, createElement: node };
+  const { nodes, document } = createDashboardDom({ open: false });
   const render = runInNewContext(`${renderScript}\nrender;`, { document, ccdxLanguage: dashboardLanguage });
   render({ stream_performance: { by_route: { responses: { ttft_ms: { avg: 125, samples: 2 }, output_tokens_per_second: { avg: 178.6, samples: 1, unit: "token/s" } } } } });
   assert.equal(nodes.get("ttft").textContent, "125.0 ms / 2 samples");
@@ -228,9 +329,7 @@ test("dashboard timing shows its own sample counts and estimation boundary", () 
 });
 
 test("native prediction dashboard distinguishes bridge readiness from candidate visibility", () => {
-  const nodes = new Map();
-  const node = () => ({ textContent: "", children: [], querySelectorAll() { return []; }, replaceChildren() {}, append() {} });
-  const document = { getElementById(id) { if (!nodes.has(id)) nodes.set(id, node()); return nodes.get(id); }, createElement: node };
+  const { nodes, document } = createDashboardDom();
   const render = runInNewContext(`${renderScript}\nrender;`, { document, ccdxLanguage: dashboardLanguage });
   const prediction = { configured: true, bridge: "running", client_route: "observed", candidate: "displayed" };
   render({ client_integrations: { prediction } });
@@ -246,22 +345,16 @@ test("native prediction dashboard distinguishes bridge readiness from candidate 
   render({});assert.equal(nodes.get("prediction-preference").textContent, "Unknown");
 });
 
-test('known access refusals remain notices even when their separate notice entry has been evicted',()=>{
- const nodes=new Map(),createNode=()=>({textContent:'',children:[],querySelectorAll(){return[];},setAttribute(){},addEventListener(){},replaceChildren(...items){this.children=items;},append(...items){this.children.push(...items);}});
- const document={getElementById(id){if(!nodes.has(id))nodes.set(id,createNode());return nodes.get(id);},createElement:createNode};
- const render=runInNewContext(`${renderScript}\nrender;`,{document,ccdxLanguage:dashboardLanguage});
- render({stream_performance:{recent_requests:[{request_id:'blocked',at:'2026-10-26T01:00:00Z',model:'configured-but-disabled',failed:true,outcome:'unknown',origin:'client_validation',http_status:400,rejection_reason:'ccdx_model_not_selected'}]},http_errors:{actionable_recent:[],capability_recent:[]}});
- assert.match(nodes.get('failures').children[0].children[0].textContent,/No recent issues recorded/);
+test('known access refusals remain notices even when their separate notice entry has been evicted', () => {
+  const { nodes, document } = createDashboardDom();
+  const render = runInNewContext(`${renderScript}\nrender;`, { document, ccdxLanguage: dashboardLanguage });
+  render({ stream_performance: { recent_requests: [{ request_id: 'blocked', at: '2026-10-26T01:00:00Z', model: 'configured-but-disabled', failed: true, outcome: 'unknown', origin: 'client_validation', http_status: 400, rejection_reason: 'ccdx_model_not_selected' }] }, http_errors: { actionable_recent: [], capability_recent: [] } });
+  assert.match(nodes.get('failures').children[0].children[0].textContent, /No recent issues recorded/);
 });
 
 test("privacy failure details and copied diagnostics expose local privacy telemetry and backend", async () => {
-  const nodes = new Map();
+  const { nodes, document } = createDashboardDom({ open: true });
   let copied = "";
-  const createNode = () => ({ textContent: "", children: [], dataset: {}, attributes: {}, open: true,
-    querySelectorAll() { return []; }, setAttribute(key, value) { this.attributes[key] = value; },
-    addEventListener(type, fn) { this[type] = fn; },
-    replaceChildren(...items) { this.children = items; }, append(...items) { this.children.push(...items); } });
-  const document = { getElementById(id) { if (!nodes.has(id)) nodes.set(id, createNode());return nodes.get(id); }, createElement: createNode };
   const navigator = { clipboard: { async writeText(value) { copied = value; } } };
   const render = runInNewContext(`${renderScript}\nrender;`, { document, navigator, ccdxLanguage: dashboardLanguage });
   const request = {
@@ -304,22 +397,8 @@ test("privacy failure details and copied diagnostics expose local privacy teleme
 });
 
 test("non-timeout privacy failures and response-phase privacy errors localize cleanly and format backend/device", () => {
-  const nodes = new Map();
-  const createNode = () => ({ textContent: "", children: [], dataset: {}, attributes: {}, open: true,
-    querySelectorAll() { return []; }, setAttribute(key, value) { this.attributes[key] = value; },
-    addEventListener(type, fn) { this[type] = fn; },
-    replaceChildren(...items) { this.children = items; }, append(...items) { this.children.push(...items); } });
-  const document = { getElementById(id) { if (!nodes.has(id)) nodes.set(id, createNode());return nodes.get(id); }, createElement: createNode };
-  const zhContext = { document: { documentElement: {}, addEventListener() {} }, localStorage: { getItem: () => "zh" } };
-  runInNewContext(readFileSync(new URL("../src/dashboard/language.js", import.meta.url), "utf8"), zhContext);
-  const zhLanguage = {
-    format: zhContext.ccdxLanguage.format,
-    set(target, key, values, attribute = "textContent") {
-      const value = zhContext.ccdxLanguage.format(key, values);
-      if (attribute === "textContent") target.textContent = value;
-      else target.setAttribute(attribute, value);
-    },
-  };
+  const { nodes, document } = createDashboardDom({ open: true });
+  const zhLanguage = createZhLanguage();
   const render = runInNewContext(`${renderScript}\nrender;`, { document, ccdxLanguage: zhLanguage });
   const request = {
     request_id: "resp-priv-1", at: "2026-12-08T01:40:00.000Z", model: "gemini-4-carbon",
@@ -348,14 +427,7 @@ test("non-timeout privacy failures and response-phase privacy errors localize cl
 });
 
 test("recent request diagnostics report balanced partial and rules_only states with text counts", () => {
-  const nodes = new Map();
-  const createNode = () => ({ textContent: "", children: [], attributes: {}, hidden: false,
-    querySelectorAll() { return []; },
-    setAttribute(k, v) { this.attributes[k] = v; },
-    addEventListener(type, fn) { this[type] = fn; },
-    replaceChildren(...children) { this.children = children; },
-    append(...children) { this.children.push(...children); } });
-  const document = { getElementById(id) { if (!nodes.has(id)) nodes.set(id, createNode());return nodes.get(id); }, createElement: createNode };
+  const { nodes, document } = createDashboardDom();
   const render = runInNewContext(`${renderScript}\nrender;`, { document, ccdxLanguage: dashboardLanguage });
   render({
     local_privacy: { backend: "CPU", device: "CPU" },
@@ -383,32 +455,6 @@ test("recent request diagnostics report balanced partial and rules_only states w
 });
 
 test("privacy settings UI handles mode switching, strict-to-balanced confirmation, behind cooldown, and circuit breaker status", async () => {
-  const privacyScript = readFileSync(new URL("../src/dashboard/privacy.js", import.meta.url), "utf8");
-  const nodes = new Map();
-  const makeNode = () => ({
-    textContent: "", value: "", checked: false, disabled: false, hidden: false, attributes: {},
-    listeners: {},
-    closest() { return null; },
-    setAttribute(k, v) { this.attributes[k] = v; },
-    getAttribute(k) { return this.attributes[k] ?? null; },
-    removeAttribute(k) { delete this.attributes[k]; },
-    addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); },
-    click() { for (const fn of this.listeners.click || []) fn(); },
-    trigger(type) { for (const fn of this.listeners[type] || []) fn(); },
-    focus() {},
-    showModal() { this.open = true; },
-    close() { this.open = false; },
-  });
-  for (const id of [
-    "privacy-settings", "privacy-enabled", "privacy-personal", "privacy-options", "privacy-preview-box",
-    "privacy-mode-balanced", "privacy-mode-strict", "privacy-mode-hint", "privacy-mode-confirm",
-    "privacy-mode-confirm-cancel", "privacy-mode-confirm-apply", "privacy-cancel", "privacy-retry",
-    "privacy-remove", "privacy-status", "privacy-device", "privacy-error", "privacy-dialog",
-    "privacy-dialog-mode-balanced", "privacy-dialog-mode-strict", "privacy-dialog-mode-hint",
-    "privacy-dialog-cancel", "privacy-dialog-confirm", "privacy-preview", "privacy-text",
-    "privacy-result", "privacy-preview-count", "refresh",
-  ]) nodes.set(id, makeNode());
-
   const requests = [];
   let serverState = {
     enabled: true, personal: false, mode: "balanced", state: "ready", revision: "rev-1",
@@ -423,24 +469,7 @@ test("privacy settings UI handles mode switching, strict-to-balanced confirmatio
     return { ok: true, json: async () => serverState };
   };
   const timers = [];
-  const context = {
-    document: {
-      visibilityState: "visible",
-      getElementById: id => nodes.get(id) || null,
-      addEventListener() {},
-      dispatchEvent() {},
-    },
-    window: { addEventListener() {} },
-    CustomEvent: class CustomEvent { constructor(type, detail) { this.type = type;this.detail = detail; } },
-    AbortSignal,
-    fetch: fetchImpl,
-    ccdxLanguage: dashboardLanguage,
-    setTimeout: fn => { timers.push(fn);return timers.length; },
-    clearTimeout() {},
-  };
-  context.globalThis = context;
-  runInNewContext(privacyScript, context);
-  await new Promise(setImmediate);
+  const { nodes, context } = await mountPrivacyPanel({ fetchImpl, timers });
 
   // Behind window renders adaptive 2s fallback pill + alert.
   assert.match(nodes.get("privacy-status").textContent, /2s rules fallback \(48s\)/);
@@ -491,32 +520,6 @@ test("privacy settings UI handles mode switching, strict-to-balanced confirmatio
 });
 
 test("privacy settings UI renders cache size, clears cache, handles busy error, and keeps loading state on reload", async () => {
-  const privacyScript = readFileSync(new URL("../src/dashboard/privacy.js", import.meta.url), "utf8");
-  const nodes = new Map();
-  const makeNode = () => ({
-    textContent: "", value: "", checked: false, disabled: false, hidden: false, attributes: {},
-    listeners: {},
-    closest() { return null; },
-    setAttribute(k, v) { this.attributes[k] = v; },
-    getAttribute(k) { return this.attributes[k] ?? null; },
-    removeAttribute(k) { delete this.attributes[k]; },
-    addEventListener(type, fn) { (this.listeners[type] ??= []).push(fn); },
-    click() { for (const fn of this.listeners.click || []) fn(); },
-    trigger(type) { for (const fn of this.listeners[type] || []) fn(); },
-    focus() {},
-    showModal() { this.open = true; },
-    close() { this.open = false; },
-  });
-  for (const id of [
-    "privacy-settings", "privacy-enabled", "privacy-personal", "privacy-options", "privacy-preview-box",
-    "privacy-mode-balanced", "privacy-mode-strict", "privacy-mode-hint", "privacy-mode-confirm",
-    "privacy-mode-confirm-cancel", "privacy-mode-confirm-apply", "privacy-cancel", "privacy-retry",
-    "privacy-clear-cache", "privacy-cache-size", "privacy-legacy-cache-note", "privacy-remove", "privacy-status", "privacy-device",
-    "privacy-error", "privacy-dialog", "privacy-dialog-mode-balanced", "privacy-dialog-mode-strict",
-    "privacy-dialog-mode-hint", "privacy-dialog-cancel", "privacy-dialog-confirm", "privacy-preview",
-    "privacy-text", "privacy-result", "privacy-preview-count", "refresh",
-  ]) nodes.set(id, makeNode());
-
   const requests = [];
   let failCode = null;
   let serverState = {
@@ -541,24 +544,7 @@ test("privacy settings UI renders cache size, clears cache, handles busy error, 
     }
     return { ok: true, json: async () => serverState };
   };
-  const context = {
-    document: {
-      visibilityState: "visible",
-      getElementById: id => nodes.get(id) || null,
-      addEventListener() {},
-      dispatchEvent() {},
-    },
-    window: { addEventListener() {} },
-    CustomEvent: class CustomEvent { constructor(type, detail) { this.type = type;this.detail = detail; } },
-    AbortSignal,
-    fetch: fetchImpl,
-    ccdxLanguage: dashboardLanguage,
-    setTimeout: () => 1,
-    clearTimeout() {},
-  };
-  context.globalThis = context;
-  runInNewContext(privacyScript, context);
-  await new Promise(setImmediate);
+  const { nodes, context } = await mountPrivacyPanel({ fetchImpl });
 
   // Hidden when not downloaded and cache is empty.
   assert.equal(nodes.get("privacy-cache-size").hidden, true);
@@ -593,9 +579,8 @@ test("privacy settings UI renders cache size, clears cache, handles busy error, 
   nodes.get("privacy-remove").click();
   await new Promise(resolve => setTimeout(resolve, 10));
   assert.match(nodes.get("privacy-error").textContent, /Another CCDX instance is using the local privacy cache/i);
-  const zhCtx = { document: { documentElement: {}, addEventListener() {} }, localStorage: { getItem: () => "zh" } };
-  runInNewContext(readFileSync(new URL("../src/dashboard/language.js", import.meta.url), "utf8"), zhCtx);
-  assert.match(zhCtx.ccdxLanguage.format("privacy_shared_cache_busy"), /其他 CCDX 实例正在使用共享脱敏缓存/);
+  const zhLanguage = createZhLanguage();
+  assert.match(zhLanguage.format("privacy_shared_cache_busy"), /其他 CCDX 实例正在使用共享脱敏缓存/);
   failCode = null;
 
   // Successful clear_cache sends action and shows Loading locally (not "Not ready") while background reload runs.
@@ -617,7 +602,7 @@ test("privacy settings UI renders cache size, clears cache, handles busy error, 
   });
   assert.equal(nodes.get("privacy-legacy-cache-note").hidden, false);
   assert.match(nodes.get("privacy-legacy-cache-note").textContent, /7\.0 KiB.*1\.6\.16/i);
-  assert.match(zhCtx.ccdxLanguage.format("privacy_legacy_cache_preserved", { size: "7.0 KiB" }), /旧版共享缓存.*7\.0 KiB.*1\.6\.16/);
+  assert.match(zhLanguage.format("privacy_legacy_cache_preserved", { size: "7.0 KiB" }), /旧版共享缓存.*7\.0 KiB.*1\.6\.16/);
 
   // After remove, if legacy install remains untouched without legacy caches, still explain why legacy files remain.
   context.ccdxPrivacy.sync({
@@ -629,19 +614,11 @@ test("privacy settings UI renders cache size, clears cache, handles busy error, 
   });
   assert.equal(nodes.get("privacy-legacy-cache-note").hidden, false);
   assert.match(nodes.get("privacy-legacy-cache-note").textContent, /Legacy local privacy files.*1\.6\.16/i);
-  assert.match(zhCtx.ccdxLanguage.format("privacy_legacy_install_preserved"), /旧版脱敏遗留文件.*1\.6\.16/);
+  assert.match(zhLanguage.format("privacy_legacy_install_preserved"), /旧版脱敏遗留文件.*1\.6\.16/);
 });
 
 test("live activity updates preserve full-status panels and reset runtime metrics on instance change", () => {
-  const nodes = new Map();
-  const createNode = () => ({ textContent: "", children: [], hidden: false, open: true, value: "", attributes: {}, dataset: {},
-    closest() { return null; }, querySelectorAll() { return []; },
-    get lastElementChild() { return this.children.at(-1) || null; },
-    setAttribute(key, value) { this.attributes[key] = value; },
-    addEventListener(type, fn) { this[type] = fn; },
-    replaceChildren(...children) { this.children = children; },
-    append(...children) { this.children.push(...children); } });
-  const document = { getElementById(id) { if (!nodes.has(id)) nodes.set(id, createNode());return nodes.get(id); }, createElement: createNode };
+  const { nodes, document } = createDashboardDom({ open: true });
   const api = runInNewContext(`${renderScript}\n({ render, renderActivity });`, {
     document, ccdxLanguage: dashboardLanguage, location: { origin: "http://127.0.0.1:10099" },
   });
@@ -727,35 +704,10 @@ test("dashboard exposes Antigravity request-limit link and wires Copilot outboun
   assert.match(html, /id="gemini-request-limits"/);
   assert.match(html, /href="#system" id="gemini-open-limits" data-open-limits="1"/);
   assert.match(html, /id="upstream-body-limit" type="number" min="8" max="64" step="1"/);
-  const featuresScript = readFileSync(new URL("../src/dashboard/features.js", import.meta.url), "utf8");
-  const nodes = new Map();
-  const makeNode = id => ({
-    id, value: "", valueAsNumber: NaN, disabled: false, hidden: false, checked: false,
-    dataset: {}, listeners: {},
-    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
-    checkValidity() { return Number.isSafeInteger(this.valueAsNumber) && this.valueAsNumber >= 8 && this.valueAsNumber <= 64; },
-    contains() { return false; },
-    closest() { return null; },
-    querySelectorAll() { return []; },
-    replaceChildren() {},
-    append() {},
-    setAttribute() {},
-    getAttribute() { return null; },
-    removeAttribute() {},
-  });
-  const el = id => { if (!nodes.has(id)) nodes.set(id, makeNode(id)); return nodes.get(id); };
   const calls = [];
-  const context = {
-    document: { activeElement: null, createElement: () => makeNode("dyn") },
-    window: { confirm: () => true },
-    ccdxLanguage: dashboardLanguage,
-    setTimeout,
-  };
-  runInNewContext(featuresScript, context);
-  const localized = new Map();
-  const features = context.ccdxDashboardFeatures.create({
-    element: el,
-    localize(node, key) { localized.set(node.id, key); },
+  const { el, localized, features } = mountFeaturesPanel({
+    min: 8,
+    max: 64,
     async change(body) {
       calls.push(body);
       const mib = body.mib === null ? 30 : body.mib;
@@ -822,7 +774,6 @@ test("dashboard exposes Antigravity request-limit link and wires Copilot outboun
 });
 
 test("dashboard Codex request limits panel validates, saves, resets and locks compressed limit controls", async () => {
-  const featuresScript = readFileSync(new URL("../src/dashboard/features.js", import.meta.url), "utf8");
   const codexSection = html.slice(html.indexOf('data-view="codex"'), html.indexOf('data-view="claude"'));
   assert.match(codexSection, /id="codex-request-limits"/);
   assert.match(codexSection, /id="codex-raw-body-limit"[^>]*min="64"[^>]*max="256"/);
@@ -830,40 +781,10 @@ test("dashboard Codex request limits panel validates, saves, resets and locks co
   assert.match(codexSection, /id="codex-raw-body-limit-default"/);
   assert.match(codexSection, /id="codex-open-limits"[^>]*data-open-limits="1"/);
 
-  const nodes = new Map();
-  const makeNode = id => ({
-    id,
-    value: "",
-    valueAsNumber: NaN,
-    disabled: false,
-    checked: false,
-    hidden: false,
-    dataset: {},
-    listeners: {},
-    addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); },
-    checkValidity() { return Number.isSafeInteger(this.valueAsNumber) && this.valueAsNumber >= 64 && this.valueAsNumber <= 256; },
-    contains() { return false; },
-    closest() { return null; },
-    querySelectorAll() { return []; },
-    replaceChildren() {},
-    append() {},
-    setAttribute() {},
-    getAttribute() { return null; },
-    removeAttribute() {},
-  });
-  const el = id => { if (!nodes.has(id)) nodes.set(id, makeNode(id)); return nodes.get(id); };
   const calls = [];
-  const context = {
-    document: { activeElement: null, createElement: () => makeNode("dyn") },
-    window: { confirm: () => true },
-    ccdxLanguage: dashboardLanguage,
-    setTimeout,
-  };
-  runInNewContext(featuresScript, context);
-  const localized = new Map();
-  const features = context.ccdxDashboardFeatures.create({
-    element: el,
-    localize(node, key) { localized.set(node.id, key); },
+  const { el, localized, features } = mountFeaturesPanel({
+    min: 64,
+    max: 256,
     async change(body) {
       calls.push(body);
       const mib = body.mib === null ? 64 : body.mib;
@@ -1068,15 +989,7 @@ test("status table renderers skip identical DOM rebuilds across repeated SSE tic
 });
 
 test("failure history renders low-cardinality last.reason in the phase cell while keeping legacy rows unchanged", () => {
-  const nodes = new Map();
-  const createNode = () => ({ textContent: "", children: [], hidden: false, open: true, value: "", attributes: {}, dataset: {},
-    closest() { return null; }, querySelectorAll() { return []; },
-    get lastElementChild() { return this.children.at(-1) || null; },
-    setAttribute(key, value) { this.attributes[key] = value; },
-    addEventListener(type, fn) { this[type] = fn; },
-    replaceChildren(...children) { this.children = children; },
-    append(...children) { this.children.push(...children); } });
-  const document = { documentElement: { lang: "en" }, getElementById(id) { if (!nodes.has(id)) nodes.set(id, createNode());return nodes.get(id); }, createElement: createNode };
+  const { nodes, document } = createDashboardDom({ open: true }, { documentProps: { documentElement: { lang: "en" } } });
   const api = runInNewContext(`${renderScript}\n({ render });`, {
     document, ccdxLanguage: dashboardLanguage, location: { origin: "http://127.0.0.1:10099" },
   });
@@ -1104,34 +1017,6 @@ test("failure history renders low-cardinality last.reason in the phase cell whil
 });
 
 test("dashboard privacy legacy cache button requires inline confirmation and sends confirm_legacy in EN and ZH", async () => {
-  const privacyScript = readFileSync(new URL("../src/dashboard/privacy.js", import.meta.url), "utf8");
-  const nodes = new Map();
-  const makeNode = () => ({
-    hidden: false, disabled: false, checked: false, value: "", textContent: "", focused: false,
-    attributes: {}, listeners: new Map(),
-    setAttribute(k, v) { this.attributes[k] = v; },
-    getAttribute(k) { return this.attributes[k] ?? null; },
-    removeAttribute(k) { delete this.attributes[k]; },
-    addEventListener(type, fn) { this.listeners.set(type, fn); },
-    click() { this.listeners.get("click")?.(); },
-    focus() { this.focused = true; },
-    closest() { return null; },
-    showModal() {}, close() {},
-  });
-  for (const id of [
-    "privacy-settings", "privacy-enabled", "privacy-personal", "privacy-options",
-    "privacy-mode-balanced", "privacy-mode-strict", "privacy-mode-hint", "privacy-mode-confirm",
-    "privacy-mode-confirm-cancel", "privacy-mode-confirm-apply", "privacy-preview-box",
-    "privacy-cancel", "privacy-retry", "privacy-clear-cache", "privacy-remove",
-    "privacy-cache-size", "privacy-legacy-cache-note", "privacy-legacy-cache-actions",
-    "privacy-clear-legacy-cache", "privacy-legacy-cache-confirm", "privacy-legacy-cache-confirm-text",
-    "privacy-legacy-cache-confirm-cancel", "privacy-legacy-cache-confirm-apply",
-    "privacy-status", "privacy-device", "privacy-error", "privacy-dialog",
-    "privacy-dialog-mode-balanced", "privacy-dialog-mode-strict", "privacy-dialog-mode-hint",
-    "privacy-dialog-cancel", "privacy-dialog-confirm", "privacy-preview",
-    "privacy-text", "privacy-result", "privacy-preview-count", "refresh",
-  ]) nodes.set(id, makeNode());
-
   const requests = [];
   let failCode = null;
   let serverState = {
@@ -1140,12 +1025,8 @@ test("dashboard privacy legacy cache button requires inline confirmation and sen
     downloaded_bytes: 0, download_bytes: 100, pending_checks: 0, action_pending: false,
     cache: { total_bytes: 0, disk_bytes: 0, memory_bytes: 0, legacy_shared_bytes: 86 * 1048576, legacy_install_present: false, legacy_shared_preserved_reason: "legacy_unmanaged" },
   };
-  const context = {
-    document: { visibilityState: "visible", getElementById: id => nodes.get(id) || null, addEventListener() {}, dispatchEvent() {} },
-    window: { addEventListener() {} },
-    CustomEvent: class CustomEvent { constructor(type, detail) { this.type = type;this.detail = detail; } },
-    AbortSignal,
-    fetch: async (_url, init) => {
+  const { nodes } = await mountPrivacyPanel({
+    fetchImpl: async (_url, init) => {
       const body = init?.body ? JSON.parse(init.body) : null;
       if (body) requests.push(body);
       if (body?.action === "clear_legacy_cache") {
@@ -1158,13 +1039,7 @@ test("dashboard privacy legacy cache button requires inline confirmation and sen
       }
       return { ok: true, json: async () => serverState };
     },
-    ccdxLanguage: dashboardLanguage,
-    setTimeout: () => 1,
-    clearTimeout() {},
-  };
-  context.globalThis = context;
-  runInNewContext(privacyScript, context);
-  await new Promise(setImmediate);
+  });
 
   // Visible even when privacy-v2 is not_downloaded, with confirmation panel initially hidden.
   assert.equal(nodes.get("privacy-legacy-cache-actions").hidden, false);
@@ -1206,8 +1081,7 @@ test("dashboard privacy legacy cache button requires inline confirmation and sen
   assert.equal(nodes.get("privacy-legacy-cache-confirm").hidden, true);
 
   // Verify ZH copy.
-  const zhCtx = { document: { documentElement: {}, addEventListener() {} }, localStorage: { getItem: () => "zh" } };
-  runInNewContext(readFileSync(new URL("../src/dashboard/language.js", import.meta.url), "utf8"), zhCtx);
-  assert.match(zhCtx.ccdxLanguage.format("privacy_clear_legacy_cache"), /清理旧版缓存/);
-  assert.match(zhCtx.ccdxLanguage.format("privacy_clear_legacy_cache_confirm", { size: "86.0 MiB" }), /86\.0 MiB.*1\.6\.16/);
+  const zhLanguage = createZhLanguage();
+  assert.match(zhLanguage.format("privacy_clear_legacy_cache"), /清理旧版缓存/);
+  assert.match(zhLanguage.format("privacy_clear_legacy_cache_confirm", { size: "86.0 MiB" }), /86\.0 MiB.*1\.6\.16/);
 });

@@ -7,8 +7,10 @@ import { createHash } from "node:crypto";
 import {
   CODEX_BUNDLE_ID,
   CODEX_TEAM_ID,
+  defaultCodexAppCandidates,
   extractMachOResourceDirHashes,
   isAllowedCodexAppPath,
+  isTrustedCodexAppLocation,
   parseCodeResourcesFiles2,
   verifyMacCodexBundle,
 } from "../src/codex-macos-app.mjs";
@@ -306,4 +308,16 @@ test("installedPredictionApp discovers ~/Applications and LaunchServices bundles
   assert.equal(foundLs.executable, path.join(customApp, "Contents", "MacOS", "CodexDesktop"));
   assert.equal(isAllowedCodexAppPath(customApp, { home, applicationsRoot: emptyAppsRoot }), true);
   assert.equal(isAllowedCodexAppPath("/tmp/Evil.app", { home, applicationsRoot: emptyAppsRoot }), false);
+});
+
+test("macOS candidate and trust path checks preserve POSIX /Applications paths regardless of host home format", () => {
+  const candidates = defaultCodexAppCandidates({ home: "C:\\Users\\runneradmin" });
+  assert.equal(candidates[0], "/Applications/Codex.app");
+  assert.equal(candidates[1], "/Applications/ChatGPT.app");
+  assert.equal(isTrustedCodexAppLocation("/Applications/Codex.app", { home: "C:\\Users\\runneradmin" }), true);
+  assert.equal(isAllowedCodexAppPath("/Applications/ChatGPT.app", { home: "C:\\Users\\runneradmin" }), true);
+  assert.equal(isAllowedCodexAppPath("/Applications/Other.app", { home: "C:\\Users\\runneradmin" }), false);
+  assert.equal(isTrustedCodexAppLocation("/Applications/../tmp/Codex.app", { home: "/Users/alice" }), false);
+  assert.equal(isTrustedCodexAppLocation("/Users/alice/Applications/Codex.app", { home: "/Users/alice" }), true);
+  assert.equal(isAllowedCodexAppPath("/Users/alice/Applications/Codex.app", { home: "/Users/alice" }), true);
 });

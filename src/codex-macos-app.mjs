@@ -38,24 +38,29 @@ export function isSafeBundleExecutableName(name) {
 }
 
 export function defaultCodexAppCandidates({ home = os.homedir(), applicationsRoot = "/Applications" } = {}) {
+  const joinRoot = root => typeof root === "string" && root.startsWith("/") ? path.posix.join : path.join;
+  const joinAppRoot = joinRoot(applicationsRoot);
+  const joinHome = joinRoot(home);
   return [
-    path.join(applicationsRoot, "Codex.app"),
-    path.join(applicationsRoot, "ChatGPT.app"),
-    path.join(home, "Applications", "Codex.app"),
-    path.join(home, "Applications", "ChatGPT.app"),
+    joinAppRoot(applicationsRoot, "Codex.app"),
+    joinAppRoot(applicationsRoot, "ChatGPT.app"),
+    joinHome(home, "Applications", "Codex.app"),
+    joinHome(home, "Applications", "ChatGPT.app"),
   ];
 }
 
-function isWithinDirectory(root, target) {
-  const rel = path.relative(path.resolve(root), path.resolve(target));
-  return Boolean(rel) && !rel.startsWith("..") && !path.isAbsolute(rel);
+function isWithinPosixDirectory(root, target) {
+  if (typeof root !== "string" || !root.startsWith("/")) return false;
+  const rel = path.posix.relative(path.posix.resolve(root), path.posix.resolve(target));
+  return Boolean(rel) && !rel.startsWith("..") && !path.posix.isAbsolute(rel);
 }
 
 export function isTrustedCodexAppLocation(app, { home = os.homedir(), applicationsRoot = "/Applications" } = {}) {
   if (typeof app !== "string" || !app.startsWith("/") || /[\0\r\n]/.test(app) || !app.endsWith(".app")) return false;
   const normalized = path.posix.normalize(app);
   if (normalized !== app) return false;
-  return isWithinDirectory(applicationsRoot, app) || isWithinDirectory(path.join(home, "Applications"), app);
+  return isWithinPosixDirectory(applicationsRoot, app)
+    || (typeof home === "string" && home.startsWith("/") && isWithinPosixDirectory(path.posix.join(home, "Applications"), app));
 }
 
 // Known standard bundle paths are accepted without disk I/O (preserving unit

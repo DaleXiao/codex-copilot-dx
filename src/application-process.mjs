@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { installedWindowsPredictionAppAsync } from "./native-prediction-windows.mjs";
 import { inspectWindowsAntigravity } from "./windows-antigravity-app.mjs";
 import { macAntigravityBundles } from "./macos-antigravity-app.mjs";
+import { isSafeBundleExecutableName, lookupLaunchServicesCodexApp } from "./codex-macos-app.mjs";
 
 const execute = promisify(execFile);
 const definitions = {
@@ -62,17 +63,29 @@ export async function inspectApplicationProcesses({ platform = process.platform,
     }
     for (const [id, definition] of Object.entries(definitions)) {
       const installed = [];
-      for (const directory of [applicationsRoot, path.join(home, "Applications")]) for (const bundle of definition.bundles) {
-        const app = path.join(directory, bundle), file = path.join(app, "Contents/Info.plist");
-        try { await fs.access(file); } catch { continue; }
+      const inspectMacBundle = async (app, bundle = path.basename(app)) => {
+        const file = path.join(app, "Contents/Info.plist");
+        try { await fs.access(file); } catch { return; }
         const result = await exec("/usr/bin/plutil", ["-convert", "json", "-o", "-", file], { ...runOptions, maxBuffer: 65536 });
         const info = JSON.parse(result.stdout);
         const antigravity = id === "antigravity" ? macAntigravityBundles[bundle] : null;
         const identity = antigravity?.identifier ?? definition.id;
-        if (info.CFBundleIdentifier !== identity ||
-          !(antigravity ? antigravity.executable === info.CFBundleExecutable : definition.executables.includes(info.CFBundleExecutable))) continue;
-        if (antigravity) try { await fs.access(path.join(app, antigravity.helper)); } catch { continue; }
+        const validExecutable = antigravity ? antigravity.executable === info.CFBundleExecutable
+          : id === "codex" ? isSafeBundleExecutableName(info.CFBundleExecutable)
+          : definition.executables.includes(info.CFBundleExecutable);
+        if (info.CFBundleIdentifier !== identity || !validExecutable) return;
+        if (antigravity) try { await fs.access(path.join(app, antigravity.helper)); } catch { return; }
         installed.push({ app, target: app, identity, executable: path.join(app, "Contents/MacOS", info.CFBundleExecutable), version: info.CFBundleShortVersionString });
+      };
+      const seen = new Set();
+      for (const directory of [applicationsRoot, path.join(home, "Applications")]) for (const bundle of definition.bundles) {
+        const app = path.join(directory, bundle);
+        seen.add(app);
+        await inspectMacBundle(app, bundle);
+      }
+      if (id === "codex" && !installed.length) {
+        const lsApp = await lookupLaunchServicesCodexApp({ exec, home, applicationsRoot });
+        if (lsApp && !seen.has(lsApp)) await inspectMacBundle(lsApp);
       }
       const running = installed.filter(info => processes.some(row => row.command === info.executable));
       apps[id] = running.length > 1 ? { status: "multiple" } : running[0] || installed[0] || { status: "not_installed" };

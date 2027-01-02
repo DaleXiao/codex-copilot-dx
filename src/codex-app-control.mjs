@@ -1,18 +1,11 @@
 import { execFile } from "node:child_process";
 import os from "node:os";
-import path from "node:path";
 import { promisify } from "node:util";
 import { isPredictionPacUrl } from "./prediction-pac.mjs";
+import { CODEX_BUNDLE_ID, codexAppExecutablePaths, isAllowedCodexAppPath } from "./codex-macos-app.mjs";
 
 const execute = promisify(execFile);
-function supportedCodexApp(app, home = os.homedir()) {
-  return [
-    "/Applications/Codex.app",
-    "/Applications/ChatGPT.app",
-    path.join(home, "Applications", "Codex.app"),
-    path.join(home, "Applications", "ChatGPT.app"),
-  ].includes(app);
-}
+const supportedCodexApp = (app, home = os.homedir()) => isAllowedCodexAppPath(app, { home });
 
 // AppKit asks an existing application to quit normally or become active. It
 // never launches a new process and never force-quits an application.
@@ -20,12 +13,12 @@ const appScript = `ObjC.import("AppKit");
 function run(argv) {
   var app = $.NSRunningApplication.runningApplicationWithProcessIdentifier(Number(argv[0]));
   if (app.isNil()) return "absent";
-  if (ObjC.unwrap(app.bundleIdentifier) !== "com.openai.codex" || ObjC.unwrap(app.bundleURL.path) !== argv[1]) return "different";
+  if (ObjC.unwrap(app.bundleIdentifier) !== "${CODEX_BUNDLE_ID}" || ObjC.unwrap(app.bundleURL.path) !== argv[1]) return "different";
   var sent = argv[2] === "quit" ? app.terminate : app.activateWithOptions($.NSApplicationActivateIgnoringOtherApps);
   return sent ? "sent" : "refused";
 }`;
 
-export async function inspectCodexApp(app, hosts = [], { platform = process.platform, exec = execute, predictionPacUrl, home = os.homedir() } = {}) {
+export async function inspectCodexApp(app, hosts = [], { platform = process.platform, exec = execute, predictionPacUrl, home = os.homedir(), executable = null } = {}) {
   if (platform !== "darwin") return { status: "unsupported" };
   if (!supportedCodexApp(app, home)) throw new Error("Unrecognized Codex App path");
   const result = await exec("/bin/ps", ["-axo", "pid=,ppid=,comm="], { encoding: "utf8", timeout: 3000, maxBuffer: 4 * 1024 * 1024 });
@@ -34,7 +27,8 @@ export async function inspectCodexApp(app, hosts = [], { platform = process.plat
     const match = /^\s*(\d+)\s+(\d+)\s+(.+?)\s*$/.exec(line);
     if (match) processes.set(Number(match[1]), { pid: Number(match[1]), parent: Number(match[2]), command: match[3] });
   }
-  const matches = [...processes.values()].filter(row => [`${app}/Contents/MacOS/ChatGPT`, `${app}/Contents/MacOS/Codex`].includes(row.command));
+  const executables = codexAppExecutablePaths(app, executable);
+  const matches = [...processes.values()].filter(row => executables.includes(row.command));
   if (!matches.length) return { status: "stopped" };
   if (matches.length !== 1) return { status: "multiple" };
   const pid = matches[0].pid;

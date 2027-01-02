@@ -75,3 +75,59 @@ test("ordinary open or failed preflight never quits a running App", async t => {
   await assert.rejects(controlCodexLaunch("restart", { ...f.options, intent: "prediction", confirmed: false }), /Confirm/);
   assert.equal(f.counts().quits, 0);
 });
+
+test("app open refreshes prediction identity for the current bundle and keeps surviving add-ons decoupled", async t => {
+  const f = fixture(t, { image: true, prediction: true, pending: false });
+  const startCalls = [];
+  let launchedArgs = null;
+  const upgradedApp = "/Applications/Codex.app";
+  const native = { app: upgradedApp, executable: `${upgradedApp}/Contents/MacOS/Codex`, pacUrl: "http://127.0.0.1:4321/proxy.pac?v=2", prepareRoute: async () => {} };
+  const result = await controlCodexLaunch("open", {
+    ...f.options,
+    intent: "app",
+    prepare: async () => ({ app: upgradedApp, env: { CODEX_CLI_PATH: "/owned/cli" } }),
+    inspect: async () => ({ status: "stopped" }),
+    integration: {
+      configure: async () => {},
+      start: async opts => { startCalls.push(opts); return native; },
+      pacUrl: () => native.pacUrl,
+    },
+    launch: async value => { launchedArgs = value; return true; },
+  });
+  assert.equal(result.status, "opened_new_chat_required");
+  assert.deepEqual(startCalls, [{ autoSetup: false, recheckApp: true, expectedApp: upgradedApp }]);
+  assert.equal(launchedArgs.imageHost.env.CODEX_CLI_PATH, "/owned/cli");
+  assert.equal(launchedArgs.predictionPacUrl, native.pacUrl);
+  assert.equal(launchedArgs.predictionApp, upgradedApp);
+
+  // If image host fails while prediction succeeds, Codex still launches with prediction active and reports image_pending.
+  let predOnlyLaunch = null;
+  const imageFail = await controlCodexLaunch("open", {
+    ...f.options,
+    intent: "app",
+    prepare: async () => { throw new Error("cli unavailable"); },
+    discover: async () => ({ app: upgradedApp, executable: `${upgradedApp}/Contents/MacOS/Codex` }),
+    inspect: async () => ({ status: "stopped" }),
+    integration: { configure: async () => {}, start: async () => native, pacUrl: () => native.pacUrl },
+    launch: async value => { predOnlyLaunch = value; return true; },
+  });
+  assert.equal(imageFail.status, "opened_with_pending");
+  assert.equal(imageFail.image_pending, true);
+  assert.equal(imageFail.prediction_pending, undefined);
+  assert.equal(predOnlyLaunch.predictionPacUrl, native.pacUrl);
+
+  // If prediction fails while image host succeeds, Codex still launches with image host active and reports prediction_pending.
+  let imageOnlyLaunch = null;
+  const predFail = await controlCodexLaunch("open", {
+    ...f.options,
+    intent: "app",
+    prepare: async () => ({ app: upgradedApp, env: { CODEX_CLI_PATH: "/owned/cli" } }),
+    inspect: async () => ({ status: "stopped" }),
+    integration: { configure: async () => {}, start: async () => null, pacUrl: () => null },
+    launch: async value => { imageOnlyLaunch = value; return true; },
+  });
+  assert.equal(predFail.status, "opened_with_pending");
+  assert.equal(predFail.prediction_pending, true);
+  assert.equal(predFail.image_pending, undefined);
+  assert.equal(imageOnlyLaunch.imageHost.env.CODEX_CLI_PATH, "/owned/cli");
+});

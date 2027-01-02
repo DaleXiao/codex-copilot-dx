@@ -44,8 +44,8 @@ export async function controlCodexLaunch(operation, { intent = "image", integrat
   try { prediction = readPrediction(options); }
   catch { prediction = { enabled: false, configured: false, status: "unavailable" }; }
   const runtime = () => state?.snapshot();
-  const inspectApp = async app => {
-    const current = await inspect(app, runtime()?.hosts || [], { ...options, predictionPacUrl: integration?.pacUrl?.() });
+  const inspectApp = async (app, executable = null) => {
+    const current = await inspect(app, runtime()?.hosts || [], { ...options, ...(executable ? { executable } : {}), predictionPacUrl: integration?.pacUrl?.() });
     if (current.status === "running") {
       const imagePending = image.enabled && image.configured && image.selected_available && current.host !== "connected";
       const predictionPending = prediction.display_pending || prediction.configured && prediction.enabled && current.prediction_route !== "verified";
@@ -55,13 +55,13 @@ export async function controlCodexLaunch(operation, { intent = "image", integrat
   };
   if (operation === "check") {
     let app = { status: platform === "darwin" ? "unknown" : "unsupported" };
-    if (platform === "darwin") try { app = await inspectApp((await discover(options)).app); } catch { /* Unknown is not stopped. */ }
+    if (platform === "darwin") try { const found = await discover(options);app = await inspectApp(found.app, found.executable); } catch { /* Unknown is not stopped. */ }
     return { status: "checked", app: publicAppState(app), prediction, image: { enabled: image.enabled, availability: image.availability } };
   }
   if (operation === "focus") {
     if (platform !== "darwin") return { status: "unsupported", app: { status: "unsupported" } };
     let app, current;
-    try { app = (await discover(options)).app;current = await inspectApp(app); }
+    try { const found = await discover(options);app = found.app;current = await inspectApp(app, found.executable); }
     catch { return { status: "app_check_failed", app: { status: "unknown" } }; }
     if (current.status !== "running") return { status: "app_not_running", app: publicAppState(current) };
     let result;
@@ -80,10 +80,26 @@ export async function controlCodexLaunch(operation, { intent = "image", integrat
     catch (error) { if (intent === "image") throw error;imageWarning = true;imagePrepFailed = true; }
     if (!imageHost) { if (intent === "image") return { status: "unsupported", prepared: false };imageWarning = true;imagePrepFailed = true; }
   }
-  let app = imageHost?.app;
-  if (!app) { try { app = (await discover(options)).app; } catch { return { status: "app_check_failed", prepared: false }; } }
+  let app = imageHost?.app, executable = null;
+  if (!app) {
+    try {
+      const found = await discover(options);
+      app = found.app;executable = found.executable || null;
+    } catch {
+      if (operation === "open" && intent === "app" && platform === "darwin") {
+        const opened = await launch({ env, imageHost });
+        if (!opened) return { status: "open_failed", prepared: Boolean(imageHost), runtime: runtime(), app: { status: "unknown" } };
+        const imagePending = image.enabled && !imageHost;
+        const predictionPending = prediction.enabled;
+        return { status: imagePending || predictionPending ? "opened_with_pending" : "opened_new_chat_required",
+          prepared: Boolean(imageHost), runtime: runtime(), app: { status: "unknown" },
+          ...(imagePending ? { image_pending: true } : {}), ...(predictionPending ? { prediction_pending: true } : {}) };
+      }
+      return { status: "app_check_failed", prepared: false };
+    }
+  }
   let current;
-  try { current = await inspectApp(app); } catch { return { status: "app_check_failed", prepared: true }; }
+  try { current = await inspectApp(app, executable); } catch { return { status: "app_check_failed", prepared: true }; }
   if (current.status === "unsupported") return { status: "unsupported", prepared: true };
   if (current.status === "multiple") return { status: "multiple_apps", prepared: true, app: publicAppState(current) };
   if (!["running", "stopped"].includes(current.status)) return { status: "app_check_failed", prepared: true };
@@ -94,14 +110,19 @@ export async function controlCodexLaunch(operation, { intent = "image", integrat
   if (operation === "restart" && current.status === "running" && !current.needs_restart) return { status: "already_connected", prepared: true, app: publicAppState(current) };
   // Never lose a currently connected image host due to a failed preparation.
   if (imagePrepFailed && current.status === "running" && current.host === "connected") return { status: "image_unavailable", prepared: true, app: publicAppState(current) };
-  const native = await integration.start({ autoSetup: intent !== "app" });
+  let native = null;
+  try { native = await integration.start({ autoSetup: intent !== "app", recheckApp: true, expectedApp: app }); }
+  catch (error) { if (intent !== "app") throw error; }
   if (intent !== "app" && prediction.status === "unavailable") return { status: "prediction_unavailable", prepared: true, app: publicAppState(current) };
   if (intent !== "app" && !native && prediction.configured && prediction.enabled) return { status: "prediction_unavailable", prepared: true, app: publicAppState(current) };
   await native?.prepareRoute?.();
-  if (native?.pacUrl && native.app && native.app !== app) return { status: "app_route_conflict", prepared: true };
+  if (native?.pacUrl && native.app && native.app !== app) {
+    if (intent !== "app") return { status: "app_route_conflict", prepared: true };
+    native = null;
+  }
   if (operation === "restart") {
     const previous = current;
-    try { current = await inspectApp(app); } catch { return { status: "app_check_failed", prepared: true }; }
+    try { current = await inspectApp(app, executable); } catch { return { status: "app_check_failed", prepared: true }; }
     if (current.status === "running" && !current.needs_restart) return { status: "already_connected", prepared: true, app: publicAppState(current) };
     if (!["running", "stopped"].includes(current.status) || current.status === "running" && (previous.status !== "running" || current.pid !== previous.pid)) {
       return { status: "app_changed", prepared: true, app: publicAppState(current) };
@@ -114,7 +135,7 @@ export async function controlCodexLaunch(operation, { intent = "image", integrat
       if (!["sent", "absent"].includes(requested)) return { status: "quit_refused", prepared: true, app: publicAppState(current) };
       const deadline = now() + quitTimeoutMs;
       do {
-        try { current = await inspectApp(app); } catch { return { status: "app_check_failed", prepared: true }; }
+        try { current = await inspectApp(app, executable); } catch { return { status: "app_check_failed", prepared: true }; }
         if (current.status === "stopped") break;
         if (current.status !== "running" || current.pid !== originalPid) return { status: "app_changed", prepared: true, app: publicAppState(current) };
         if (now() >= deadline) return { status: "quit_timeout", prepared: true, app: publicAppState(current) };
@@ -123,10 +144,12 @@ export async function controlCodexLaunch(operation, { intent = "image", integrat
     }
   }
   const predictionReady = await applyPendingPrediction(options, nativeOperation);
-  const opened = await launch({ env, imageHost, predictionPacUrl: native?.pacUrl, predictionApp: native?.app,
+  const predictionPending = !predictionReady || (intent === "app" && prediction.configured && prediction.enabled && !native?.pacUrl);
+  const opened = await launch({ env, home: options.home, imageHost, predictionPacUrl: native?.pacUrl, predictionApp: native?.app,
+    predictionExecutable: native?.executable || executable,
     predictionProfile: native?.profile, preparePredictionRoute: () => native?.prepareRoute?.(),
     onPredictionRoute: value => integration.launched?.(value) });
-  return { status: opened ? !predictionReady || imageWarning ? "opened_with_pending" : "opened_new_chat_required" : "open_failed",
-    prepared: true, runtime: runtime(), app: { status: "unknown" }, ...(opened && !predictionReady ? { prediction_pending: true } : {}),
+  return { status: opened ? predictionPending || imageWarning ? "opened_with_pending" : "opened_new_chat_required" : "open_failed",
+    prepared: true, runtime: runtime(), app: { status: "unknown" }, ...(opened && predictionPending ? { prediction_pending: true } : {}),
     ...(opened && imageWarning ? { image_pending: true } : {}) };
 }

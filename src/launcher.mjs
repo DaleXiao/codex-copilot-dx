@@ -6,19 +6,12 @@ import { installedWindowsPredictionApp, windowsPredictionAppProcesses } from "./
 import { status } from "./status.mjs";
 import { isPredictionPacUrl } from "./prediction-pac.mjs";
 import { readUserSettings } from "./user-settings.mjs";
+import { CODEX_BUNDLE_ID, codexAppExecutablePaths, defaultCodexAppCandidates, isAllowedCodexAppPath } from "./codex-macos-app.mjs";
 
 export { ensureAuth } from "./auth.mjs";
 
 // Prefer the Codex bundle identifier, then fall back to its known app paths.
-const CODEX_BUNDLE_ID = "com.openai.codex";
-function appPathCandidates(home = os.homedir()) {
-  return [
-    "/Applications/Codex.app",
-    "/Applications/ChatGPT.app",
-    path.join(home, "Applications", "Codex.app"),
-    path.join(home, "Applications", "ChatGPT.app"),
-  ];
-}
+const appPathCandidates = (home = os.homedir()) => defaultCodexAppCandidates({ home });
 
 export function autoLaunchEnabled(env = process.env, options = {}) {
   const raw = env.CCDX_AUTO_LAUNCH;
@@ -31,7 +24,7 @@ function tryOpen(args, { spawnImpl = spawn } = {}) {
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawnImpl("open", args, { stdio: "ignore" });
+      child = spawnImpl("/usr/bin/open", args, { stdio: "ignore" });
     } catch {
       resolve(false);
       return;
@@ -46,14 +39,15 @@ export function launchAttempts({ home = os.homedir() } = {}) {
   return [["-b", CODEX_BUNDLE_ID], ...appPathCandidates(home).map((candidate) => [candidate])];
 }
 
-export function macPredictionAppProcesses(app, { exec = execFileSync, home = os.homedir() } = {}) {
-  if (!appPathCandidates(home).includes(app)) throw new Error("Unknown macOS prediction App");
+export function macPredictionAppProcesses(app, { exec = execFileSync, home = os.homedir(), executable = null } = {}) {
+  if (!isAllowedCodexAppPath(app, { home })) throw new Error("Unknown macOS prediction App");
   const options = { encoding: "utf8", timeout: 2000, maxBuffer: 1024 * 1024 };
   const listing = exec("/bin/ps", ["-axo", "pid=,comm="], options);
+  const executables = codexAppExecutablePaths(app, executable);
   const rows = [];
   for (const line of listing.split("\n")) {
     const match = line.match(/^\s*(\d+)\s+(.+?)\s*$/);
-    if (!match || ![`${app}/Contents/MacOS/ChatGPT`, `${app}/Contents/MacOS/Codex`].includes(match[2])) continue;
+    if (!match || !executables.includes(match[2])) continue;
     const pid = Number(match[1]);
     try {
       const args = exec("/bin/ps", ["-p", String(pid), "-o", "args="], options);
@@ -67,7 +61,7 @@ export function macPredictionAppProcesses(app, { exec = execFileSync, home = os.
   return rows;
 }
 
-export async function openCodex({ env = process.env, spawnImpl = spawn, platform = process.platform, predictionPacUrl = null, predictionApp = null, predictionProfile = null, imageHost = null,
+export async function openCodex({ env = process.env, home = os.homedir(), spawnImpl = spawn, platform = process.platform, predictionPacUrl = null, predictionApp = null, predictionExecutable = null, predictionProfile = null, imageHost = null,
   preparePredictionRoute, persistedPredictionRoute = false, onPredictionRoute = () => {}, log = console.log,
   resolveWindowsApp = installedWindowsPredictionApp, windowsAppProcesses = windowsPredictionAppProcesses,
   macAppProcesses = macPredictionAppProcesses } = {}) {
@@ -133,15 +127,15 @@ export async function openCodex({ env = process.env, spawnImpl = spawn, platform
   const imageArgs = platform === "darwin" && imageHost?.env?.CODEX_CLI_PATH
     ? ["--env", "CODEX_CLI_PATH=" + imageHost.env.CODEX_CLI_PATH, "--env", "CCDX_IMAGE_HOST_SOURCE=ccdx_launch"] : [];
   if (imageArgs.length) log(status("info", "Image host configured for the next Codex launch and new chats; a running App is not restarted"));
-  const appCandidates = appPathCandidates();
-  const imageApp = imageArgs.length && appCandidates.includes(imageHost.app) ? imageHost.app : null;
+  const imageApp = imageArgs.length && isAllowedCodexAppPath(imageHost.app, { home }) ? imageHost.app : null;
   const warnRunningImageApp = () => log(status("warn", "Codex is already running. If the image tool is missing, fully quit the App and start it through CCDX."));
   const extraArgs = isPredictionPacUrl(predictionPacUrl)
-    && appCandidates.includes(predictionApp)
+    && isAllowedCodexAppPath(predictionApp, { home })
     ? ["--args", `--proxy-pac-url=${predictionPacUrl}`] : [];
+  const inspectMacProcesses = app => predictionExecutable ? macAppProcesses(app, { home, executable: predictionExecutable }) : macAppProcesses(app);
   if (extraArgs.length) {
     try {
-      const running = macAppProcesses(predictionApp);
+      const running = inspectMacProcesses(predictionApp);
       if (running.length) {
         if (imageApp === predictionApp) warnRunningImageApp();
         if (running.length === 1 && running[0].readable && running[0].route === predictionPacUrl) {
@@ -157,7 +151,7 @@ export async function openCodex({ env = process.env, spawnImpl = spawn, platform
         onPredictionRoute("unverified");log(status("warn", "Could not open Codex App"));return false;
       }
       for (let attempt = 0; attempt < 10; attempt++) {
-        const actual = macAppProcesses(predictionApp);
+        const actual = inspectMacProcesses(predictionApp);
         if (actual.length === 1 && actual[0].readable && actual[0].route === predictionPacUrl) {
           onPredictionRoute("verified");log(status("info", "Codex opened"));return true;
         }
@@ -174,7 +168,7 @@ export async function openCodex({ env = process.env, spawnImpl = spawn, platform
     try { if (macAppProcesses(imageApp).length) warnRunningImageApp(); }
     catch { log(status("warn", "Could not check the running Codex App. If the image tool is missing, start the App through CCDX after quitting it.")); }
   }
-  const attempts = imageApp ? [[imageApp]] : launchAttempts();
+  const attempts = imageApp ? [[imageApp]] : launchAttempts({ home });
   for (const attempt of attempts) {
     const args = [...attempt, ...imageArgs, ...extraArgs];
     if (await tryOpen(args, { spawnImpl })) {

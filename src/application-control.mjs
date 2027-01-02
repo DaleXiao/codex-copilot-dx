@@ -73,7 +73,11 @@ export function createApplicationControl({ providerRuntime, clientIntegration, i
     let state = await check(id, true), app = cached?.apps[id];
     const originalApp = app;
     if (operation === "restart" && expectedPid !== undefined && (expectedPid !== app?.pid || expectedStarted !== app?.started)) return { status: "app_changed", app: state };
-    if (["unknown", "multiple", "unsupported", "not_installed"].includes(state.status)) return { status: state.status, app: state };
+    const canUseCodexOpenFallback = id === "codex" && platform === "darwin" && Boolean(openCodexApp);
+    if (["unknown", "multiple", "unsupported", "not_installed"].includes(state.status)
+      && !(operation === "open" && canUseCodexOpenFallback && ["unknown", "not_installed"].includes(state.status))) {
+      return { status: state.status, app: state };
+    }
     if (state.status === "starting") return { status: "opening", app: state };
     if (platform === "win32" && id === "antigravity" && state.status === "running") {
       const verified = await inspectGemini({ ...options, app: app.app });
@@ -110,12 +114,13 @@ export function createApplicationControl({ providerRuntime, clientIntegration, i
       if (app?.status !== "stopped") return { status: "quit_timeout", app: states[id] };
     }
     if (id !== "antigravity") await providerRuntime?.prepareApplication?.(id);
-    let opened = true, handled = false;
+    let opened = true, handled = false, codexResult;
     if (id === "codex" && openCodexApp) {
       const result = await openCodexApp();
       if (result) {
         if (result.status === "already_connected") return { status: "focused", app: await check(id, true) };
         if (!["opened_new_chat_required", "opened_with_pending", "opened"].includes(result.status)) return { ...result, app: states[id] };
+        codexResult = result;
         handled = true;
       }
     }
@@ -142,7 +147,9 @@ export function createApplicationControl({ providerRuntime, clientIntegration, i
     if (id === "antigravity") setAntigravityLaunch(launched);
     evidence.clear(id);starting.set(id, now() + 10000);states[id] = { ...states[id], inspection: ++inspection, status: "starting", connection: "pending", needs_reload: false,
       ...(launched ? { launch_mode: launched.mode } : {}) };
-    return { status: "opened", app: states[id], ...(launched ? { mode: launched.mode } : {}) };
+    return { status: "opened", app: states[id], ...(launched ? { mode: launched.mode } : {}),
+      ...(codexResult?.image_pending ? { image_pending: true } : {}),
+      ...(codexResult?.prediction_pending ? { prediction_pending: true } : {}) };
   }
   function setAntigravityLaunch(next) {
     if (antigravityLaunch?.gateway && antigravityLaunch !== next) {

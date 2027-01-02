@@ -15,9 +15,11 @@ export function createClientIntegration({ port, host, home, env, platform, info 
   inspectImageLauncher, prepareImageLauncher, imageDock,
   startPrediction = async options => {
     const preparation = options.environment ? { configured: true, environment: options.environment }
-      : await runPredictionOperation("startup", { autoSetup: options.autoSetup, env: process.env, platform: process.platform });
+      : await runPredictionOperation("startup", { autoSetup: options.autoSetup,
+        ...(home ? { home } : {}), env: env || process.env, platform: platform || process.platform });
     if (!preparation.configured) { options.state?.configure(false);return null; }
-    return (await import("./native-prediction.mjs")).startNativePrediction({ ...options, autoSetup: false, environment: preparation.environment });
+    return (await import("./native-prediction.mjs")).startNativePrediction({ ...(home ? { home } : {}), ...(env ? { env } : {}), ...(platform ? { platform } : {}),
+      ...options, autoSetup: false, environment: preparation.environment });
   } } = {}) {
   const prediction = createPredictionState();
   const integrationOptions = { ...(home ? { home } : {}), ...(env ? { env } : {}), ...(platform ? { platform } : {}) };
@@ -133,10 +135,28 @@ export function createClientIntegration({ port, host, home, env, platform, info 
       retireImages();
       return { imageEnabled: servicePreferences().image_enabled, imageMcpSkipped: false, compressionSetup: runInBackground(ensureCodexThreadCompression) };
     },
-    start({ autoSetup = true } = {}) { return serialize("start", async () => {
+    start({ autoSetup = true, recheckApp = false, expectedApp = null } = {}) { return serialize(recheckApp ? "start_for_app" : "start", async () => {
       try {
-        native ||= await startPredictionBridge(undefined, undefined, autoSetup);
-      } catch (error) { prediction.unavailable(error); warning(`${error.message}. Core startup will continue.`); }
+        if (native && !native.healthy?.()) {
+          const expectedPort = Number(new URL(native.pacUrl).port);
+          await native.close();native = null;
+          native = await startPredictionBridge(expectedPort, undefined, autoSetup);
+        } else if (native && (native.appCurrent?.() === false || (recheckApp && expectedApp && native.app !== expectedApp))) {
+          if (typeof native.refreshApp === "function") {
+            await native.refreshApp({ expectedApp });
+          } else {
+            const expectedPort = Number(new URL(native.pacUrl).port);
+            await native.close();native = null;
+            native = await startPredictionBridge(expectedPort, undefined, autoSetup);
+          }
+        } else {
+          native ||= await startPredictionBridge(undefined, undefined, autoSetup);
+        }
+      } catch (error) {
+        if (!native?.healthy?.()) prediction.unavailable(error);
+        warning(`${error.message}. Core startup will continue.`);
+        return native?.healthy?.() ? native : null;
+      }
       return native;
     }); },
     fix() { return serialize("fix", async () => {
@@ -158,7 +178,10 @@ export function createClientIntegration({ port, host, home, env, platform, info 
         }
       }
       try {
-        if (!native?.healthy() || native.enabled?.() === false || native.appCurrent?.() === false || environmentCheck?.changed) {
+        if (native?.healthy() && native.enabled?.() !== false && !environmentCheck?.changed && native.appCurrent?.() === false && typeof native.refreshApp === "function") {
+          await native.refreshApp();
+          if (environmentCheck) prediction.environment(environmentCheck.next.summary);
+        } else if (!native?.healthy() || native.enabled?.() === false || native.appCurrent?.() === false || environmentCheck?.changed) {
           const expectedPort = native ? Number(new URL(native.pacUrl).port) : undefined;
           await native?.close();native = null;
           native = await startPredictionBridge(expectedPort, environmentCheck?.next);restarted = Boolean(native);

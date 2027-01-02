@@ -299,6 +299,36 @@ test("App identity/profile changes and concurrent compatibility preferences do n
   assert.equal(readPredictionSettings(opts).enabled, false);
 });
 
+test("live refreshApp adopts macOS overwrite bundle switch without restarting bridge or changing port/trust", { skip: process.platform === "win32" }, async t => {
+  const opts = fixture(t), paths = predictionPaths(opts);
+  const oldBin = path.join(opts.root, "ChatGPT-bin"), oldPlist = path.join(opts.root, "ChatGPT-plist");
+  const newBin = path.join(opts.root, "Codex-bin"), newPlist = path.join(opts.root, "Codex-plist");
+  fs.writeFileSync(oldBin, "v1"); fs.writeFileSync(oldPlist, "p1");
+  fs.writeFileSync(newBin, "v2-upgraded"); fs.writeFileSync(newPlist, "p2-upgraded");
+  const makeIdentity = (appPath, bin, plist) => {
+    const bStat = fs.statSync(bin), pStat = fs.statSync(plist);
+    return { app: appPath, identity_version: 2, bundleId: "com.openai.codex", executable: bin, size: bStat.size, mtimeMs: bStat.mtimeMs, metadata: plist, metadataSize: pStat.size, metadataMtimeMs: pStat.mtimeMs };
+  };
+  let currentIdentity = makeIdentity("/Applications/ChatGPT.app", oldBin, oldPlist);
+  const run = { ...opts, platform: "darwin", exec: noRunningApp, resolveApp: () => currentIdentity, output() {} };
+  await runPredictionCommand({ ...run, action: "on" });
+  const bridge = await startNativePrediction(run);
+  t.after(() => bridge.close());
+  const originalPac = bridge.pacUrl;
+  const originalTrust = fs.readFileSync(paths.store);
+  assert.equal(bridge.app, "/Applications/ChatGPT.app");
+
+  // Simulate overwrite install switching from /Applications/ChatGPT.app to /Applications/Codex.app.
+  currentIdentity = makeIdentity("/Applications/Codex.app", newBin, newPlist);
+  const refreshed = await bridge.refreshApp({ expectedApp: "/Applications/Codex.app" });
+  assert.equal(refreshed.changed, true);
+  assert.equal(bridge.app, "/Applications/Codex.app");
+  assert.equal(bridge.pacUrl, originalPac);
+  assert.equal(bridge.healthy(), true);
+  assert.equal(readPredictionSettings(opts).app.app, "/Applications/Codex.app");
+  assert.deepEqual(fs.readFileSync(paths.store), originalTrust);
+});
+
 test("a first-start preference conflict closes its uncommitted listener rather than persisting a stale route", { skip: process.platform === "win32" }, async t => {
   const opts = fixture(t), archive = path.join(opts.root, "app.asar");fs.writeFileSync(archive, "synthetic App identity");
   const stat = fs.statSync(archive), verified = { ...app, identity_version: 2, executable: archive, size: stat.size, mtimeMs: stat.mtimeMs };

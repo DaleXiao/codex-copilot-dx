@@ -15,15 +15,23 @@ import {
   CCUI_UI_TYPES,
   alignCcuiNumberInput,
   alignCcuiRange,
+  applyCcuiUiPatch,
   ccuiStateValueEqual,
+  ccuiUiState,
   cloneCcuiStateValue,
+  evaluateCcuiExpression,
   isCcuiStateKey,
+  normalizeCcuiRanges,
+  normalizeCcuiState,
   parseCcuiNumericValue,
+  reconcileCcuiChoiceState,
+  validateCcuiState,
   validateCcuiUi,
 } from "../src/ccui/ui.mjs";
 import {
   createPanelHarness,
   createStandaloneSandbox,
+  findId,
   loadPanelHtml,
   mountDynamic,
   plain,
@@ -65,6 +73,14 @@ test("shared-core.cjs UMD/IIFE loads cleanly in Node and panel.html VM with iden
     assert.equal(alignCcuiRange, nodeCore.alignCcuiRange);
     assert.equal(cloneCcuiStateValue, nodeCore.cloneCcuiStateValue);
     assert.equal(ccuiStateValueEqual, nodeCore.ccuiStateValueEqual);
+    assert.equal(validateCcuiUi, nodeCore.validateCcuiUi);
+    assert.equal(validateCcuiState, nodeCore.validateCcuiState);
+    assert.equal(applyCcuiUiPatch, nodeCore.applyCcuiUiPatch);
+    assert.equal(evaluateCcuiExpression, nodeCore.evaluateCcuiExpression);
+    assert.equal(reconcileCcuiChoiceState, nodeCore.reconcileCcuiChoiceState);
+    assert.equal(normalizeCcuiState, nodeCore.normalizeCcuiState);
+    assert.equal(normalizeCcuiRanges, nodeCore.normalizeCcuiRanges);
+    assert.equal(ccuiUiState, nodeCore.ccuiUiState);
   } finally {
     harness.cleanup();
   }
@@ -449,6 +465,394 @@ test("panel.html uiSetState enforces total merged state UTF-8 byte limit in JSX 
     // Replacing an existing key with smaller content still works
     assert.equal(harness.api.uiSetState("k0", "small"), true);
     assert.equal(harness.api.getState().k0, "small");
+  } finally {
+    harness.cleanup();
+  }
+});
+
+function initAndPreview(harness, args) {
+  const init = harness.sent.find(msg => msg.method === "ui/initialize");
+  if (init && !harness._inited) {
+    harness._inited = true;
+    harness.postFromParent({ jsonrpc: "2.0", id: init.id, result: {} });
+  }
+  harness.postFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-input-partial", params: { arguments: args } });
+}
+
+test("B2 & B12 parity: tabPanel excludes itself from defaults and requires children across Node and panel.html", async () => {
+  const html = await loadPanelHtml();
+
+  // 1. B12: tabPanel without children is rejected everywhere; empty children: [] is valid everywhere
+  const missingChildren = [{ id: "tp1", type: "tabPanel", key: "tab", value: "a" }];
+  const emptyChildren = [{ id: "tp1", type: "tabPanel", key: "tab", value: "a", children: [] }];
+  assert.throws(() => validateCcuiUi(missingChildren), /children/i);
+  assert.equal(nodeCore.isValidCcuiUi(missingChildren), false);
+  assert.equal(nodeCore.isValidCcuiUi(emptyChildren), true);
+
+  const harness = createPanelHarness(html);
+  try {
+    const b = harness.context.__ccuiCore;
+    assert.equal(b.isValidCcuiUi(missingChildren), false);
+    assert.equal(b.isValidCcuiUi(emptyChildren), true);
+
+    initAndPreview(harness, { title: "Bad TabPanel", ui: missingChildren });
+    await Promise.resolve();
+    assert.equal(harness.elements.get("ui-root").children.length, 0, "preview must reject tabPanel without children");
+
+    // 2. B2: tabPanel appearing AFTER tabs must NOT overwrite tabs default ("a") with tabPanel.value ("b")
+    const tabsThenPanels = [
+      { id: "tabs1", type: "tabs", key: "tab", label: "Section", options: ["a", "b"] },
+      { id: "tpA", type: "tabPanel", key: "tab", value: "a", children: [{ id: "sA", type: "slider", key: "alpha", label: "Alpha", min: 0, max: 10, step: 1, value: 3 }] },
+      { id: "tpB", type: "tabPanel", key: "tab", value: "b", children: [{ id: "sB", type: "slider", key: "beta", label: "Beta", min: 0, max: 10, step: 1, value: 7 }] },
+    ];
+    const validated = validateCcuiUi(tabsThenPanels);
+    const serverState = ccuiUiState(validated.nodes);
+    assert.deepEqual({ ...serverState.state }, { tab: "a", alpha: 3, beta: 7 });
+
+    const nodeDefaults = nodeCore.collectCcuiUiDefaults(validated.nodes);
+    const browserDefaults = b.collectCcuiUiDefaults(validated.nodes);
+    assert.deepEqual(Object.fromEntries(nodeDefaults.defaults), { tab: "a", alpha: 3, beta: 7 });
+    assert.deepEqual(Object.fromEntries(browserDefaults.defaults), { tab: "a", alpha: 3, beta: 7 });
+    assert.deepEqual([...browserDefaults.backendKeys].sort(), [...nodeDefaults.backendKeys].sort());
+
+    // 3. B2: standalone tabPanel must NOT invent a default for its key, while keeping key in keys and collecting child defaults
+    const standalonePanel = [
+      { id: "tpOnly", type: "tabPanel", key: "view", value: "details", children: [{ id: "chk", type: "checkbox", key: "flag", label: "Flag", value: true }] },
+    ];
+    const standaloneServer = ccuiUiState(validateCcuiUi(standalonePanel).nodes);
+    assert.equal(standaloneServer.keys.has("view"), true);
+    assert.equal("view" in standaloneServer.state, false);
+    assert.equal(standaloneServer.state.flag, true);
+    const standaloneClient = b.collectCcuiUiDefaults(standalonePanel);
+    assert.equal(standaloneClient.defaults.has("view"), false);
+    assert.equal(standaloneClient.backendKeys.has("view"), false);
+    assert.equal(standaloneClient.defaults.get("flag"), true);
+
+    // 4. Mounted preview renders tab="a" (not clobbered by second tabPanel value="b")
+    initAndPreview(harness, { title: "TabPanel B2", ui: tabsThenPanels });
+    await Promise.resolve();
+    assert.deepEqual(plain(harness.api.getState()), { tab: "a", alpha: 3, beta: 7 });
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("B3 parity: visible expression validation and key collection match between Node and browser VM", async () => {
+  const html = await loadPanelHtml();
+  const harness = createPanelHarness(html);
+  try {
+    const b = harness.context.__ccuiCore;
+
+    const uiWithVisible = [
+      { id: "chk", type: "checkbox", key: "showExtra", label: "Show" },
+      {
+        id: "t1",
+        type: "text",
+        text: "Visible section",
+        visible: { op: "and", args: [{ ref: "showExtra" }, { op: "gt", args: [{ ref: "threshold" }, 0] }] },
+      },
+    ];
+    const nodeKeys = nodeCore.collectCcuiUiKeys(uiWithVisible);
+    const browserKeys = b.collectCcuiUiKeys(uiWithVisible);
+    assert.deepEqual([...nodeKeys].sort(), ["showExtra", "threshold"]);
+    assert.deepEqual([...browserKeys].sort(), ["showExtra", "threshold"]);
+    assert.deepEqual([...validateCcuiUi(uiWithVisible).keys].sort(), ["showExtra", "threshold"]);
+
+    // Invalid visible expressions rejected identically on Node and browser
+    const badVisibleCases = [
+      [{ id: "t1", type: "text", text: "Hi", visible: { op: "eval", args: [1] } }],
+      [{ id: "t1", type: "text", text: "Hi", visible: { ref: "__proto__" } }],
+      [{ id: "t1", type: "text", text: "Hi", visible: { op: "not", args: [true, false] } }],
+      [{ id: "t1", type: "text", text: "Hi", visible: [true] }],
+    ];
+    for (const bad of badVisibleCases) {
+      assert.throws(() => validateCcuiUi(bad));
+      assert.equal(nodeCore.isValidCcuiUi(bad), false);
+      assert.equal(b.isValidCcuiUi(bad), false);
+      initAndPreview(harness, { title: "Bad Visible", ui: bad });
+      await Promise.resolve();
+      assert.equal(harness.elements.get("ui-root").children.length, 0);
+    }
+
+    // 64-key state budget counts keys referenced ONLY in visible expressions
+    const sixtyFiveVisible = Array.from({ length: 65 }, (_, i) => ({
+      id: `n${i}`,
+      type: "text",
+      text: "x",
+      visible: { ref: `vis_${i}` },
+    }));
+    assert.throws(() => validateCcuiUi(sixtyFiveVisible), /64 state keys/);
+    assert.equal(nodeCore.isValidCcuiUi(sixtyFiveVisible), false);
+    assert.equal(b.isValidCcuiUi(sixtyFiveVisible), false);
+    assert.equal(nodeCore.collectCcuiUiKeys(sixtyFiveVisible).size, 65);
+    assert.equal(b.collectCcuiUiKeys(sixtyFiveVisible).size, 65);
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("B12 parity: diagram validation (x/y parity, subtitle/group/tone, rejecting edge.dashed) matches across Node and browser", async () => {
+  const html = await loadPanelHtml();
+  const harness = createPanelHarness(html);
+  try {
+    const b = harness.context.__ccuiCore;
+
+    const validAuto = {
+      id: "d1",
+      type: "diagram",
+      label: "Pipeline",
+      direction: "LR",
+      nodes: [
+        { id: "n1", label: "Ingest", subtitle: "HTTP", group: "edge", tone: "good" },
+        { id: "n2", label: "Store", subtitle: "DB", group: "core", tone: "muted" },
+      ],
+      edges: [{ from: "n1", to: "n2", label: "JSON" }],
+    };
+    const validManual = {
+      id: "d2",
+      type: "diagram",
+      nodes: [
+        { id: "a", label: "A", x: 100, y: 50, tone: "warn" },
+        { id: "b", label: "B", x: 400, y: 250, tone: "bad" },
+      ],
+      edges: [{ from: "a", to: "b" }],
+    };
+    for (const good of [validAuto, validManual]) {
+      assert.doesNotThrow(() => validateCcuiUi([good]));
+      assert.equal(nodeCore.isValidCcuiDiagram(good), true);
+      assert.equal(b.isValidCcuiDiagram(good), true);
+      assert.equal(b.isValidCcuiUi([good]), true);
+    }
+
+    const invalidDiagrams = [
+      // x without y, y without x, out-of-range coordinates
+      { id: "d", type: "diagram", nodes: [{ id: "a", label: "A", x: 100 }] },
+      { id: "d", type: "diagram", nodes: [{ id: "a", label: "A", y: 100 }] },
+      { id: "d", type: "diagram", nodes: [{ id: "a", label: "A", x: -1, y: 50 }] },
+      { id: "d", type: "diagram", nodes: [{ id: "a", label: "A", x: 100, y: 1001 }] },
+      // invalid subtitle / group / tone
+      { id: "d", type: "diagram", nodes: [{ id: "a", label: "A", subtitle: "x".repeat(101) }] },
+      { id: "d", type: "diagram", nodes: [{ id: "a", label: "A", subtitle: 42 }] },
+      { id: "d", type: "diagram", nodes: [{ id: "a", label: "A", group: "g".repeat(65) }] },
+      { id: "d", type: "diagram", nodes: [{ id: "a", label: "A", group: true }] },
+      { id: "d", type: "diagram", nodes: [{ id: "a", label: "A", tone: "info" }] },
+      // edge.dashed MUST be rejected everywhere
+      { id: "d", type: "diagram", nodes: [{ id: "a", label: "A" }, { id: "b", label: "B" }], edges: [{ from: "a", to: "b", dashed: true }] },
+      { id: "d", type: "diagram", nodes: [{ id: "a", label: "A" }, { id: "b", label: "B" }], edges: [{ from: "a", to: "b", dashed: false }] },
+      // dangling edge
+      { id: "d", type: "diagram", nodes: [{ id: "a", label: "A" }], edges: [{ from: "a", to: "missing" }] },
+    ];
+    for (const bad of invalidDiagrams) {
+      assert.throws(() => validateCcuiUi([bad]), `validateCcuiUi should reject ${JSON.stringify(bad)}`);
+      assert.equal(nodeCore.isValidCcuiDiagram(bad), false);
+      assert.equal(b.isValidCcuiDiagram(bad), false);
+      assert.equal(nodeCore.isValidCcuiUi([bad]), false);
+      assert.equal(b.isValidCcuiUi([bad]), false);
+      initAndPreview(harness, { title: "Bad Diagram", ui: [bad] });
+      await Promise.resolve();
+      assert.equal(harness.elements.get("ui-root").children.length, 0);
+    }
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("B12 parity: table searchable/sortable, button.action.set numeric checks, and slider effectiveMax alignment", async () => {
+  const html = await loadPanelHtml();
+  const harness = createPanelHarness(html);
+  try {
+    const b = harness.context.__ccuiCore;
+
+    // 1. table.searchable / table.sortable must be boolean
+    const validTable = [{ id: "tbl", type: "table", columns: [{ key: "k", label: "K" }], rows: [{ k: 1 }], searchable: true, sortable: false }];
+    assert.doesNotThrow(() => validateCcuiUi(validTable));
+    assert.equal(b.isValidCcuiUi(validTable), true);
+    for (const bad of [
+      [{ id: "tbl", type: "table", columns: [{ key: "k", label: "K" }], searchable: "true" }],
+      [{ id: "tbl", type: "table", columns: [{ key: "k", label: "K" }], sortable: 1 }],
+      [{ id: "tbl", type: "table", columns: [{ key: "k", label: "K" }], searchable: null }],
+    ]) {
+      assert.throws(() => validateCcuiUi(bad), /boolean/);
+      assert.equal(nodeCore.isValidCcuiUi(bad), false);
+      assert.equal(b.isValidCcuiUi(bad), false);
+    }
+
+    // 2. button.action.set numeric validation (slider vs number input vs shared key)
+    const sliderBase = { id: "s1", type: "slider", key: "rate", label: "Rate", min: 0, max: 10, step: 1 };
+    const numBase = { id: "n1", type: "input", inputType: "number", key: "qty", label: "Qty", min: 0, max: 100 };
+
+    // Valid action.set values
+    for (const okUi of [
+      [sliderBase, { id: "b1", type: "button", label: "Set", action: { set: { rate: 5 } } }],
+      [sliderBase, { id: "b1", type: "button", label: "Set", action: { set: { rate: "5" } } }],
+      [sliderBase, { id: "b1", type: "button", label: "Set", action: { set: { rate: { op: "add", args: [{ ref: "rate" }, 1] } } } }],
+      [numBase, { id: "b1", type: "button", label: "Clear", action: { set: { qty: "" } } }],
+      [numBase, { id: "b1", type: "button", label: "Set", action: { set: { qty: "42" } } }],
+    ]) {
+      assert.doesNotThrow(() => validateCcuiUi(okUi));
+      assert.equal(b.isValidCcuiUi(okUi), true);
+    }
+
+    // Invalid action.set values
+    for (const badUi of [
+      [sliderBase, { id: "b1", type: "button", label: "Bad", action: { set: { rate: "abc" } } }],
+      [sliderBase, { id: "b1", type: "button", label: "Bad", action: { set: { rate: "" } } }],
+      [sliderBase, { id: "b1", type: "button", label: "Bad", action: { set: { rate: true } } }],
+      [numBase, { id: "b1", type: "button", label: "Bad", action: { set: { qty: "abc" } } }],
+      [numBase, { id: "b1", type: "button", label: "Bad", action: { set: { qty: false } } }],
+      // Shared key between number input and slider: slider's stricter rule rejects ""
+      [numBase, { id: "s2", type: "slider", key: "qty", label: "Qty", min: 0, max: 100, step: 1 }, { id: "b1", type: "button", label: "Clear", action: { set: { qty: "" } } }],
+    ]) {
+      assert.throws(() => validateCcuiUi(badUi), /requires a finite number/);
+      assert.equal(nodeCore.isValidCcuiUi(badUi), false);
+      assert.equal(b.isValidCcuiUi(badUi), false);
+      initAndPreview(harness, { title: "Bad Action", ui: badUi });
+      await Promise.resolve();
+      assert.equal(harness.elements.get("ui-root").children.length, 0);
+    }
+
+    // 3. slider effectiveMax alignment & invalid step grid rejection
+    const badGrid = [{ id: "sBad", type: "slider", key: "x", label: "X", min: 0, max: 5, step: 10 }];
+    assert.throws(() => validateCcuiUi(badGrid), /invalid step grid/);
+    assert.equal(nodeCore.isValidCcuiUi(badGrid), false);
+    assert.equal(b.isValidCcuiUi(badGrid), false);
+
+    const unalignedSlider = [{ id: "sEff", type: "slider", key: "x", label: "X", min: 0, max: 10, step: 3, value: 10 }];
+    const validated = validateCcuiUi(unalignedSlider);
+    assert.equal(validated.nodes[0].max, 9);
+    assert.equal(validated.nodes[0].value, 9);
+
+    // Preview normalizes slider max to effectiveMax (9) in rendered DOM too!
+    initAndPreview(harness, { title: "EffectiveMax", ui: unalignedSlider });
+    await Promise.resolve();
+    const rangeInput = findId(harness.elements.get("ui-root"), "ccui-ui-sEff");
+    assert.ok(rangeInput);
+    assert.equal(rangeInput.getAttribute("max"), "9");
+    assert.equal(harness.api.getState().x, 9);
+
+    // 4. isValidCcuiUi allowEmpty & preview empty-array guard once non-empty panel is rendered
+    assert.equal(nodeCore.isValidCcuiUi([], { allowEmpty: true }), true);
+    assert.equal(nodeCore.isValidCcuiUi([], { allowEmpty: false }), false);
+    assert.equal(b.isValidCcuiUi([], { allowEmpty: false }), false);
+    // Attempting to preview empty ui: [] after a non-empty UI is already displayed must be ignored
+    initAndPreview(harness, { title: "Empty Reset", ui: [] });
+    await Promise.resolve();
+    assert.ok(findId(harness.elements.get("ui-root"), "ccui-ui-sEff"), "empty preview must not wipe already rendered non-empty UI");
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("Map vs plain-object parity for expression evaluation, reconciliation, and normalization (including v2Ranges)", async () => {
+  const html = await loadPanelHtml();
+  const harness = createPanelHarness(html);
+  try {
+    const b = harness.context.__ccuiCore;
+
+    const nodes = validateCcuiUi([
+      { id: "s1", type: "slider", key: "price", label: "Price", min: 0, max: 100, step: 0.5, value: 20 },
+      { id: "n1", type: "input", inputType: "number", key: "qty", label: "Qty", min: 1, max: 10, step: 1, value: 2 },
+      { id: "sel", type: "select", key: "tier", label: "Tier", options: ["basic", "pro"], value: "basic" },
+      // Derived metric value referencing price * qty, plus tabPanel sharing a key (must not act as derived fallback)
+      { id: "m1", type: "metric", key: "subtotal", label: "Subtotal", value: { op: "multiply", args: [{ ref: "price" }, { ref: "qty" }] } },
+      { id: "tp", type: "tabPanel", key: "ghost", value: "ignored", children: [] },
+      // Cyclic derived expression must safely resolve to undefined
+      { id: "c1", type: "metric", key: "cycA", label: "A", value: { ref: "cycB" } },
+      { id: "c2", type: "metric", key: "cycB", label: "B", value: { ref: "cycA" } },
+    ]).nodes;
+
+    const objState = { price: 12.5, qty: 4, tier: "pro" };
+    const mapState = new Map(Object.entries(objState));
+
+    const expressions = [
+      { ref: "price" },
+      { ref: "subtotal" },
+      { ref: "ghost" },
+      { ref: "cycA" },
+      { op: "round", args: [{ op: "divide", args: [{ ref: "subtotal" }, 3] }, 2] },
+      { op: "clamp", args: [{ op: "add", args: [{ ref: "subtotal" }, 50] }, 0, 80] },
+      { op: "if", args: [{ op: "and", args: [{ op: "eq", args: [{ ref: "tier" }, "pro"] }, { op: "gte", args: [{ ref: "subtotal" }, 50] }] }, "VIP", "STD"] },
+      { op: "if", args: [{ op: "or", args: [{ op: "lt", args: [{ ref: "qty" }, 2] }, { op: "not", args: [true] }] }, 1, 0] },
+      { op: "min", args: [{ ref: "price" }, { ref: "qty" }, 10] },
+      { op: "max", args: [{ ref: "price" }, { ref: "qty" }, 10] },
+      { op: "subtract", args: [{ ref: "subtotal" }, { ref: "price" }] },
+    ];
+    for (const expr of expressions) {
+      const nObj = nodeCore.evaluateCcuiExpression(expr, objState, nodes);
+      const nMap = nodeCore.evaluateCcuiExpression(expr, mapState, nodes);
+      // Cross-realm host Map passed directly into VM __ccuiCore!
+      const bObj = b.evaluateCcuiExpression(expr, objState, nodes);
+      const bMap = b.evaluateCcuiExpression(expr, mapState, nodes);
+      assert.equal(nMap, nObj, `Node Map vs object mismatch for ${JSON.stringify(expr)}`);
+      assert.equal(bObj, nObj, `Browser object mismatch for ${JSON.stringify(expr)}`);
+      assert.equal(bMap, nObj, `Browser cross-realm Map mismatch for ${JSON.stringify(expr)}`);
+    }
+    assert.equal(evaluateCcuiExpression({ ref: "subtotal" }, objState, nodes), 50);
+    assert.equal(evaluateCcuiExpression({ ref: "ghost" }, objState, nodes), undefined);
+    assert.equal(evaluateCcuiExpression({ ref: "cycA" }, objState, nodes), undefined);
+
+    // collectCcuiUiKeys Map vs object parity
+    assert.deepEqual(
+      [...b.collectCcuiUiKeys(nodes, mapState)].sort(),
+      [...nodeCore.collectCcuiUiKeys(nodes, objState)].sort(),
+    );
+
+    // reconcileCcuiChoiceState Map vs object parity
+    const invalidObj = reconcileCcuiChoiceState(nodes, { tier: "enterprise" });
+    const invalidMap = b.reconcileCcuiChoiceState(nodes, new Map([["tier", "enterprise"]]));
+    assert.equal(invalidObj.tier, "basic");
+    assert.equal(invalidMap.get("tier"), "basic");
+
+    // tryNormalizeCcuiStateValue across node controls, array ranges, Map ranges, and dynamicRanges (v2Ranges)
+    const staticRanges = [{ key: "dyn", min: 0, max: 10, step: 3 }];
+    const dynamicMap = new Map([["dyn", { min: 0, max: 10, step: 2 }]]);
+    assert.deepEqual(plain(nodeCore.tryNormalizeCcuiStateValue("price", "12.7", nodes)), { ok: true, value: 12.5 });
+    assert.deepEqual(plain(b.tryNormalizeCcuiStateValue("price", "12.7", nodes)), { ok: true, value: 12.5 });
+    assert.deepEqual(plain(b.tryNormalizeCcuiStateValue("qty", "", nodes)), { ok: true, value: "" });
+    assert.deepEqual(plain(b.tryNormalizeCcuiStateValue("tier", "invalid", nodes)), { ok: false, reason: "choice" });
+    assert.deepEqual(plain(b.tryNormalizeCcuiStateValue("dyn", 10, null, staticRanges)), { ok: true, value: 9 });
+    assert.deepEqual(plain(b.tryNormalizeCcuiStateValue("dyn", 7, null, null, dynamicMap)), { ok: true, value: 8 });
+  } finally {
+    harness.cleanup();
+  }
+});
+
+test("WeakMap cache in collectCcuiChoiceControls caches per nodes ref without cross-tree contamination", async () => {
+  const html = await loadPanelHtml();
+  const harness = createPanelHarness(html);
+  try {
+    const b = harness.context.__ccuiCore;
+
+    const treeA = [
+      { id: "s1", type: "select", key: "k", label: "K", options: ["a", "b"] },
+      { id: "s2", type: "radio", key: "k", label: "K2", options: ["b", "c"] },
+    ];
+    const treeB = [
+      { id: "s1", type: "select", key: "k", label: "K", options: ["x", "y"] },
+    ];
+    const treeDisjoint = [
+      { id: "s1", type: "select", key: "k", label: "K", options: ["a"] },
+      { id: "s2", type: "radio", key: "k", label: "K2", options: ["b"] },
+    ];
+
+    for (const core of [nodeCore, b]) {
+      const firstA = core.collectCcuiChoiceControls(treeA);
+      const secondA = core.collectCcuiChoiceControls(treeA);
+      const firstB = core.collectCcuiChoiceControls(treeB);
+      assert.equal(firstA, secondA, "repeated calls on same nodes ref must hit WeakMap cache");
+      assert.notEqual(firstA, firstB, "distinct nodes refs must have separate cache entries");
+      assert.deepEqual([...firstA.get("k").allowed], ["b"]);
+      assert.deepEqual([...firstB.get("k").allowed], ["x", "y"]);
+      assert.equal(core.hasInvalidChoiceIntersection(treeA), false);
+      assert.equal(core.hasInvalidChoiceIntersection(treeB), false);
+      assert.equal(core.hasInvalidChoiceIntersection(treeDisjoint), true);
+
+      // Non-array inputs safely return empty Map without throwing
+      for (const bad of [null, undefined, {}, "not-array", 42]) {
+        const res = core.collectCcuiChoiceControls(bad);
+        assert.equal(res.size, 0);
+      }
+    }
   } finally {
     harness.cleanup();
   }

@@ -1,6 +1,7 @@
 "use strict";
 // Shared zero-dependency CCUI core for Node (CJS/ESM createRequire) and browser/VM (globalThis.__ccuiCore).
-// Part 1: schema constants, state predicates/cloning/equality/UTF-8 bytes, and exact base-10 decimal & step-grid math.
+// Schema constants, state predicates/cloning/equality/UTF-8 bytes, exact decimal/step-grid math,
+// unified JSON UI validation/patching, expression evaluation, choice reconciliation, and state normalization.
 
 (function initCcuiCore(root) {
   "use strict";
@@ -337,6 +338,633 @@
     return Number.isFinite(diff) && Math.abs(diff - Math.round(diff)) <= 1e-9;
   }
 
+  // --- 4. Choice & Tree Indexing (WeakMap-cached) ---
+  const isStateMap = value => Object.prototype.toString.call(value) === "[object Map]";
+  const stateHas = (state, k) => (isStateMap(state) ? state.has(k) : Boolean(state && Object.hasOwn(state, k)));
+  const stateGet = (state, k) => (isStateMap(state) ? state.get(k) : state[k]);
+  const nodeInputType = node => node?.inputType ?? node?.input_type ?? node?.kind ?? node?.format;
+  const controlKey = node => (isCcuiStateKey(node?.key) ? node.key : isCcuiStateKey(node?.id) ? node.id : null);
+  const treeIndexCache = new WeakMap();
+
+  function choiceOptionValue(item) {
+    if (typeof item === "string") return { ok: true, value: item };
+    if (isPlainObject(item) && (isBoundedString(item.value, 100) || isFiniteNumeric(item.value) || typeof item.value === "boolean")) return { ok: true, value: item.value };
+    return { ok: false };
+  }
+
+  function indexCcuiTree(nodes) {
+    if (!Array.isArray(nodes)) return null;
+    let cached = treeIndexCache.get(nodes);
+    if (cached) return cached;
+    const choicesByKey = new Map(), numerics = new Map();
+    const pushMap = (map, k, entry) => { let list = map.get(k); if (!list) { list = []; map.set(k, list); } list.push(entry); };
+    function visit(node) {
+      if (!node || typeof node !== "object") return;
+      if (node.type === "slider" || (node.type === "input" && nodeInputType(node) === "number")) {
+        const name = controlKey(node);
+        if (name) pushMap(numerics, name, { kind: node.type === "slider" ? "slider" : "number", node });
+      } else if (CCUI_CHOICE_CONTROLS.has(node.type) && Array.isArray(node.options) && node.options.length > 0) {
+        const name = controlKey(node);
+        const opts = name ? node.options.map(choiceOptionValue).filter(p => p.ok).map(p => p.value) : [];
+        if (opts.length) pushMap(choicesByKey, name, { node, opts });
+      }
+      if (Array.isArray(node.children)) node.children.forEach(visit);
+    }
+    nodes.forEach(visit);
+    const choices = new Map();
+    for (const [name, list] of choicesByKey) {
+      choices.set(name, { list, allowed: list[0].opts.filter(val => list.every(item => item.opts.some(o => o === val))) });
+    }
+    cached = { choices, numerics };
+    treeIndexCache.set(nodes, cached);
+    return cached;
+  }
+
+  const collectCcuiChoiceControls = nodes => indexCcuiTree(nodes)?.choices ?? new Map();
+  const hasInvalidChoiceIntersection = nodes => { for (const { allowed } of collectCcuiChoiceControls(nodes).values()) if (!allowed.length) return true; return false; };
+
+  function collectCcuiUiKeys(nodes, state) {
+    const keys = new Set();
+    const addKey = k => { if (isCcuiStateKey(k)) keys.add(k); };
+    function walkExpr(value, depth = 0) {
+      if (depth > 16 || !value || typeof value !== "object") return;
+      if (Array.isArray(value)) { for (const item of value) walkExpr(item, depth + 1); return; }
+      if (Object.keys(value).length === 1) addKey(value.ref);
+      if (Array.isArray(value.args)) for (const item of value.args) walkExpr(item, depth + 1);
+    }
+    function visit(item) {
+      if (!item || typeof item !== "object") return;
+      addKey(item.key);
+      if (item.type === "accordion" && !item.key) addKey(item.id);
+      for (const prop of ["text", "value", "disabled", "visible"]) walkExpr(item[prop]);
+      if (isPlainObject(item.action?.set)) for (const [k, v] of Object.entries(item.action.set)) { addKey(k); walkExpr(v); }
+      addKey(item.action?.toggle);
+      walkExpr(item.action?.message);
+      if (Array.isArray(item.series)) for (const s of item.series) if (Array.isArray(s?.values)) for (const v of s.values) walkExpr(v);
+      if (Array.isArray(item.data)) for (const d of item.data) walkExpr(d?.value);
+      if (Array.isArray(item.rows)) for (const r of item.rows) if (isPlainObject(r)) for (const v of Object.values(r)) walkExpr(v);
+      if (Array.isArray(item.children)) item.children.forEach(visit);
+    }
+    if (Array.isArray(nodes)) nodes.forEach(visit);
+    if (isStateMap(state)) for (const k of state.keys()) addKey(k);
+    else if (isPlainObject(state)) for (const k of Object.keys(state)) addKey(k);
+    return keys;
+  }
+
+  function interactiveCcuiUiKeys(nodes) {
+    const keys = new Set();
+    if (!Array.isArray(nodes)) return keys;
+    function visit(node) {
+      if (!node || typeof node !== "object") return;
+      if (CCUI_INTERACTIVE_CONTROLS.has(node.type)) { const name = controlKey(node); if (name) keys.add(name); }
+      else if (node.type === "chart" && isCcuiStateKey(node.key)) keys.add(node.key);
+      if (node.type === "button" && isPlainObject(node.action)) {
+        if (isPlainObject(node.action.set)) for (const name of Object.keys(node.action.set)) if (isCcuiStateKey(name)) keys.add(name);
+        if (isCcuiStateKey(node.action.toggle)) keys.add(node.action.toggle);
+      }
+      if (Array.isArray(node.children)) node.children.forEach(visit);
+    }
+    nodes.forEach(visit);
+    return keys;
+  }
+
+  // --- 5. Unified JSON UI Validation & Patching ---
+  const fail = message => { throw Error(message); };
+  const validateText = (value, name, limit = CCUI_LIMITS.text) => (isBoundedString(value, limit) ? value : fail(`CCUI ${name} must be text of at most ${limit} characters.`));
+  const validateFinite = (value, name) => (isFiniteNumeric(value) ? value : fail(`CCUI ${name} must be a finite number within ±1e12.`));
+  const validateRef = (value, keys) => {
+    if (!isCcuiStateKey(value)) fail("CCUI state keys must match [a-zA-Z0-9][a-zA-Z0-9_.-]{0,63} and cannot be reserved names.");
+    keys?.add(value);
+    return value;
+  };
+  const TEXT_FIELD_LIMITS = [["label", 100], ["title", 100], ["alt", 200], ["placeholder", 200], ["unit", 32], ["asset", 512]];
+  const ENUM_FIELDS = [
+    ["inputType", CCUI_INPUT_TYPES, "CCUI input type is invalid."],
+    ["kind", CCUI_CHART_KIND_SET, "CCUI chart kind is invalid."],
+    ["variant", CCUI_VARIANTS, "CCUI button variant is invalid."],
+    ["tone", CCUI_TONES, "CCUI tone is invalid."],
+    ["align", CCUI_ALIGNMENTS, "CCUI alignment is invalid."],
+  ];
+
+  function validateListItem(item) {
+    if (!isBoundedListItem(item)) fail("CCUI state list items must be bounded scalars or checklist entries.");
+    return isPlainObject(item) ? (item.id !== undefined ? { id: item.id, text: item.text, done: item.done } : { text: item.text, done: item.done }) : item;
+  }
+
+  function validateExpression(value, keys, depth = 0) {
+    if (depth > CCUI_LIMITS.depth) fail("CCUI expressions are too deep.");
+    if (isScalar(value) || value === null) return value;
+    if (!isPlainObject(value)) fail("CCUI values must be text, numbers, booleans, state references, or safe expressions.");
+    const names = Object.keys(value);
+    if (names.length === 1 && names[0] === "ref") return { ref: validateRef(value.ref, keys) };
+    if (names.length !== 2 || !names.includes("op") || !names.includes("args") || !CCUI_UI_OPERATION_SET.has(value.op)
+      || !Array.isArray(value.args) || value.args.length > 8) fail("CCUI expression is not supported.");
+    const count = value.args.length;
+    if (value.op === "not" && count !== 1 || value.op === "round" && (count < 1 || count > 2)
+      || ["subtract", "divide", "eq", "gt", "gte", "lt", "lte"].includes(value.op) && count !== 2
+      || (value.op === "clamp" || value.op === "if") && count !== 3
+      || ["add", "multiply", "min", "max", "and", "or"].includes(value.op) && count < 2) fail("CCUI expression has invalid arguments.");
+    return { op: value.op, args: value.args.map(item => validateExpression(item, keys, depth + 1)) };
+  }
+
+  function validateOptions(value) {
+    if (!Array.isArray(value) || !value.length || value.length > 32) fail("CCUI choices must contain 1–32 options.");
+    const seen = new Set();
+    return value.map(item => {
+      const entry = typeof item === "string" ? { label: item, value: item } : item;
+      if (!isPlainObject(entry) || Object.keys(entry).some(n => n !== "label" && n !== "value")
+        || !isBoundedString(entry.label, 100) || !entry.label.trim()
+        || !(isBoundedString(entry.value, 100) || isFiniteNumeric(entry.value) || typeof entry.value === "boolean")) fail("CCUI choice has invalid fields.");
+      const id = String(entry.value);
+      if (seen.has(id)) fail("CCUI choices must have distinct values.");
+      seen.add(id);
+      return { label: entry.label, value: entry.value };
+    });
+  }
+
+  function validateAction(value, keys) {
+    if (!isPlainObject(value) || !Object.keys(value).length || Object.keys(value).some(n => !["set", "toggle", "share", "message"].includes(n))) fail("CCUI action is invalid.");
+    const result = {};
+    if (value.set !== undefined) {
+      if (!isPlainObject(value.set) || Object.keys(value.set).length > CCUI_LIMITS.stateKeys) fail("CCUI action state is invalid.");
+      result.set = Object.create(null);
+      for (const [name, item] of Object.entries(value.set)) result.set[validateRef(name, keys)] = validateExpression(item, keys);
+    }
+    if (value.toggle !== undefined) result.toggle = validateRef(value.toggle, keys);
+    if (value.share !== undefined) { if (typeof value.share !== "boolean") fail("CCUI share action must be boolean."); result.share = value.share; }
+    if (value.message !== undefined) result.message = typeof value.message === "string" ? validateText(value.message, "action message", 500) : validateExpression(value.message, keys);
+    return result;
+  }
+
+  function validateSeries(value, keys) {
+    if (!Array.isArray(value) || value.length > 8) fail("CCUI chart series must contain at most 8 series.");
+    return value.map(item => {
+      if (!isPlainObject(item) || Object.keys(item).some(n => n !== "label" && n !== "values")
+        || !isBoundedString(item.label, 100) || !Array.isArray(item.values) || item.values.length > 64) fail("CCUI chart series is invalid.");
+      return { label: item.label, values: item.values.map(entry => validateExpression(entry, keys)) };
+    });
+  }
+
+  function validateColumns(value) {
+    if (!Array.isArray(value) || !value.length || value.length > 12) fail("CCUI tables need 1–12 columns.");
+    const seen = new Set();
+    return value.map(item => {
+      if (!isPlainObject(item) || Object.keys(item).some(n => n !== "key" && n !== "label")
+        || !isCcuiStateKey(item.key) || !isBoundedString(item.label, 100)) fail("CCUI table column is invalid.");
+      if (seen.has(item.key)) fail("CCUI table columns must be distinct.");
+      seen.add(item.key);
+      return { key: item.key, label: item.label };
+    });
+  }
+
+  function validateRows(value, cols, keys) {
+    if (!Array.isArray(value) || value.length > 64) fail("CCUI tables allow at most 64 rows.");
+    return value.map(item => {
+      if (!isPlainObject(item) || Object.keys(item).length > cols.length) fail("CCUI table row is invalid.");
+      const output = Object.create(null);
+      for (const [name, entry] of Object.entries(item)) {
+        if (!cols.some(col => col.key === name)) fail("CCUI table row names must match a column.");
+        output[name] = validateExpression(entry, keys);
+      }
+      return output;
+    });
+  }
+
+  function validateDiagramNodes(value) {
+    if (!Array.isArray(value) || value.length > 32) fail("CCUI diagrams allow at most 32 nodes.");
+    const seen = new Set();
+    return value.map(item => {
+      if (!isPlainObject(item) || Object.keys(item).some(n => !["id", "label", "subtitle", "group", "tone", "x", "y"].includes(n))
+        || !isCcuiStateKey(item.id) || !isBoundedString(item.label, 100)
+        || (item.subtitle !== undefined && !isBoundedString(item.subtitle, 100))
+        || (item.group !== undefined && !isBoundedString(item.group, 64))
+        || (item.tone !== undefined && !CCUI_TONES.has(item.tone))
+        || (item.x !== undefined && (!isFiniteNumeric(item.x) || item.x < 0 || item.x > 1000))
+        || (item.y !== undefined && (!isFiniteNumeric(item.y) || item.y < 0 || item.y > 1000))
+        || (item.x !== undefined) !== (item.y !== undefined)) fail("CCUI diagram node is invalid.");
+      if (seen.has(item.id)) fail("CCUI diagram node IDs must be distinct.");
+      seen.add(item.id);
+      return {
+        id: item.id, label: item.label,
+        ...(item.subtitle !== undefined ? { subtitle: item.subtitle } : {}),
+        ...(item.group !== undefined ? { group: item.group } : {}),
+        ...(item.tone !== undefined ? { tone: item.tone } : {}),
+        ...(item.x !== undefined ? { x: item.x, y: item.y } : {}),
+      };
+    });
+  }
+
+  function validateDiagramEdges(value, nodes) {
+    if (!Array.isArray(value) || value.length > 64) fail("CCUI diagrams allow at most 64 edges.");
+    const ids = new Set(nodes.map(item => item.id));
+    return value.map(item => {
+      if (!isPlainObject(item) || Object.keys(item).some(n => !["from", "to", "label"].includes(n))
+        || !ids.has(item.from) || !ids.has(item.to)
+        || (item.label !== undefined && !isBoundedString(item.label, 100))) fail("CCUI diagram edge is invalid.");
+      return { from: item.from, to: item.to, ...(item.label !== undefined ? { label: item.label } : {}) };
+    });
+  }
+
+  function isValidCcuiDiagram(node) {
+    if (!isPlainObject(node) || (node.label !== undefined && !isBoundedString(node.label, 100))
+      || (node.direction !== undefined && node.direction !== "LR" && node.direction !== "TB")
+      || node.nodes === undefined) return false;
+    try {
+      const parsed = validateDiagramNodes(node.nodes);
+      if (node.edges !== undefined) validateDiagramEdges(node.edges, parsed);
+      return true;
+    } catch { return false; }
+  }
+
+  function validateCcuiUi(value) {
+    if (!Array.isArray(value) || value.length > CCUI_LIMITS.nodes || jsonUtf8ByteLength(value, CCUI_LIMITS.bytes) > CCUI_LIMITS.bytes) {
+      fail("CCUI interface exceeds its node or byte limit.");
+    }
+    const ids = new Set(), keys = new Set();
+    let count = 0;
+    function validateNode(item, depth) {
+      if (!isPlainObject(item) || depth > CCUI_LIMITS.depth || ++count > CCUI_LIMITS.nodes) fail("CCUI interface is too deep or has too many nodes.");
+      if (!isCcuiStateKey(item.id) || !CCUI_UI_TYPE_SET.has(item.type)) fail("CCUI node needs a unique ID and a supported type.");
+      if (ids.has(item.id)) fail("CCUI node IDs must be unique.");
+      ids.add(item.id);
+      if (Object.keys(item).some(n => n !== "id" && n !== "type" && !CCUI_UI_FIELDS[item.type].includes(n))) fail(`CCUI ${item.type} contains an unsupported field.`);
+      const next = { id: item.id, type: item.type };
+      if (item.key !== undefined) {
+        if (!CCUI_CONTROL_TYPES.has(item.type) && !["chart", "metric", "accordion", "tabPanel"].includes(item.type)) fail("CCUI key is only valid on a control, metric, chart, tabPanel, or accordion.");
+        next.key = validateRef(item.key, keys);
+      } else if (item.type === "accordion") validateRef(item.id, keys);
+      if (item.children !== undefined) {
+        if (!Array.isArray(item.children)) fail("CCUI children must be an array.");
+        next.children = item.children.map(child => validateNode(child, depth + 1));
+      }
+      for (const [f, lim] of TEXT_FIELD_LIMITS) if (item[f] !== undefined) next[f] = validateText(item[f], f, lim);
+      for (const f of ["text", "value", "disabled", "visible"]) if (item[f] !== undefined) next[f] = validateExpression(item[f], keys);
+      if (item.direction !== undefined) next.direction = item.direction === "LR" || item.direction === "TB" ? item.direction : fail("CCUI diagram direction must be LR or TB.");
+      for (const f of ["searchable", "sortable", "wrap", "open"]) if (item[f] !== undefined) next[f] = typeof item[f] === "boolean" ? item[f] : fail(`CCUI ${f} must be boolean.`);
+      for (const f of ["min", "max", "step", "height", "gap"]) if (item[f] !== undefined) next[f] = validateFinite(item[f], f);
+      if (item.step !== undefined && item.step <= 0) fail("CCUI step must be positive.");
+      if (item.min !== undefined && item.max !== undefined && item.min >= item.max) fail("CCUI min must be smaller than max.");
+      if (item.height !== undefined && (item.height < 100 || item.height > 400)) fail("CCUI chart height must be 100–400.");
+      if (item.gap !== undefined && (item.gap < 0 || item.gap > 32)) fail("CCUI gap must be 0–32.");
+      for (const [f, set, msg] of ENUM_FIELDS) if (item[f] !== undefined) next[f] = set.has(item[f]) ? item[f] : fail(msg);
+      if (item.level !== undefined) next.level = [1, 2, 3].includes(item.level) ? item.level : fail("CCUI heading level must be 1–3.");
+      if (item.columns !== undefined) {
+        if (item.type === "table") next.columns = validateColumns(item.columns);
+        else if (item.type === "grid" && Number.isInteger(item.columns) && item.columns >= 1 && item.columns <= 4) next.columns = item.columns;
+        else fail("CCUI columns are invalid for this node.");
+      }
+      if (item.options !== undefined) next.options = validateOptions(item.options);
+      if (item.action !== undefined) next.action = validateAction(item.action, keys);
+      if (item.labels !== undefined) {
+        if (!Array.isArray(item.labels) || item.labels.length > 64 || item.labels.some(e => !isBoundedString(e, 100))) fail("CCUI chart labels are invalid.");
+        next.labels = item.labels.slice();
+      }
+      if (item.series !== undefined) next.series = validateSeries(item.series, keys);
+      if (item.data !== undefined) {
+        if (!Array.isArray(item.data) || item.data.length > 64) fail("CCUI chart data is invalid.");
+        next.data = item.data.map(entry => {
+          if (!isPlainObject(entry) || Object.keys(entry).some(n => n !== "label" && n !== "value") || !isBoundedString(entry.label, 100)) fail("CCUI chart datum is invalid.");
+          return { label: entry.label, value: validateExpression(entry.value, keys) };
+        });
+      }
+      if (item.rows !== undefined) { if (!next.columns) fail("CCUI table rows require columns."); next.rows = validateRows(item.rows, next.columns, keys); }
+      if (item.nodes !== undefined) next.nodes = validateDiagramNodes(item.nodes);
+      if (item.edges !== undefined) { if (!next.nodes) fail("CCUI diagram edges require nodes."); next.edges = validateDiagramEdges(item.edges, next.nodes); }
+      if (item.src !== undefined) {
+        if (!isBoundedString(item.src, CCUI_LIMITS.bytes) || !/^data:image\/(?:png|jpeg|webp|gif);base64,[A-Za-z0-9+/]+={0,2}$/.test(item.src)) fail("CCUI images must be embedded PNG, JPEG, WebP, or GIF data.");
+        next.src = item.src;
+      }
+      if (CCUI_LAYOUT_TYPES.has(item.type) && !Array.isArray(item.children)) fail("CCUI layout needs children.");
+      if (CCUI_CONTROL_TYPES.has(item.type) && (!isCcuiStateKey(item.key) || item.label === undefined)) fail("CCUI controls require a key and label.");
+      if (item.type === "slider") {
+        if (item.min === undefined || item.max === undefined || item.step === undefined) fail("CCUI sliders require min, max, and step.");
+        let initial = item.min;
+        const hasLiteralValue = item.value !== undefined && !isPlainObject(item.value);
+        if (hasLiteralValue) {
+          const parsed = parseCcuiNumericValue(item.value);
+          if (!parsed.ok || parsed.empty) fail("CCUI slider value must be a finite number.");
+          initial = Math.min(item.max, Math.max(item.min, parsed.value));
+        }
+        const aligned = alignCcuiRange(item.min, item.max, item.step, initial);
+        if (!aligned) fail("CCUI slider has an invalid step grid.");
+        if (hasLiteralValue) next.value = aligned.value;
+        next.max = aligned.effectiveMax;
+      }
+      if (item.type === "input" && item.inputType === "number" && item.value !== undefined && !isPlainObject(item.value)) {
+        const parsed = parseCcuiNumericValue(item.value);
+        if (!parsed.ok) fail("CCUI number input value must be a finite number or empty string.");
+        next.value = parsed.empty ? "" : alignCcuiNumberInput(next, parsed.value);
+      }
+      if (CCUI_CHOICE_CONTROLS.has(item.type) && !next.options) fail("CCUI choices require options.");
+      if (item.type === "button" && !next.label) fail("CCUI buttons require a label.");
+      if (item.type === "chart" && !next.series && !next.data) fail("CCUI charts require series or data.");
+      if (item.type === "table" && !next.columns) fail("CCUI tables require columns.");
+      if (item.type === "image" && !next.src && !next.asset) fail("CCUI images require embedded data or an asset reference.");
+      if (item.type === "diagram" && !next.nodes) fail("CCUI diagrams require nodes.");
+      return next;
+    }
+    const nodes = value.map(item => validateNode(item, 1));
+    if (keys.size > CCUI_LIMITS.stateKeys) fail("CCUI interface references more than 64 state keys.");
+    const { choices, numerics } = indexCcuiTree(nodes);
+    if (numerics.size) {
+      function validateActionSets(item) {
+        if (item.action?.set) {
+          for (const [targetKey, entry] of Object.entries(item.action.set)) {
+            const list = numerics.get(targetKey);
+            if (!list || isPlainObject(entry)) continue;
+            const kind = list.some(c => c.kind === "slider") ? "slider" : "number";
+            const parsed = parseCcuiNumericValue(entry);
+            if (kind === "slider" && (!parsed.ok || parsed.empty)) fail(`CCUI action state key ${targetKey} requires a finite number.`);
+            if (kind === "number" && !parsed.ok) fail(`CCUI action state key ${targetKey} requires a finite number or empty string.`);
+          }
+        }
+        if (Array.isArray(item.children)) item.children.forEach(validateActionSets);
+      }
+      nodes.forEach(validateActionSets);
+    }
+    for (const [name, { allowed }] of choices) if (!allowed.length) fail(`CCUI choice controls sharing key ${name} must have at least one common option.`);
+    return { nodes, keys };
+  }
+
+  function validateCcuiState(value, allowed, { allowLists = false } = {}) {
+    if (value === undefined) return undefined;
+    if (!isPlainObject(value) || Object.keys(value).length > CCUI_LIMITS.stateKeys) fail("CCUI state must contain at most 64 named values.");
+    const keys = new Set(), output = Object.create(null);
+    for (const [name, item] of Object.entries(value)) {
+      validateRef(name, keys);
+      if (isScalar(item)) output[name] = item;
+      else if (allowLists && Array.isArray(item) && item.length <= CCUI_LIMITS.listItems) output[name] = item.map(validateListItem);
+      else fail("CCUI state value must be text, a finite number, a boolean, or a bounded list.");
+    }
+    if (allowLists && jsonUtf8ByteLength(output, CCUI_LIMITS.bytes) > CCUI_LIMITS.bytes) fail("CCUI state exceeds its byte limit.");
+    if (allowed) for (const name of keys) if (!allowed.has(name)) fail(`CCUI state key ${name} is not declared by this panel.`);
+    return output;
+  }
+
+  function applyCcuiUiPatch(nodes, patch) {
+    if (!isPlainObject(patch) || Object.keys(patch).some(n => n !== "id" && n !== "set")
+      || !isCcuiStateKey(patch.id) || !isPlainObject(patch.set) || !Object.keys(patch.set).length) fail("CCUI patch must name a node and provide fields.");
+    let found = false;
+    function visit(node) {
+      if (node.id === patch.id) {
+        found = true;
+        if (patch.set.id !== undefined && patch.set.id !== node.id || patch.set.type !== undefined && patch.set.type !== node.type) fail("CCUI patches cannot change node IDs or types.");
+        return { ...node, ...patch.set };
+      }
+      return node.children ? { ...node, children: node.children.map(visit) } : node;
+    }
+    const next = nodes.map(visit);
+    if (!found) fail("CCUI patch node does not exist.");
+    return validateCcuiUi(next);
+  }
+
+  function isValidCcuiUi(nodes, { allowEmpty = true } = {}) {
+    if (!Array.isArray(nodes)) return false;
+    if (!nodes.length) return Boolean(allowEmpty);
+    try { validateCcuiUi(nodes); return true; } catch { return false; }
+  }
+
+  // --- 6. Unified Expression Evaluation (Map or plain object state) ---
+  function derivedCcuiValue(name, state, nodes, depth = 0, seen = null) {
+    if (depth > CCUI_LIMITS.depth || !Array.isArray(nodes) || stateHas(state, name) || seen?.has(name)) return undefined;
+    let expr = null, fallback = null;
+    function visit(node) {
+      if (expr || !node || typeof node !== "object") return;
+      if (isPlainObject(node.value)) {
+        if (CCUI_INTERACTIVE_CONTROLS.has(node.type)) { if (controlKey(node) === name) { expr = node.value; return; } }
+        else if (!fallback && node.type !== "tabPanel" && node.key === name) fallback = node.value;
+      }
+      if (Array.isArray(node.children)) node.children.forEach(visit);
+    }
+    nodes.forEach(visit);
+    const target = expr ?? fallback;
+    if (!target) return undefined;
+    const nextSeen = new Set(seen);
+    nextSeen.add(name);
+    const raw = evaluateCcuiExpression(target, state, nodes, depth + 1, nextSeen);
+    if (!isScalar(raw)) return undefined;
+    const norm = tryNormalizeCcuiStateValue(name, raw, nodes, null);
+    return norm.ok ? norm.value : undefined;
+  }
+
+  function evaluateCcuiExpression(expr, state, nodes, depth = 0, seen = null) {
+    if (depth > CCUI_LIMITS.depth || expr === null || typeof expr !== "object") {
+      return (typeof expr === "string" && expr.length <= 300000) || typeof expr === "boolean" || (typeof expr === "number" && Number.isFinite(expr)) ? expr : undefined;
+    }
+    if (Array.isArray(expr)) return undefined;
+    if (typeof expr.ref === "string") {
+      if (!isCcuiStateKey(expr.ref)) return undefined;
+      return stateHas(state, expr.ref) ? stateGet(state, expr.ref) : derivedCcuiValue(expr.ref, state, nodes, depth, seen);
+    }
+    if (!CCUI_UI_OPERATION_SET.has(expr.op) || !Array.isArray(expr.args) || expr.args.length > 12) return undefined;
+    const args = expr.args.map(item => evaluateCcuiExpression(item, state, nodes, depth + 1, seen));
+    if (expr.op === "if") return args[0] ? args[1] : args[2];
+    if (expr.op === "and") return args.every(Boolean);
+    if (expr.op === "or") return args.some(Boolean);
+    if (expr.op === "not") return !args[0];
+    if (expr.op === "eq") return args[0] === args[1];
+    if (expr.op === "gt" || expr.op === "gte" || expr.op === "lt" || expr.op === "lte") {
+      const a = toFiniteNumber(args[0]), b = toFiniteNumber(args[1]);
+      if (a === undefined || b === undefined) return false;
+      return expr.op === "gt" ? a > b : expr.op === "gte" ? a >= b : expr.op === "lt" ? a < b : a <= b;
+    }
+    const numbers = args.map(toFiniteNumber);
+    if (!numbers.length || numbers.some(item => item === undefined)) return undefined;
+    let result;
+    if (expr.op === "add") result = numbers.reduce((s, x) => s + x, 0);
+    else if (expr.op === "subtract") result = numbers.slice(1).reduce((s, x) => s - x, numbers[0]);
+    else if (expr.op === "multiply") result = numbers.reduce((p, x) => p * x, 1);
+    else if (expr.op === "divide") result = numbers.slice(1).reduce((q, x) => q / x, numbers[0]);
+    else if (expr.op === "min") result = Math.min(...numbers);
+    else if (expr.op === "max") result = Math.max(...numbers);
+    else if (expr.op === "round") result = Number(numbers[0].toFixed(Math.min(12, Math.max(0, numbers[1] || 0))));
+    else if (expr.op === "clamp") result = Math.min(Math.max(numbers[0], numbers[1] ?? -Infinity), numbers[2] ?? Infinity);
+    return Number.isFinite(result) ? result : undefined;
+  }
+
+  // --- 7. Unified Choice Reconciliation, Normalization & Defaults ---
+  function applyRangeSpec(spec, value) {
+    const parsed = parseCcuiNumericValue(value);
+    if (!parsed.ok || parsed.empty) return { ok: false, reason: "slider" };
+    if (isFiniteNumeric(spec.min) && isFiniteNumeric(spec.max) && isFiniteNumeric(spec.step) && spec.min < spec.max && spec.step > 0) {
+      const clamped = Math.min(spec.max, Math.max(spec.min, parsed.value));
+      const aligned = alignCcuiRange(spec.min, spec.max, spec.step, clamped);
+      return { ok: true, value: aligned ? aligned.value : (clamped === 0 ? 0 : clamped) };
+    }
+    return { ok: true, value: parsed.value };
+  }
+
+  const throwNormalizeError = (name, reason) => fail(
+    reason === "slider" ? `CCUI state key ${name} requires a finite number.`
+      : reason === "number" ? `CCUI state key ${name} requires a finite number or empty string.`
+        : `CCUI state key ${name} must match one of the available options.`
+  );
+
+  function tryNormalizeCcuiStateValue(key, value, nodes = null, ranges = null, dynamicRanges = null) {
+    let normalized = value;
+    const idx = indexCcuiTree(nodes);
+    if (idx) {
+      for (const { kind, node } of idx.numerics.get(key) || []) {
+        if (kind === "slider") {
+          const res = applyRangeSpec(node, normalized);
+          if (!res.ok) return res;
+          normalized = res.value;
+        } else {
+          const parsed = parseCcuiNumericValue(normalized);
+          if (!parsed.ok) return { ok: false, reason: "number" };
+          normalized = parsed.empty ? "" : alignCcuiNumberInput(node, parsed.value);
+        }
+      }
+      const choice = idx.choices.get(key);
+      if (choice) {
+        const matchedIndex = choice.allowed.findIndex(val => val === normalized);
+        if (matchedIndex < 0) return { ok: false, reason: "choice" };
+        normalized = choice.allowed[matchedIndex];
+      }
+    }
+    for (const source of [ranges, dynamicRanges]) {
+      if (!source) continue;
+      const specs = Array.isArray(source) ? source.filter(r => r?.key === key)
+        : isStateMap(source) ? (source.has(key) ? [source.get(key)] : [])
+          : isPlainObject(source) ? [source] : [];
+      for (const spec of specs) {
+        const res = applyRangeSpec(spec, normalized);
+        if (!res.ok) return res;
+        normalized = res.value;
+      }
+    }
+    return { ok: true, value: normalized };
+  }
+
+  function normalizeCcuiState(nodes, state) {
+    if (!state || typeof state !== "object" || Array.isArray(state)) return state;
+    const next = { ...state };
+    for (const name of Object.keys(next)) {
+      if (!isCcuiStateKey(name)) continue;
+      const res = tryNormalizeCcuiStateValue(name, next[name], nodes, null);
+      if (!res.ok) throwNormalizeError(name, res.reason);
+      next[name] = res.value;
+    }
+    return next;
+  }
+
+  function normalizeCcuiRanges(ranges, state) {
+    if (!Array.isArray(ranges) || !ranges.length || !state || typeof state !== "object" || Array.isArray(state)) return state;
+    const next = { ...state };
+    for (const r of ranges) {
+      if (r && isCcuiStateKey(r.key) && Object.hasOwn(next, r.key)) {
+        const res = applyRangeSpec(r, next[r.key]);
+        if (!res.ok) throwNormalizeError(r.key, res.reason);
+        next[r.key] = res.value;
+      }
+    }
+    return next;
+  }
+
+  function reconcileCcuiChoiceState(nodes, state, { skip = null, reconcileAbsent = true, onReconcile = null } = {}) {
+    const asMap = isStateMap(state);
+    if (!asMap && (!state || typeof state !== "object" || Array.isArray(state))) return state;
+    const choices = collectCcuiChoiceControls(nodes);
+    const next = asMap ? new Map(state) : { ...state };
+    if (!choices.size) return next;
+    const setNext = (k, v) => (asMap ? next.set(k, v) : (next[k] = v));
+    for (const [name, { list, allowed }] of choices) {
+      if (!allowed.length || skip?.has(name)) continue;
+      if (stateHas(next, name)) {
+        const current = stateGet(next, name), matchedIndex = allowed.findIndex(val => val === current);
+        if (matchedIndex >= 0) { setNext(name, allowed[matchedIndex]); continue; }
+        let fallback = allowed[0];
+        for (const { node } of list) {
+          if (node.value !== undefined) {
+            const idx = allowed.findIndex(val => val === evaluateCcuiExpression(node.value, next, nodes, 0, new Set([name])));
+            if (idx >= 0) { fallback = allowed[idx]; break; }
+          }
+        }
+        setNext(name, fallback);
+        onReconcile?.(name, fallback, true);
+        continue;
+      }
+      if (!reconcileAbsent || !list.some(({ node }) => node.value !== undefined)) continue;
+      const evaluated = list.map(({ node }) => {
+        if (node.value === undefined) return { hasValue: false, valid: false, value: undefined };
+        const value = evaluateCcuiExpression(node.value, next, nodes, 0, new Set([name]));
+        const idx = allowed.findIndex(val => val === value);
+        return { hasValue: true, valid: idx >= 0, value: idx >= 0 ? allowed[idx] : value };
+      });
+      if (evaluated.every(item => item.hasValue && item.valid && item.value === evaluated[0].value)) continue;
+      const validFirst = evaluated.find(item => item.valid);
+      const fallback = validFirst ? validFirst.value : allowed[0];
+      setNext(name, fallback);
+      onReconcile?.(name, fallback, false);
+    }
+    return next;
+  }
+
+  function ccuiUiState(nodes, initial, { reconcileChoices = true } = {}) {
+    const keys = new Set(), defaults = Object.create(null);
+    function visit(node) {
+      if (!node || typeof node !== "object") return;
+      if (node.key) keys.add(node.key);
+      if (node.type === "accordion" && !node.key) { keys.add(node.id); defaults[node.id] = node.open === true; }
+      if (node.type === "accordion" && node.key && node.open !== undefined) defaults[node.key] = node.open;
+      if (node.type !== "tabPanel" && node.key && node.value !== undefined && isScalar(node.value)) defaults[node.key] = node.value;
+      if (node.key && node.value === undefined) {
+        if (node.type === "slider" && isFiniteNumeric(node.min)) defaults[node.key] = node.min;
+        else if (node.type === "checkbox" || node.type === "switch") defaults[node.key] = false;
+        else if (CCUI_CHOICE_CONTROLS.has(node.type) && node.options?.length) {
+          const first = choiceOptionValue(node.options[0]);
+          if (first.ok) defaults[node.key] = first.value;
+        }
+      }
+      if (Array.isArray(node.children)) node.children.forEach(visit);
+    }
+    if (Array.isArray(nodes)) nodes.forEach(visit);
+    if (initial) for (const [name, value] of Object.entries(initial)) { validateRef(name, keys); defaults[name] = value; }
+    if (reconcileChoices) {
+      const skip = initial ? new Set(Object.keys(initial)) : null;
+      const normalized = normalizeCcuiState(nodes, reconcileCcuiChoiceState(nodes, defaults, { skip }));
+      for (const [name, value] of Object.entries(normalized)) defaults[name] = value;
+    }
+    return { state: defaults, keys };
+  }
+
+  function collectCcuiUiDefaults(nodes) {
+    const rawDefaults = new Map(), defaults = new Map(), backendKeys = new Set();
+    if (!Array.isArray(nodes)) return { defaults, backendKeys };
+    const choices = collectCcuiChoiceControls(nodes);
+    function visit(node) {
+      if (!node || typeof node !== "object") return;
+      if (node.type !== "tabPanel") {
+        const name = isCcuiStateKey(node.key) ? node.key : CCUI_INTERACTIVE_CONTROLS.has(node.type) && isCcuiStateKey(node.id) ? node.id : null;
+        if (name) {
+          const isExpr = node.value !== null && typeof node.value === "object";
+          const isChoice = CCUI_CHOICE_CONTROLS.has(node.type), choiceAllowed = isChoice ? choices.get(name)?.allowed : null;
+          if (isCcuiStateKey(node.key) && node.value !== undefined && isScalar(node.value)
+            && (tryNormalizeCcuiStateValue(name, node.value, nodes, null).ok || (isChoice && choiceAllowed?.length))) backendKeys.add(name);
+          if (isCcuiStateKey(node.key) && node.value === undefined
+            && ((node.type === "slider" && typeof node.min === "number" && isScalar(node.min))
+              || node.type === "checkbox" || node.type === "switch" || (isChoice && choiceAllowed?.length))) backendKeys.add(name);
+          if (node.type === "accordion" && (!isCcuiStateKey(node.key) || node.open !== undefined)) backendKeys.add(name);
+          let value = isExpr ? undefined : node.value;
+          if (node.value === undefined) {
+            if (node.type === "slider") value = toFiniteNumber(node.min) ?? 0;
+            else if (node.type === "checkbox" || node.type === "switch") value = false;
+            else if (node.type === "accordion" && (!node.key || node.open !== undefined)) value = node.open === true;
+          }
+          if (isChoice && choiceAllowed?.length && !isExpr && (node.value === undefined || !choiceAllowed.includes(value))) value = choiceAllowed[0];
+          if (isScalar(value)) rawDefaults.set(name, value);
+        }
+      }
+      if (Array.isArray(node.children)) node.children.forEach(visit);
+    }
+    nodes.forEach(visit);
+    for (const [name, value] of rawDefaults) {
+      const norm = tryNormalizeCcuiStateValue(name, value, nodes, null);
+      if (norm.ok) defaults.set(name, norm.value);
+    }
+    return { defaults, backendKeys };
+  }
+
   const api = Object.freeze({
     CCUI_UI_TYPES, CCUI_CHART_KINDS, CCUI_UI_OPERATIONS, CCUI_UI_FIELDS,
     CCUI_UI_TYPE_SET, CCUI_CHART_KIND_SET, CCUI_UI_OPERATION_SET,
@@ -346,6 +974,10 @@
     createRangeGrid, normalizeControlValue, alignCcuiRange, alignCcuiNumberInput, validateNumberInput, parseCcuiNumericValue, snapToStepGrid,
     isCcuiStateKey, isPlainObject, isFiniteNumeric, isBoundedString, toFiniteNumber, isScalar,
     isBoundedListItem, isCcuiStateValue, cloneCcuiStateValue, ccuiStateValueEqual, utf8ByteLength, jsonUtf8ByteLength,
+    collectCcuiChoiceControls, hasInvalidChoiceIntersection, collectCcuiUiKeys, interactiveCcuiUiKeys,
+    validateCcuiUi, validateCcuiState, applyCcuiUiPatch, isValidCcuiUi, isValidCcuiDiagram,
+    evaluateCcuiExpression, derivedCcuiValue,
+    reconcileCcuiChoiceState, tryNormalizeCcuiStateValue, normalizeCcuiState, normalizeCcuiRanges, ccuiUiState, collectCcuiUiDefaults,
   });
 
   if (typeof module === "object" && module && module.exports) module.exports = api;

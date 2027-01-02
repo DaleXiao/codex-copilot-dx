@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import {
   canonicalInlineImageIdentity,
+  parseInlineImageDataHeader,
   readResponsesImagePart,
   readResponsesToolOutputParts,
 } from "./responses-content.mjs";
@@ -219,22 +220,18 @@ function imageOptimizationKey(digest, mime, constraints, quality, force = false)
   ].join(":");
 }
 
-export async function optimizeImageDataUrl(dataUrl, {
+async function optimizeParsedImageDataUrl(dataUrl, parsed, {
   maxDim = IMG_MAX_DIM,
   quality = IMG_QUALITY,
   model,
   force = false,
   signal,
 } = {}) {
-  if (IMG_OPT_DISABLED) return dataUrl;
-  if (typeof dataUrl !== "string" || !dataUrl.startsWith("data:")) return dataUrl;
-  const match = /^data:(image\/[a-z+.-]+);base64,(.+)$/i.exec(dataUrl);
-  if (!match) return dataUrl;
-  const mime = match[1].toLowerCase();
-  const encoded = match[2];
-  const inputBytes = Buffer.byteLength(encoded, "base64");
+  if (IMG_OPT_DISABLED || !parsed) return dataUrl;
+  const mime = parsed.canonicalMime;
   if (mime.includes("gif")) return dataUrl;
   if (signal?.aborted) throw abortError(signal);
+  const encoded = dataUrl.slice(parsed.headerLength);
   const constraints = imageConstraintsForModel(model, { maxDim });
   const outputQuality = positiveInt(quality, IMG_QUALITY, 100);
   // Hash decoded source bytes without retaining a decoded Buffer. Cache hits
@@ -290,11 +287,19 @@ export async function optimizeImageDataUrl(dataUrl, {
     ), { signal });
   } catch (e) {
     if (signal?.aborted || e?.name === "AbortError") throw e;
+    const inputBytes = Buffer.byteLength(encoded, "base64");
     if (inputBytes >= IMG_MIN_BYTES) {
       console.warn(status("warn", `image optimize failed (${mime}, ${inputBytes}b): ${e.message}`));
     }
     return dataUrl;
   }
+}
+
+export async function optimizeImageDataUrl(dataUrl, options = {}) {
+  if (IMG_OPT_DISABLED) return dataUrl;
+  const parsed = parseInlineImageDataHeader(dataUrl);
+  if (!parsed) return dataUrl;
+  return optimizeParsedImageDataUrl(dataUrl, parsed, options);
 }
 
 export async function runWithConcurrency(taskFns, concurrency) {
@@ -315,9 +320,18 @@ function visitImageParts(parts, references, commit = null, assertActive) {
     if ((index & 63) === 0) assertActive?.();
     const part = parts[index];
     const image = readResponsesImagePart(part);
-    if (!image?.identity) continue;
+    if (!image) continue;
+    const dataUrl = image.dataUrl;
+    const header = parseInlineImageDataHeader(dataUrl);
+    if (!header) continue;
+    const identity = header.rawMime === header.canonicalMime
+      ? dataUrl
+      : `data:${header.canonicalMime};base64,${dataUrl.slice(header.headerLength)}`;
     references.push({
       commit,
+      initialDataUrl: dataUrl,
+      initialHeader: header,
+      initialIdentity: identity,
       get: () => image.dataUrl,
       set: (value) => image.setDataUrl(value),
     });
@@ -364,49 +378,84 @@ async function optimizeImageReferences(collection, {
   concurrency,
   model,
   optimizeImage,
+  quality,
   signal,
 }) {
   const optimizedByDataUrl = new Map();
-  const optimizeOnce = (dataUrl) => {
-    const identity = canonicalInlineImageIdentity(dataUrl) || dataUrl;
+  const useDefaultOptimizer = optimizeImage === optimizeImageDataUrl;
+  const optimizeOnce = (reference) => {
+    const dataUrl = reference.get();
+    const matchesInitial = dataUrl === reference.initialDataUrl;
+    const identity = matchesInitial
+      ? reference.initialIdentity
+      : (canonicalInlineImageIdentity(dataUrl) || dataUrl);
     if (!optimizedByDataUrl.has(identity)) {
-      optimizedByDataUrl.set(identity, Promise.resolve().then(() => optimizeImage(dataUrl, { model, signal })));
+      const options = quality !== undefined ? { model, signal, quality } : { model, signal };
+      optimizedByDataUrl.set(identity, Promise.resolve().then(() => (
+        useDefaultOptimizer && matchesInitial
+          ? optimizeParsedImageDataUrl(dataUrl, reference.initialHeader, options)
+          : optimizeImage(dataUrl, options)
+      )));
     }
     return optimizedByDataUrl.get(identity);
   };
   const tasks = collection.references.map((reference) => async () => {
     assertActive?.();
-    if (reference.set(await optimizeOnce(reference.get()))) collection.markDirty([reference]);
+    if (reference.set(await optimizeOnce(reference))) collection.markDirty([reference]);
     assertActive?.();
   });
   if (tasks.length) await runWithConcurrency(tasks, concurrency);
   collection.commitDirty();
 }
 
-function imageInputBytes(dataUrl) {
+function imageInputBytes(dataUrl, headerLength = 0) {
   if (typeof dataUrl !== "string") return 0;
-  const match = /^data:image\/[a-z+.-]+;base64,(.+)$/i.exec(dataUrl);
-  return match ? Buffer.byteLength(match[1], "base64") : 0;
+  if (headerLength > 0) {
+    return dataUrl.length > headerLength
+      ? Buffer.byteLength(dataUrl.slice(headerLength), "base64")
+      : 0;
+  }
+  const parsed = parseInlineImageDataHeader(dataUrl);
+  return parsed ? Buffer.byteLength(dataUrl.slice(parsed.headerLength), "base64") : 0;
 }
 
+// Preserve pre-mutation original data URLs before base optimization rewrites
+// reqBody so oversize fallback profiles recompress originals rather than
+// re-encoding already lossy outputs. Base64 byte sizing is deferred until the
+// payload actually exceeds targetBytes.
 function uniqueOriginalImages(references, assertActive) {
   const unique = new Map();
   for (let index = 0; index < references.length; index += 1) {
     if ((index & 63) === 0) assertActive?.();
     const reference = references[index];
-    const dataUrl = reference.get();
-    const identity = canonicalInlineImageIdentity(dataUrl);
+    const identity = reference.initialIdentity;
     if (!identity) continue;
-    const inputBytes = imageInputBytes(dataUrl);
-    if (inputBytes <= 0) continue;
     let image = unique.get(identity);
     if (!image) {
-      image = { dataUrl, inputBytes, references: [] };
+      image = {
+        dataUrl: reference.initialDataUrl,
+        header: reference.initialHeader,
+        inputBytes: undefined,
+        references: [],
+      };
       unique.set(identity, image);
     }
     image.references.push(reference);
   }
   return [...unique.values()];
+}
+
+function materializeOriginalImageSizes(images, assertActive) {
+  const sized = [];
+  for (let index = 0; index < images.length; index += 1) {
+    if ((index & 63) === 0) assertActive?.();
+    const image = images[index];
+    const inputBytes = imageInputBytes(image.dataUrl, image.header.headerLength);
+    if (inputBytes <= 0) continue;
+    image.inputBytes = inputBytes;
+    sized.push(image);
+  }
+  return sized;
 }
 
 function currentImageWireBytes(image) {
@@ -424,7 +473,7 @@ function orderImagesByCurrentWireBytes(images) {
 }
 
 function applyImageCandidate(collection, image, candidate, bodyBytes) {
-  if (!canonicalInlineImageIdentity(candidate)) {
+  if (!parseInlineImageDataHeader(candidate)) {
     return { bodyBytes, changed: false };
   }
   const previous = image.references.map((reference) => reference.get());
@@ -492,12 +541,14 @@ export async function prepareResponsesPayload(reqBody, {
   const shouldOptimizeImages = !IMG_OPT_DISABLED && !skipInitialOptimization;
   const collection = shouldOptimizeImages ? collectImageReferences(reqBody, assertActive) : null;
   const originalImages = collection ? uniqueOriginalImages(collection.references, assertActive) : [];
+  const useDefaultOptimizer = optimizeImage === optimizeImageDataUrl;
   if (collection && !skipBaseOptimization) {
     await measureRequestStageAsync("images", () => optimizeImageReferences(collection, {
       assertActive,
       concurrency: IMG_CONCURRENCY,
       model: reqBody.model,
-      optimizeImage: (dataUrl, options) => optimizeImage(dataUrl, { ...options, quality: IMG_QUALITY }),
+      optimizeImage,
+      quality: IMG_QUALITY,
       signal,
     }));
   }
@@ -511,23 +562,33 @@ export async function prepareResponsesPayload(reqBody, {
   let stage = skipInitialOptimization ? "preoptimized" : `q${IMG_QUALITY}`;
 
   if (collection && originalImages.length > 0 && bodyBytes > targetBytes) {
+    const oversizeImages = materializeOriginalImageSizes(originalImages, assertActive);
     const batchSize = Math.max(1, IMG_CONCURRENCY);
-    for (const profile of Array.isArray(profiles) ? profiles : []) {
+    for (const profile of oversizeImages.length > 0 && Array.isArray(profiles) ? profiles : []) {
       assertActive?.();
       const beforeBytes = bodyBytes;
       let processed = 0;
       let bodyTextDirty = false;
       stage = `q${positiveInt(profile.quality, IMG_QUALITY, 100)}`;
-      const orderedImages = orderImagesByCurrentWireBytes(originalImages);
+      const orderedImages = orderImagesByCurrentWireBytes(oversizeImages);
       for (let index = 0; index < orderedImages.length && bodyBytes > targetBytes; index += batchSize) {
         assertActive?.();
         const batch = orderedImages.slice(index, index + batchSize);
-        const candidates = await measureRequestStageAsync("images", () => Promise.all(batch.map((image) => optimizeImage(image.dataUrl, {
-          ...profile,
-          force: true,
-          model: reqBody.model,
-          signal,
-        }))));
+        const candidates = await measureRequestStageAsync("images", () => Promise.all(batch.map((image) => (
+          useDefaultOptimizer
+            ? optimizeParsedImageDataUrl(image.dataUrl, image.header, {
+                ...profile,
+                force: true,
+                model: reqBody.model,
+                signal,
+              })
+            : optimizeImage(image.dataUrl, {
+                ...profile,
+                force: true,
+                model: reqBody.model,
+                signal,
+              })
+        ))));
         assertActive?.();
         for (let offset = 0; offset < batch.length && bodyBytes > targetBytes; offset += 1) {
           processed += 1;
@@ -544,7 +605,7 @@ export async function prepareResponsesPayload(reqBody, {
       }
       collection.commitDirty();
       if (bodyTextDirty) ({ bodyText, bodyBytes } = serializePayload(reqBody, assertActive));
-      console.warn(status("warn", `responses payload ${beforeBytes}b exceeds ${targetBytes}b; image profile max_dim=${profile.maxDim} quality=${profile.quality} processed=${processed}/${orderedImages.length} -> ${bodyBytes}b`));
+      console.warn(status("warn", `responses payload ${beforeBytes}b exceeds ${targetBytes}b; image profile max_dim=${profile.maxDim} quality=${profile.quality} processed=${processed}/${oversizeImages.length} -> ${bodyBytes}b`));
       if (bodyBytes <= targetBytes) break;
     }
   }

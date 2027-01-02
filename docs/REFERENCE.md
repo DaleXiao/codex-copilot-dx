@@ -929,8 +929,17 @@ their updates. The gateway keeps panel state in memory for up to 30 minutes and
 tracks up to 64 keyed metric rows and 2,048 accepted updates per panel. Existing keys update their rows in place. The card reports incomplete fences, dropped updates, or ignored lines. A failed continuation interrupts the card. A streamed completion keeps the card live for pending tool calls or completes it only after CCDX writes the terminal response to the client.
 
 Use CCUI for interactive answers that can be opened before their data arrives.
-The panel tool supplies the response format, limits, and job key. Dynamic panels
-can stream a full interface or patch a stable node ID. The app-only `save_state`
+The panel tool supplies the response format, limits, and job key. Pass
+`complete: true` to `open_panel` when the initial `ui` or `jsx` is final. The
+panel stops polling and its controls remain usable. When CCDX can match a tool
+result to the observed opening call and conversation, a plain-text final answer
+can also complete a panel without an update fence.
+
+Dynamic panels can stream a full interface or patch a stable node ID. A model
+update can refresh a focused field that the user has not edited. With an input
+method, text is saved only after composition commits. JSON choice controls sharing
+a key must have a common option. When an option disappears, the controls,
+linked values, and shared state use a valid remaining option. The app-only `save_state`
 tool retains declared choices with the running gateway; it does not send them to
 the model. An explicit share action can send bounded state to a compatible host,
 and an explicit message action can request a follow-up. Unsupported host actions

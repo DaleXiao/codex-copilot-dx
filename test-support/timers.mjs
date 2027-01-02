@@ -27,7 +27,6 @@ export function raceTimeout(promise, ms, messageOrError = `Timed out after ${ms}
       }
       reject(new Error(String(messageOrError)));
     }, ms);
-    timer.unref?.();
   });
 
   return Promise.race([promise, timeout]).finally(() => {

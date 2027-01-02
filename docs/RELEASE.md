@@ -1,6 +1,8 @@
-# CCDX 1.8.10
+# CCDX 1.8.11
 
-- The annual report uses the CCDX atom icon and gives annual totals more space. The closing messages share the same type size. A spinning staff appears at the end of the New Year message when it comes into view, then fades away.
-- The year-end reflection and New Year message are more direct and personal. Existing reports show revised wording from their saved statistics without making another model call.
+- CCUI refreshes focused fields when the model updates them and saves input-method text only after composition commits.
+- Changing available options keeps CCUI controls, linked values, and shared state in sync. Panels can switch from legacy metrics to a dynamic layout even after filling the old metric budget.
+- Completed static panels stop polling. Concurrent panels finish with their own conversation.
+- Chat streaming skips error classification on ordinary chunks. Image requests reuse parsed headers and defer base64 sizing until the request exceeds its size limit.
 
-Unverified: Annual report copy generation against live providers and physical Windows hardware.
+Unverified: Interactive CCUI use in a live Codex Desktop window and physical Windows hardware.

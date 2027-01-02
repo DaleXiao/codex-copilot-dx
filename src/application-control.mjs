@@ -23,7 +23,9 @@ export function createApplicationControl({ providerRuntime, clientIntegration, i
   launchGatewayApp = launchAntigravityGatewayApp, signalProcess = process.kill,
   configuration = inspectApplicationConfiguration, openCodexApp, evidence = providerRuntime?.applicationEvidence || createApplicationEvidence({ now }) } = {}) {
   const options = { env, home, platform, exec };
-  const states = Object.fromEntries(ids.map(id => [id, { status: "unknown", connection: "pending" }]));
+  const canUseSystemOpen = id => id === "codex" && platform === "darwin" && Boolean(openCodexApp);
+  const unknownState = id => ({ status: "unknown", connection: "pending", ...(canUseSystemOpen(id) ? { can_open: true } : {}) });
+  const states = Object.fromEntries(ids.map(id => [id, unknownState(id)]));
   const configurations = new Map(), starting = new Map();
   let antigravityLaunch;
   let cached, at = 0, pending, pendingAt = 0, serial = Promise.resolve(), inspection = 0, operations = 0;
@@ -38,13 +40,20 @@ export function createApplicationControl({ providerRuntime, clientIntegration, i
   };
   async function check(id, fresh = false) {
     if (!ids.includes(id)) throw new Error("Unknown application");
-    let data;try { data = await inventory(fresh); } catch { states[id] = { status: "unknown", connection: "pending", inspection: ++inspection };return states[id]; }
+    let data;
+    try { data = await inventory(fresh); }
+    catch {
+      const status = canUseSystemOpen(id) && (starting.get(id) ?? 0) > now() ? "starting" : "unknown";
+      states[id] = { status, connection: "pending", ...(status === "unknown" && canUseSystemOpen(id) ? { can_open: true } : {}), inspection: ++inspection };
+      return states[id];
+    }
     const app = data.apps[id] || { status: "unknown" }, config = await configuration(id, { ...options, port, host });
     const old = configurations.get(id);
     if (!old || old.revision !== config.revision) configurations.set(id, { ...config,
       evidenceAt: old ? now() : 0,
       changed: old && (old.reloadRevision || old.revision) !== (config.reloadRevision || config.revision) ? now() : old?.changed || 0 });
-    const launchDeadline = app.status === "stopped" ? starting.get(id) : undefined;
+    const launchDeadline = app.status === "stopped" || canUseSystemOpen(id) && ["unknown", "not_installed"].includes(app.status)
+      ? starting.get(id) : undefined;
     const launchPending = launchDeadline !== undefined && launchDeadline > now();
     const launch = antigravityLaunch && id === "antigravity" && antigravityLaunch.app === app.app
       && (launchPending || app.status === "running" && (!antigravityLaunch.pid || antigravityLaunch.pid === app.pid)) ? antigravityLaunch : null;
@@ -62,6 +71,7 @@ export function createApplicationControl({ providerRuntime, clientIntegration, i
     const status = launchPending ? "starting" : app.status;
     states[id] = { status, inspection: ++inspection, connection: connection.state, scope: connection.scope || null, observed_at: connection.at || null,
       configuration: config.state, needs_reload: needsReload, ...(app.pid ? { pid: app.pid, started: app.started } : {}), ...(app.version ? { version: app.version } : {}) };
+    if (canUseSystemOpen(id) && ["unknown", "not_installed"].includes(status)) states[id].can_open = true;
     if (launch) states[id].launch_mode = launch.mode;
     return states[id];
   }
@@ -73,9 +83,8 @@ export function createApplicationControl({ providerRuntime, clientIntegration, i
     let state = await check(id, true), app = cached?.apps[id];
     const originalApp = app;
     if (operation === "restart" && expectedPid !== undefined && (expectedPid !== app?.pid || expectedStarted !== app?.started)) return { status: "app_changed", app: state };
-    const canUseCodexOpenFallback = id === "codex" && platform === "darwin" && Boolean(openCodexApp);
     if (["unknown", "multiple", "unsupported", "not_installed"].includes(state.status)
-      && !(operation === "open" && canUseCodexOpenFallback && ["unknown", "not_installed"].includes(state.status))) {
+      && !(operation === "open" && state.can_open)) {
       return { status: state.status, app: state };
     }
     if (state.status === "starting") return { status: "opening", app: state };
@@ -145,7 +154,8 @@ export function createApplicationControl({ providerRuntime, clientIntegration, i
     } else if (!handled) opened = false;
     if (!opened) return { status: "open_failed", app: states[id] };
     if (id === "antigravity") setAntigravityLaunch(launched);
-    evidence.clear(id);starting.set(id, now() + 10000);states[id] = { ...states[id], inspection: ++inspection, status: "starting", connection: "pending", needs_reload: false,
+    const { can_open: _canOpen, ...previousState } = states[id];
+    evidence.clear(id);starting.set(id, now() + 10000);states[id] = { ...previousState, inspection: ++inspection, status: "starting", connection: "pending", needs_reload: false,
       ...(launched ? { launch_mode: launched.mode } : {}) };
     return { status: "opened", app: states[id], ...(launched ? { mode: launched.mode } : {}),
       ...(codexResult?.image_pending ? { image_pending: true } : {}),

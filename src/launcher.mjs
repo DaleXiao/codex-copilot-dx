@@ -63,6 +63,7 @@ export function macPredictionAppProcesses(app, { exec = execFileSync, home = os.
 
 export async function openCodex({ env = process.env, home = os.homedir(), spawnImpl = spawn, platform = process.platform, predictionPacUrl = null, predictionApp = null, predictionExecutable = null, predictionProfile = null, imageHost = null,
   preparePredictionRoute, persistedPredictionRoute = false, onPredictionRoute = () => {}, log = console.log,
+  bundleOnly = false, onAppOpened = () => {},
   resolveWindowsApp = installedWindowsPredictionApp, windowsAppProcesses = windowsPredictionAppProcesses,
   macAppProcesses = macPredictionAppProcesses } = {}) {
   if (platform === "win32" && autoLaunchEnabled(env) && isPredictionPacUrl(predictionPacUrl)
@@ -100,6 +101,7 @@ export async function openCodex({ env = process.env, home = os.homedir(), spawnI
         child.once("spawn", () => { child.unref(); resolve(true); });
       });
       if (!launched) { onPredictionRoute("unverified");log(status("warn", "Could not open the registered Codex App"));return false; }
+      onAppOpened();
       await new Promise(resolve => setTimeout(resolve, 300));
       const actual = windowsAppProcesses(current.app, { env });
       const routeRetained = actual.length === 1 && actual[0].readable && actual[0].route === predictionPacUrl;
@@ -122,6 +124,12 @@ export async function openCodex({ env = process.env, home = os.homedir(), spawnI
   if (!autoLaunchEnabled(env)) {
     log(status("info", "Auto-open is off. Open Codex from its Web UI page."));
     return false;
+  }
+
+  if (bundleOnly) {
+    const opened = await tryOpen(["-b", CODEX_BUNDLE_ID], { spawnImpl });
+    if (opened) onAppOpened();
+    return opened;
   }
 
   const imageArgs = platform === "darwin" && imageHost?.env?.CODEX_CLI_PATH
@@ -150,6 +158,7 @@ export async function openCodex({ env = process.env, home = os.homedir(), spawnI
       if (!await tryOpen([predictionApp, ...imageArgs, ...extraArgs], { spawnImpl })) {
         onPredictionRoute("unverified");log(status("warn", "Could not open Codex App"));return false;
       }
+      onAppOpened();
       for (let attempt = 0; attempt < 10; attempt++) {
         const actual = inspectMacProcesses(predictionApp);
         if (actual.length === 1 && actual[0].readable && actual[0].route === predictionPacUrl) {
@@ -172,6 +181,7 @@ export async function openCodex({ env = process.env, home = os.homedir(), spawnI
   for (const attempt of attempts) {
     const args = [...attempt, ...imageArgs, ...extraArgs];
     if (await tryOpen(args, { spawnImpl })) {
+      onAppOpened();
       log(status("ok", "Codex opened"));
       return true;
     }

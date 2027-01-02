@@ -137,6 +137,7 @@ export function createClientIntegration({ port, host, home, env, platform, info 
     },
     start({ autoSetup = true, recheckApp = false, expectedApp = null } = {}) { return serialize(recheckApp ? "start_for_app" : "start", async () => {
       try {
+        if (recheckApp) prediction.resetRouteEvidence();
         if (native && !native.healthy?.()) {
           const expectedPort = Number(new URL(native.pacUrl).port);
           await native.close();native = null;

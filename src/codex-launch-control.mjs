@@ -8,6 +8,7 @@ import { predictionPaths, readPredictionSettings, writePredictionSettings } from
 import { servicePreferences } from "./user-settings.mjs";
 import { runPredictionOperation } from "./prediction-operations.mjs";
 import { withFileLock } from "./lock.mjs";
+import { isPredictionPacUrl } from "./prediction-pac.mjs";
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 const publicAppState = value => ({ status: value.status, ...(value.host ? { host: value.host } : {}),
@@ -30,6 +31,59 @@ async function applyPendingPrediction(options, nativeOperation) {
   } catch { return false; }
 }
 
+async function openCodexWithAvailableIntegrations({ options, platform, integration, host, port, image, prediction, prepare, launch, nativeOperation }) {
+  const env = { ...(options.env || process.env), CCDX_AUTO_LAUNCH: "1" };
+  let imageHost = null, native = null;
+  if (image.enabled && image.configured && image.selected_available) {
+    try { imageHost = await prepare({ ...options, env, host, port }); }
+    catch { /* Open without the image host if it cannot be prepared. */ }
+  }
+  try {
+    native = await integration?.start({ autoSetup: false, recheckApp: true, ...(imageHost?.app ? { expectedApp: imageHost.app } : {}) });
+    if (native && (native.appCurrent?.() === false || !isPredictionPacUrl(native.pacUrl))) native = null;
+    await native?.prepareRoute?.();
+  } catch { native = null; }
+  if (native?.pacUrl && imageHost && native.app && imageHost.app && native.app !== imageHost.app) imageHost = null;
+  const displayReady = await applyPendingPrediction(options, nativeOperation);
+  let imagePending = image.enabled && !imageHost;
+  let predictionPending = !displayReady || prediction.enabled && !native?.pacUrl;
+  let opened = false;
+  if (imageHost || native?.pacUrl) {
+    let accepted = false, route;
+    opened = await launch({
+      env,
+      ...(options.home ? { home: options.home } : {}),
+      platform,
+      imageHost,
+      predictionPacUrl: native?.pacUrl,
+      predictionApp: native?.app,
+      ...(native?.executable ? { predictionExecutable: native.executable } : {}),
+      predictionProfile: native?.profile,
+      preparePredictionRoute: () => native?.prepareRoute?.(),
+      onAppOpened: () => { accepted = true; },
+      onPredictionRoute: value => {
+        route = value;
+        integration?.launched?.(value);
+      },
+    });
+    if (native && route !== "verified" && route !== "persisted") {
+      predictionPending ||= prediction.enabled || native.enabled?.() === true;
+    }
+    if (accepted) opened = true;
+  }
+  if (!opened) {
+    opened = await launch({ env, ...(options.home ? { home: options.home } : {}), platform, bundleOnly: true });
+    if (!opened) return { status: "open_failed" };
+    imagePending = image.enabled;
+    predictionPending ||= prediction.enabled || native?.enabled?.() === true;
+  }
+  return {
+    status: imagePending || predictionPending ? "opened_with_pending" : "opened_new_chat_required",
+    ...(imagePending ? { image_pending: true } : {}),
+    ...(predictionPending ? { prediction_pending: true } : {}),
+  };
+}
+
 export async function controlCodexLaunch(operation, { intent = "image", integration, state, host, port, models = [],
   prepare = prepareImageHostLaunch, launch = openCodex, readSummary = imageSetupSummary,
   readPrediction = predictionControlSnapshot, nativeOperation = runPredictionOperation,
@@ -43,6 +97,10 @@ export async function controlCodexLaunch(operation, { intent = "image", integrat
   catch { image = { enabled: servicePreferences(options).image_enabled, configured: false, selected_available: false, availability: "unavailable" }; }
   try { prediction = readPrediction(options); }
   catch { prediction = { enabled: false, configured: false, status: "unavailable" }; }
+  if (operation === "open" && intent === "app" && platform === "darwin") {
+    if (configureClient) await integration?.configure();
+    return openCodexWithAvailableIntegrations({ options, platform, integration, host, port, image, prediction, prepare, launch, nativeOperation });
+  }
   const runtime = () => state?.snapshot();
   const inspectApp = async (app, executable = null) => {
     const current = await inspect(app, runtime()?.hosts || [], { ...options, ...(executable ? { executable } : {}), predictionPacUrl: integration?.pacUrl?.() });
@@ -85,18 +143,7 @@ export async function controlCodexLaunch(operation, { intent = "image", integrat
     try {
       const found = await discover(options);
       app = found.app;executable = found.executable || null;
-    } catch {
-      if (operation === "open" && intent === "app" && platform === "darwin") {
-        const opened = await launch({ env, imageHost });
-        if (!opened) return { status: "open_failed", prepared: Boolean(imageHost), runtime: runtime(), app: { status: "unknown" } };
-        const imagePending = image.enabled && !imageHost;
-        const predictionPending = prediction.enabled;
-        return { status: imagePending || predictionPending ? "opened_with_pending" : "opened_new_chat_required",
-          prepared: Boolean(imageHost), runtime: runtime(), app: { status: "unknown" },
-          ...(imagePending ? { image_pending: true } : {}), ...(predictionPending ? { prediction_pending: true } : {}) };
-      }
-      return { status: "app_check_failed", prepared: false };
-    }
+    } catch { return { status: "app_check_failed", prepared: false }; }
   }
   let current;
   try { current = await inspectApp(app, executable); } catch { return { status: "app_check_failed", prepared: true }; }
@@ -113,6 +160,7 @@ export async function controlCodexLaunch(operation, { intent = "image", integrat
   let native = null;
   try { native = await integration.start({ autoSetup: intent !== "app", recheckApp: true, expectedApp: app }); }
   catch (error) { if (intent !== "app") throw error; }
+  if (native?.appCurrent?.() === false) native = null;
   if (intent !== "app" && prediction.status === "unavailable") return { status: "prediction_unavailable", prepared: true, app: publicAppState(current) };
   if (intent !== "app" && !native && prediction.configured && prediction.enabled) return { status: "prediction_unavailable", prepared: true, app: publicAppState(current) };
   await native?.prepareRoute?.();
@@ -144,11 +192,17 @@ export async function controlCodexLaunch(operation, { intent = "image", integrat
     }
   }
   const predictionReady = await applyPendingPrediction(options, nativeOperation);
-  const predictionPending = !predictionReady || (intent === "app" && prediction.configured && prediction.enabled && !native?.pacUrl);
-  const opened = await launch({ env, home: options.home, imageHost, predictionPacUrl: native?.pacUrl, predictionApp: native?.app,
+  let predictionPending = !predictionReady || (intent === "app" && prediction.configured && prediction.enabled && !native?.pacUrl);
+  let accepted = false, route;
+  const launchOk = await launch({ env, home: options.home, platform, imageHost, predictionPacUrl: native?.pacUrl, predictionApp: native?.app,
     predictionExecutable: native?.executable || executable,
     predictionProfile: native?.profile, preparePredictionRoute: () => native?.prepareRoute?.(),
-    onPredictionRoute: value => integration.launched?.(value) });
+    onAppOpened: () => { accepted = true; },
+    onPredictionRoute: value => { route = value; integration.launched?.(value); } });
+  const opened = launchOk || accepted;
+  if (native?.pacUrl && (route === "unverified" || (!launchOk && accepted && route !== "verified" && route !== "persisted"))) {
+    predictionPending = true;
+  }
   return { status: opened ? predictionPending || imageWarning ? "opened_with_pending" : "opened_new_chat_required" : "open_failed",
     prepared: true, runtime: runtime(), app: { status: "unknown" }, ...(opened && predictionPending ? { prediction_pending: true } : {}),
     ...(opened && imageWarning ? { image_pending: true } : {}) };

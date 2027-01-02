@@ -11,8 +11,24 @@ const execute = promisify(execFile);
 export const CODEX_BUNDLE_ID = "com.openai.codex";
 export const CODEX_TEAM_ID = "2DC432GLL2";
 export const CODEX_DESIGNATED_REQUIREMENT = `=identifier "${CODEX_BUNDLE_ID}" and anchor apple generic and certificate leaf[subject.OU] = "${CODEX_TEAM_ID}"`;
-export const OPENAI_TEAM_REQUIREMENT = `=anchor apple generic and certificate leaf[subject.OU] = "${CODEX_TEAM_ID}"`;
+export const CODEX_CLI_DESIGNATED_REQUIREMENT = `=(identifier "codex" or identifier "com.openai.codex.cli") and anchor apple generic and certificate leaf[subject.OU] = "${CODEX_TEAM_ID}"`;
 export const CODEX_DEFAULT_EXECUTABLES = Object.freeze(["ChatGPT", "Codex"]);
+const NESTED_CODE_DIRS = Object.freeze(["Frameworks", "PlugIns", "Helpers", "XPCServices", "SharedFrameworks"]);
+const SEAL_FINGERPRINT_ROOTS = Object.freeze([
+  "_CodeSignature/CodeResources",
+  "MacOS",
+  "Frameworks",
+  "PlugIns",
+  "Helpers",
+  "XPCServices",
+  "SharedFrameworks",
+  "Library",
+  "Resources/app.asar",
+  "Resources/webview.asar",
+  "Resources/app.asar.unpacked",
+  "Resources/codex-cli",
+]);
+const MAX_SEAL_FINGERPRINT_ENTRIES = 10_000;
 
 const MAX_MACH_COMMANDS_BYTES = 4 * 1024 * 1024;
 const MAX_CODE_SIGNATURE_BYTES = 4 * 1024 * 1024;
@@ -253,16 +269,37 @@ export function parseCodeResourcesFiles2(xml) {
       throw new Error(`Unsafe sealed resource path: ${rel}`);
     }
     if (match[2]) {
-      entries.set(rel, { hash1: match[2].replace(/\s+/g, ""), hash2: null, symlink: null, optional: false });
+      entries.set(rel, { hash1: match[2].replace(/\s+/g, ""), hash2: null, symlink: null, optional: false, cdhash: null, requirement: null });
     } else {
       const inner = match[3];
       const h2 = /<key>hash2<\/key>\s*<data>([^<]+)<\/data>/.exec(inner);
       const sym = /<key>symlink<\/key>\s*<string>([^<]*)<\/string>/.exec(inner);
       const opt = /<key>optional<\/key>\s*<true\s*\/>/.test(inner);
+      const cdhashMatch = /<key>cdhash<\/key>\s*<data>([^<]+)<\/data>/.exec(inner);
+      const reqMatch = /<key>requirement<\/key>\s*<string>([^<]+)<\/string>/.exec(inner);
+      let cdhash = null;
+      if (cdhashMatch) {
+        const b64 = cdhashMatch[1].replace(/\s+/g, "");
+        const decoded = Buffer.from(b64, "base64");
+        if (decoded.length < 20 || decoded.length > 32 || decoded.toString("base64").replace(/=+$/, "") !== b64.replace(/=+$/, "")) {
+          throw new Error(`Invalid sealed nested-code cdhash: ${rel}`);
+        }
+        cdhash = decoded.toString("hex");
+      }
+      let requirement = null;
+      if (reqMatch) {
+        const decoded = unescapeXml(reqMatch[1]).trim();
+        if (!decoded || /[\0\r\n]/.test(decoded)) {
+          throw new Error(`Invalid sealed nested-code requirement: ${rel}`);
+        }
+        requirement = decoded;
+      }
       entries.set(rel, {
         hash2: h2 ? h2[1].replace(/\s+/g, "") : null,
         symlink: sym ? unescapeXml(sym[1]) : null,
         optional: opt,
+        cdhash,
+        requirement,
       });
     }
   }
@@ -278,11 +315,145 @@ function isAllowedMissingOptionalBundleResource(rel) {
   return /^Resources\/[^/]+\.app\/.+/.test(rel);
 }
 
+function isNestedCodeDirPath(rel) {
+  return NESTED_CODE_DIRS.some(dir => rel.startsWith(`${dir}/`));
+}
+
 function isCoreSealedResource(rel) {
   return rel === "Resources/app.asar"
     || rel === "Resources/webview.asar"
     || rel.startsWith("Resources/app.asar.unpacked/")
-    || rel.startsWith("Resources/codex-cli/");
+    || rel.startsWith("Resources/codex-cli/")
+    || rel.startsWith("MacOS/")
+    || isNestedCodeDirPath(rel);
+}
+
+function parseCodesignCdhashes(text) {
+  const hashes = new Set();
+  const re = /^(?:CDHash|CandidateCDHash\s+sha256|CandidateCDHashFull\s+sha256)=([0-9a-fA-F]{40,64})\s*$/gm;
+  let match;
+  while ((match = re.exec(text)) !== null) {
+    const hex = match[1].toLowerCase();
+    hashes.add(hex);
+    if (hex.length >= 40) hashes.add(hex.slice(0, 40));
+  }
+  return [...hashes];
+}
+
+function parseCodesignUniversalArches(text) {
+  const match = /^Format=.*universal\s+\(([^)]+)\)\s*$/m.exec(text);
+  if (!match) return [];
+  return match[1].trim().split(/\s+/).filter(arch => /^[a-z0-9_]+$/i.test(arch));
+}
+
+async function verifyNestedCodeTarget(targetPath, rel, entry, { exec, codesignOpts }) {
+  if (!entry.requirement) {
+    throw new Error(`Sealed nested Codex component is missing parent signing requirement: ${rel}`);
+  }
+  const requirementArg = entry.requirement.startsWith("=") ? entry.requirement : `=${entry.requirement}`;
+  await exec("/usr/bin/codesign", ["--verify", "--all-architectures", "--deep", "--strict", "-R", requirementArg, targetPath], codesignOpts);
+  if (entry.cdhash) {
+    const display = await exec("/usr/bin/codesign", ["--display", "--verbose=3", targetPath], codesignOpts);
+    const text = `${display?.stdout || ""}\n${display?.stderr || ""}`;
+    let matched = parseCodesignCdhashes(text).includes(entry.cdhash);
+    if (!matched) {
+      for (const arch of parseCodesignUniversalArches(text)) {
+        const sliceDisplay = await exec("/usr/bin/codesign", ["--display", "--verbose=3", `--arch=${arch}`, targetPath], codesignOpts);
+        const sliceText = `${sliceDisplay?.stdout || ""}\n${sliceDisplay?.stderr || ""}`;
+        if (parseCodesignCdhashes(sliceText).includes(entry.cdhash)) {
+          matched = true;
+          break;
+        }
+      }
+    }
+    if (!matched) {
+      throw new Error(`Sealed nested Codex component CDHash mismatch: ${rel}`);
+    }
+  }
+}
+
+export function computeBundleSealFingerprint(app, { codeResourcesBuf = null } = {}) {
+  if (typeof app !== "string" || !app) return null;
+  const contents = path.join(app, "Contents");
+  let anyPresent = false;
+  for (const rel of SEAL_FINGERPRINT_ROOTS) {
+    if (fs.existsSync(path.join(contents, rel))) {
+      anyPresent = true;
+      break;
+    }
+  }
+  if (!anyPresent) return null;
+
+  const hash = createHash("sha256");
+  hash.update("ccdx-bundle-seal-v1\n");
+  let count = 0;
+
+  const recordPath = (rel, full) => {
+    if (++count > MAX_SEAL_FINGERPRINT_ENTRIES) {
+      throw new Error("Codex bundle execution chain exceeds verification entry limit");
+    }
+    let st;
+    try {
+      st = fs.lstatSync(full);
+    } catch (error) {
+      if (error?.code === "ENOENT") {
+        hash.update(`absent\0${rel}\n`);
+        return;
+      }
+      throw error;
+    }
+    const mode = st.mode & 0o7777;
+    const ino = Number.isSafeInteger(st.ino) ? st.ino : "";
+    if (st.isSymbolicLink()) {
+      const target = fs.readlinkSync(full);
+      hash.update(`symlink\0${rel}\0${ino}\0${target}\n`);
+      return;
+    }
+    if (st.isFile()) {
+      hash.update(`file\0${rel}\0${st.size}\0${st.mtimeMs}\0${ino}\0${mode}\n`);
+      if (rel === "_CodeSignature/CodeResources") {
+        let crDigest;
+        if (codeResourcesBuf) {
+          crDigest = createHash("sha256").update(codeResourcesBuf).digest("hex");
+        } else {
+          if (st.size <= 0 || st.size > MAX_CODE_RESOURCES_BYTES) {
+            throw new Error("Codex CodeResources manifest is unreadable or invalid");
+          }
+          crDigest = createHash("sha256").update(fs.readFileSync(full)).digest("hex");
+        }
+        hash.update(`cr-sha256\0${crDigest}\n`);
+      }
+      return;
+    }
+    if (st.isDirectory()) {
+      const names = fs.readdirSync(full).sort();
+      hash.update(`dir\0${rel}\0${ino}\0${mode}\0${names.join("\0")}\n`);
+      for (const name of names) {
+        recordPath(`${rel}/${name}`, path.join(full, name));
+      }
+      return;
+    }
+    hash.update(`other\0${rel}\0${ino}\0${mode}\n`);
+  };
+
+  for (const rel of SEAL_FINGERPRINT_ROOTS) {
+    const full = path.join(contents, rel);
+    if (!fs.existsSync(full)) {
+      try {
+        const st = fs.lstatSync(full);
+        if (st.isSymbolicLink()) {
+          recordPath(rel, full);
+          continue;
+        }
+      } catch (error) {
+        if (error?.code !== "ENOENT") throw error;
+      }
+      hash.update(`absent\0${rel}\n`);
+      continue;
+    }
+    recordPath(rel, full);
+  }
+  return hash.digest("hex");
 }
 
 async function sha256Base64Stream(filePath) {
@@ -295,10 +466,19 @@ async function sha256Base64Stream(filePath) {
   });
 }
 
+async function assertRegularDirectoryIfPresent(dirPath, rel) {
+  let stat;
+  try { stat = await fsp.lstat(dirPath); }
+  catch (error) { if (error?.code === "ENOENT") return false; throw error; }
+  if (stat.isSymbolicLink() || !stat.isDirectory()) {
+    throw new Error(`Core Codex directory is not a regular directory: ${rel}`);
+  }
+  return true;
+}
+
 async function assertNoUnsealedFilesInDirectory(rootDir, relPrefix, entries, skipSubdir = null) {
-  let items;
-  try { items = await fsp.readdir(rootDir, { withFileTypes: true }); }
-  catch (error) { if (error?.code === "ENOENT") return; throw error; }
+  if (!await assertRegularDirectoryIfPresent(rootDir, relPrefix)) return;
+  const items = await fsp.readdir(rootDir, { withFileTypes: true });
   for (const item of items) {
     const rel = `${relPrefix}/${item.name}`;
     if (skipSubdir && rel === skipSubdir) continue;
@@ -331,19 +511,41 @@ function assertTier1FailureAllowsCoreFallback(error, app) {
 
 export async function verifyMacCodexBundle(app, executable, { exec = execute } = {}) {
   const codesignOpts = { encoding: "utf8", timeout: 15_000, maxBuffer: 64 * 1024 };
+  const codeResourcesPath = path.join(app, "Contents", "_CodeSignature", "CodeResources");
+  const sealBeforeTier1 = computeBundleSealFingerprint(app);
   try {
     await exec("/usr/bin/codesign", ["--verify", "--strict", "-R", CODEX_DESIGNATED_REQUIREMENT, app], codesignOpts);
-    return { verification: "full", ignoredMissingResources: [] };
+    const sealAfterTier1 = computeBundleSealFingerprint(app);
+    if (sealAfterTier1 !== sealBeforeTier1) {
+      throw new Error("Codex App changed during identity verification");
+    }
+    let crMeta = {};
+    if (fs.existsSync(codeResourcesPath)) {
+      const crStat = await fsp.lstat(codeResourcesPath);
+      if (crStat.isFile() && !crStat.isSymbolicLink()) {
+        crMeta = {
+          codeResources: codeResourcesPath,
+          codeResourcesSize: crStat.size,
+          codeResourcesMtimeMs: crStat.mtimeMs,
+          ...(Number.isSafeInteger(crStat.ino) ? { codeResourcesIno: crStat.ino } : {}),
+        };
+      }
+    }
+    return {
+      verification: "full",
+      ignoredMissingResources: [],
+      ...crMeta,
+      ...(sealAfterTier1 ? { sealFingerprint: sealAfterTier1 } : {}),
+    };
   } catch (tier1Error) {
     if (!isSealedResourceVerificationError(tier1Error)) throw tier1Error;
     assertTier1FailureAllowsCoreFallback(tier1Error, app);
 
     // Tier 2 (Fail-Closed Core-Sealed Verification):
-    // 1. Verify main Mach-O pages, Info.plist, Entitlements, Team OU & Apple Root CA.
-    await exec("/usr/bin/codesign", ["--verify", "--strict", "--ignore-resources", "-R", CODEX_DESIGNATED_REQUIREMENT, app], codesignOpts);
+    // 1. Verify main Mach-O pages (all architectures), Info.plist, Entitlements, Team OU & Apple Root CA.
+    await exec("/usr/bin/codesign", ["--verify", "--all-architectures", "--strict", "--ignore-resources", "-R", CODEX_DESIGNATED_REQUIREMENT, app], codesignOpts);
 
     // 2. Anchor Contents/_CodeSignature/CodeResources to the signed Mach-O CodeDirectory Slot -3.
-    const codeResourcesPath = path.join(app, "Contents", "_CodeSignature", "CodeResources");
     const crStat = await fsp.lstat(codeResourcesPath);
     if (!crStat.isFile() || crStat.isSymbolicLink() || crStat.size <= 0 || crStat.size > MAX_CODE_RESOURCES_BYTES) {
       throw new Error("Codex CodeResources manifest is unreadable or invalid");
@@ -356,10 +558,12 @@ export async function verifyMacCodexBundle(app, executable, { exec = execute } =
     if (!sliceDigests.length || !sliceDigests.every(digests => digests.includes(actualCodeResourcesHash))) {
       throw new Error("Codex CodeResources digest does not match signed Mach-O CodeDirectory");
     }
+    const sealBefore = computeBundleSealFingerprint(app, { codeResourcesBuf });
 
-    // 3. Parse and enforce all sealed core files & strict optional-only missing boundaries.
+    // 3. Parse and enforce all sealed core files, nested-code entries & strict optional-only missing boundaries.
     const entries = parseCodeResourcesFiles2(codeResourcesBuf.toString("utf8"));
     const ignoredMissingResources = [];
+    const nestedCodeTargets = [];
     for (const [rel, entry] of entries) {
       const full = path.join(app, "Contents", rel);
       let stat;
@@ -371,6 +575,19 @@ export async function verifyMacCodexBundle(app, executable, { exec = execute } =
           throw new Error(`Required sealed Codex resource is missing: ${rel}`);
         }
         ignoredMissingResources.push(rel);
+        continue;
+      }
+      if (entry.requirement !== null || entry.cdhash !== null) {
+        if (entry.symlink !== null) {
+          if (!stat.isSymbolicLink() || await fsp.readlink(full) !== entry.symlink) {
+            throw new Error(`Sealed Codex symlink mismatch: ${rel}`);
+          }
+          continue;
+        }
+        if (stat.isSymbolicLink()) {
+          throw new Error(`Sealed nested Codex component is a symlink: ${rel}`);
+        }
+        nestedCodeTargets.push({ rel, target: full, entry });
         continue;
       }
       if (!isCoreSealedResource(rel)) continue;
@@ -397,34 +614,72 @@ export async function verifyMacCodexBundle(app, executable, { exec = execute } =
       throw tier1Error;
     }
 
-    // 4. Reject rogue unsealed files inside core runtime directories.
-    await assertNoUnsealedFilesInDirectory(path.join(app, "Contents", "Resources", "app.asar.unpacked"), "Resources/app.asar.unpacked", entries);
-    await assertNoUnsealedFilesInDirectory(path.join(app, "Contents", "Resources", "codex-cli"), "Resources/codex-cli", entries, "Resources/codex-cli/CodexCLI.app");
-
-    // 5. Individually verify every nested Framework, PlugIn, and bundled CodexCLI.app.
-    const nestedTargets = [];
-    for (const subdir of ["Frameworks", "PlugIns"]) {
-      const dir = path.join(app, "Contents", subdir);
-      let items = [];
-      try { items = await fsp.readdir(dir, { withFileTypes: true }); }
-      catch (error) { if (error?.code !== "ENOENT") throw error; }
-      for (const item of items) {
-        if (item.name.startsWith(".")) continue;
-        nestedTargets.push(path.join(dir, item.name));
+    // 4. Reject rogue unsealed files and unsealed nested components across the execution chain.
+    const mainExecName = path.basename(executable);
+    const macOsDir = path.join(app, "Contents", "MacOS");
+    if (await assertRegularDirectoryIfPresent(macOsDir, "MacOS")) {
+      const macOsItems = await fsp.readdir(macOsDir, { withFileTypes: true });
+      for (const item of macOsItems) {
+        if (item.name === mainExecName && !item.isDirectory() && !item.isSymbolicLink()) continue;
+        const rel = `MacOS/${item.name}`;
+        if (item.isDirectory()) {
+          await assertNoUnsealedFilesInDirectory(path.join(macOsDir, item.name), rel, entries);
+        } else if (!entries.has(rel)) {
+          throw new Error(`Unsealed file in core Codex directory: ${rel}`);
+        }
       }
     }
+
+    await assertNoUnsealedFilesInDirectory(path.join(app, "Contents", "Resources", "app.asar.unpacked"), "Resources/app.asar.unpacked", entries);
+    const cliEntry = entries.get("Resources/codex-cli/CodexCLI.app");
+    const cliSealedAsNested = Boolean(cliEntry && (cliEntry.requirement !== null || cliEntry.cdhash !== null));
+    await assertNoUnsealedFilesInDirectory(
+      path.join(app, "Contents", "Resources", "codex-cli"),
+      "Resources/codex-cli",
+      entries,
+      cliSealedAsNested ? "Resources/codex-cli/CodexCLI.app" : null,
+    );
+
+    for (const subdir of NESTED_CODE_DIRS) {
+      const dir = path.join(app, "Contents", subdir);
+      if (!await assertRegularDirectoryIfPresent(dir, subdir)) continue;
+      const items = await fsp.readdir(dir, { withFileTypes: true });
+      for (const item of items) {
+        const rel = `${subdir}/${item.name}`;
+        if (!entries.has(rel)) {
+          throw new Error(`Unsealed nested component in Codex bundle: ${rel}`);
+        }
+        const entry = entries.get(rel);
+        if (entry.requirement === null && entry.cdhash === null) {
+          if (entry.hash2 === null && entry.symlink === null) {
+            throw new Error(`Sealed nested Codex component lacks cryptographic seal: ${rel}`);
+          }
+          if (item.isDirectory()) {
+            await assertNoUnsealedFilesInDirectory(path.join(dir, item.name), rel, entries);
+          }
+        }
+      }
+    }
+
+    // 5. Verify every nested code target against the authenticated parent seal's exact requirement & CDHash.
+    await Promise.all(nestedCodeTargets.map(({ target, rel, entry }) =>
+      verifyNestedCodeTarget(target, rel, entry, { exec, codesignOpts })));
+
     const cliApp = path.join(app, "Contents", "Resources", "codex-cli", "CodexCLI.app");
-    try {
-      await fsp.access(cliApp);
-      nestedTargets.push(cliApp);
-    } catch { /* Older or alternate builds without CodexCLI.app do not require it here. */ }
+    if (!cliSealedAsNested) {
+      let hasCliApp = false;
+      try { await fsp.access(cliApp); hasCliApp = true; } catch { /* Older or alternate builds without CodexCLI.app do not require it here. */ }
+      if (hasCliApp) {
+        await verifyMacCodexCliBundle(cliApp, { exec });
+      }
+    }
 
-    await Promise.all(nestedTargets.map(target =>
-      exec("/usr/bin/codesign", ["--verify", "--strict", "-R", OPENAI_TEAM_REQUIREMENT, target], codesignOpts)));
-
-    // 6. TOCTOU check on CodeResources manifest.
+    // 6. TOCTOU check on CodeResources manifest and entire execution-chain fingerprint.
     const crStatAfter = await fsp.lstat(codeResourcesPath);
-    if (crStatAfter.size !== crStat.size || crStatAfter.mtimeMs !== crStat.mtimeMs) {
+    const sealAfter = computeBundleSealFingerprint(app);
+    if (crStatAfter.size !== crStat.size || crStatAfter.mtimeMs !== crStat.mtimeMs
+      || (Number.isSafeInteger(crStat.ino) && crStatAfter.ino !== crStat.ino)
+      || sealAfter !== sealBefore) {
       throw new Error("Codex App CodeResources changed during identity verification");
     }
 
@@ -434,11 +689,13 @@ export async function verifyMacCodexBundle(app, executable, { exec = execute } =
       codeResources: codeResourcesPath,
       codeResourcesSize: crStat.size,
       codeResourcesMtimeMs: crStat.mtimeMs,
+      ...(Number.isSafeInteger(crStat.ino) ? { codeResourcesIno: crStat.ino } : {}),
+      ...(sealAfter ? { sealFingerprint: sealAfter } : {}),
     };
   }
 }
 
 export async function verifyMacCodexCliBundle(cliApp, { exec = execute } = {}) {
-  await exec("/usr/bin/codesign", ["--verify", "--strict", "-R", OPENAI_TEAM_REQUIREMENT, cliApp],
+  await exec("/usr/bin/codesign", ["--verify", "--all-architectures", "--deep", "--strict", "-R", CODEX_CLI_DESIGNATED_REQUIREMENT, cliApp],
     { encoding: "utf8", timeout: 15_000, maxBuffer: 64 * 1024 });
 }

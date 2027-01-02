@@ -5,6 +5,7 @@ import { promisify } from "node:util";
 import { installedWindowsPredictionAppAsync, windowsPredictionProfile } from "./native-prediction-windows.mjs";
 import {
   CODEX_BUNDLE_ID,
+  computeBundleSealFingerprint,
   defaultCodexAppCandidates,
   isSafeBundleExecutableName,
   lookupLaunchServicesCodexApp,
@@ -16,11 +17,11 @@ const checks = new WeakMap();
 const stat = file => {
   const value = fs.statSync(file);
   if (!value.isFile()) throw new Error("App identity is not a regular file");
-  return { size: value.size, mtimeMs: value.mtimeMs };
+  return { size: value.size, mtimeMs: value.mtimeMs, ...(Number.isSafeInteger(value.ino) ? { ino: value.ino } : {}) };
 };
-const matches = (file, size, mtimeMs) => {
+const matches = (file, size, mtimeMs, ino) => {
   const value = stat(file);
-  return value.size === size && value.mtimeMs === mtimeMs;
+  return value.size === size && value.mtimeMs === mtimeMs && (ino === undefined || value.ino === ino);
 };
 
 async function verifyMacCandidate(app, { exec }) {
@@ -34,37 +35,47 @@ async function verifyMacCandidate(app, { exec }) {
     return { found: true, unknownIdentity: true };
   }
   const executable = path.join(app, "Contents", "MacOS", parsed.CFBundleExecutable), identity = stat(executable);
-  const key = JSON.stringify([app, info, identity]);
+  const sealBefore = computeBundleSealFingerprint(app);
+  const key = JSON.stringify([app, info, identity, sealBefore]);
   let cache = checks.get(exec);
   if (!cache) { cache = new Map(); checks.set(exec, cache); }
-  if (!cache.has(key)) {
-    while (cache.size >= 4) cache.delete(cache.keys().next().value);
-    const pending = (async () => {
-      const verified = await verifyMacCodexBundle(app, executable, { exec });
-      if (!matches(metadata, info.size, info.mtimeMs) || !matches(executable, identity.size, identity.mtimeMs)) {
-        throw new Error("Codex App changed during identity verification");
-      }
-      return {
-        app,
-        identity_version: 2,
-        bundleId: CODEX_BUNDLE_ID,
-        executable,
-        ...identity,
-        metadata,
-        metadataSize: info.size,
-        metadataMtimeMs: info.mtimeMs,
-        ...(verified.verification === "core_sealed" ? {
-          verification: "core_sealed",
-          codeResources: verified.codeResources,
-          codeResourcesSize: verified.codeResourcesSize,
-          codeResourcesMtimeMs: verified.codeResourcesMtimeMs,
-        } : {}),
-      };
-    })();
-    cache.set(key, pending);
-    pending.catch(() => { if (cache.get(key) === pending) cache.delete(key); });
+  if (cache.has(key)) {
+    const cached = await cache.get(key);
+    if (predictionAppMatches(cached)) return { found: true, app: { ...cached } };
+    cache.delete(key);
   }
-  return { found: true, app: { ...await cache.get(key) } };
+  while (cache.size >= 4) cache.delete(cache.keys().next().value);
+  const pending = (async () => {
+    const verified = await verifyMacCodexBundle(app, executable, { exec });
+    const sealAfter = verified.sealFingerprint ?? computeBundleSealFingerprint(app);
+    if (!matches(metadata, info.size, info.mtimeMs, info.ino)
+      || !matches(executable, identity.size, identity.mtimeMs, identity.ino)
+      || sealAfter !== sealBefore) {
+      throw new Error("Codex App changed during identity verification");
+    }
+    return {
+      app,
+      identity_version: 2,
+      bundleId: CODEX_BUNDLE_ID,
+      executable,
+      ...identity,
+      metadata,
+      metadataSize: info.size,
+      metadataMtimeMs: info.mtimeMs,
+      ...(info.ino !== undefined ? { metadataIno: info.ino } : {}),
+      ...(verified.verification ? { verification: verified.verification } : {}),
+      ...(verified.codeResources ? {
+        codeResources: verified.codeResources,
+        codeResourcesSize: verified.codeResourcesSize,
+        codeResourcesMtimeMs: verified.codeResourcesMtimeMs,
+        ...(verified.codeResourcesIno !== undefined ? { codeResourcesIno: verified.codeResourcesIno } : {}),
+      } : {}),
+      ...(sealAfter ? { sealFingerprint: sealAfter } : {}),
+    };
+  })();
+  cache.set(key, pending);
+  pending.catch(() => { if (cache.get(key) === pending) cache.delete(key); });
+  return { found: true, app: { ...await pending } };
 }
 
 // Installation identity is independent of renderer chunks and prediction
@@ -111,8 +122,11 @@ export async function installedPredictionApp({ exec = execute, platform = proces
 
 export function predictionAppMatches(app) {
   try {
-    return app?.identity_version === 2 && matches(app.executable, app.size, app.mtimeMs)
-      && (!app.metadata || matches(app.metadata, app.metadataSize, app.metadataMtimeMs))
-      && (!app.codeResources || matches(app.codeResources, app.codeResourcesSize, app.codeResourcesMtimeMs));
+    if (app?.identity_version !== 2) return false;
+    if (!matches(app.executable, app.size, app.mtimeMs, app.ino)) return false;
+    if (app.metadata && !matches(app.metadata, app.metadataSize, app.metadataMtimeMs, app.metadataIno)) return false;
+    if (app.codeResources && !matches(app.codeResources, app.codeResourcesSize, app.codeResourcesMtimeMs, app.codeResourcesIno)) return false;
+    if (app.sealFingerprint && computeBundleSealFingerprint(app.app) !== app.sealFingerprint) return false;
+    return true;
   } catch { return false; }
 }

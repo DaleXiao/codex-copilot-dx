@@ -13,6 +13,7 @@ export function createPredictionState({ now = () => new Date().toISOString() } =
     },
     running(proxy) { state.bridge = "running"; state.reason = null; state.proxy = proxy;delete state.error; },
     stopped() { state.bridge = "stopped"; },
+    resetRouteEvidence() { state.launch_route = "unknown";state.client_route = "unknown";state.configuration = {}; },
     launch(route) { state.launch_route = ["verified", "persisted"].includes(route) ? route : "unverified"; },
     persistence(value) { state.persistence = value.status; },
     checked() { state.recovery.last_check_at = now(); },

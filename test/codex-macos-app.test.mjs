@@ -6,6 +6,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import {
   CODEX_BUNDLE_ID,
+  CODEX_CLI_DESIGNATED_REQUIREMENT,
   CODEX_TEAM_ID,
   defaultCodexAppCandidates,
   extractMachOResourceDirHashes,
@@ -15,6 +16,19 @@ import {
   verifyMacCodexBundle,
 } from "../src/codex-macos-app.mjs";
 import { installedPredictionApp, predictionAppMatches } from "../src/native-prediction-app.mjs";
+import { prepareImageHostLaunch } from "../src/codex-image-host-launch.mjs";
+
+const FRAMEWORK_REQ = `(identifier "com.openai.codex.framework") and anchor apple generic and certificate leaf[subject.OU] = "${CODEX_TEAM_ID}"`;
+const SPARKLE_REQ = `(identifier "org.sparkle-project.Sparkle") and anchor apple generic and certificate leaf[subject.OU] = "${CODEX_TEAM_ID}"`;
+const PLUGIN_REQ = `(identifier "com.openai.codex.docktile") and anchor apple generic and certificate leaf[subject.OU] = "${CODEX_TEAM_ID}"`;
+const FRAMEWORK_CDHASH = "a1".repeat(20);
+const SPARKLE_X86_CDHASH = "b2".repeat(20);
+const SPARKLE_ARM_CDHASH = "c3".repeat(20);
+const PLUGIN_CDHASH = "d4".repeat(20);
+
+function escapeXml(text) {
+  return text.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll("\"", "&quot;");
+}
 
 function sha256Hex(buffer) {
   return createHash("sha256").update(buffer).digest("hex");
@@ -95,15 +109,17 @@ function buildSyntheticUniversalMachO(sliceHashes) {
 function buildCodeResourcesXml(entries) {
   const items = Object.entries(entries).map(([rel, spec]) => {
     const inner = [];
+    if (spec.cdhash) inner.push(`<key>cdhash</key><data>${Buffer.from(spec.cdhash, "hex").toString("base64")}</data>`);
     if (spec.hash2) inner.push(`<key>hash2</key><data>${spec.hash2}</data>`);
-    if (spec.symlink !== undefined) inner.push(`<key>symlink</key><string>${spec.symlink}</string>`);
+    if (spec.requirement) inner.push(`<key>requirement</key><string>${escapeXml(spec.requirement)}</string>`);
+    if (spec.symlink !== undefined) inner.push(`<key>symlink</key><string>${escapeXml(spec.symlink)}</string>`);
     if (spec.optional) inner.push("<key>optional</key><true/>");
-    return `<key>${rel}</key><dict>${inner.join("")}</dict>`;
+    return `<key>${escapeXml(rel)}</key><dict>${inner.join("")}</dict>`;
   }).join("\n");
   return `<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>files2</key><dict>\n${items}\n</dict><key>rules2</key><dict/></dict></plist>\n`;
 }
 
-function createSyntheticBundle(t, { universal = false, badSecondSlice = false, missingSkydive = true, execName = "ChatGPT", bundleName = "ChatGPT.app" } = {}) {
+function createSyntheticBundle(t, { universal = false, badSecondSlice = false, missingSkydive = true, execName = "ChatGPT", bundleName = "ChatGPT.app", omitFrameworkRequirement = false, omitFrameworkEntry = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "ccdx-macos-bundle-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const appsRoot = path.join(root, "Applications");
@@ -117,12 +133,17 @@ function createSyntheticBundle(t, { universal = false, badSecondSlice = false, m
   const cliApp = path.join(contents, "Resources", "codex-cli", "CodexCLI.app");
   const cliBin = path.join(cliApp, "Contents", "MacOS", "codex");
   const framework = path.join(contents, "Frameworks", "Codex Framework.framework");
+  const frameworkBin = path.join(framework, "Versions", "A", "Codex Framework");
+  const sparkle = path.join(contents, "Frameworks", "Sparkle.framework");
+  const sparkleBin = path.join(sparkle, "Versions", "B", "Sparkle");
   const plugin = path.join(contents, "PlugIns", "CodexDockTilePlugin.docktileplugin");
+  const pluginBin = path.join(plugin, "Contents", "MacOS", "CodexDockTilePlugin");
   const skydiveBin = path.join(contents, "Resources", "Skydive.app", "Contents", "MacOS", "Skydive");
 
   for (const dir of [
     path.dirname(executable), path.dirname(appAsar), path.dirname(addon),
-    path.dirname(cliBin), framework, plugin, path.dirname(skydiveBin),
+    path.dirname(cliBin), path.dirname(frameworkBin), path.dirname(sparkleBin),
+    path.dirname(pluginBin), path.dirname(skydiveBin),
     path.join(contents, "_CodeSignature"),
   ]) fs.mkdirSync(dir, { recursive: true });
 
@@ -136,15 +157,27 @@ function createSyntheticBundle(t, { universal = false, badSecondSlice = false, m
   fs.writeFileSync(webviewAsar, webviewBuf);
   fs.writeFileSync(addon, addonBuf);
   fs.writeFileSync(cliBin, cliBuf);
+  fs.writeFileSync(frameworkBin, "synthetic-framework-bin");
+  fs.writeFileSync(sparkleBin, "synthetic-sparkle-bin");
+  fs.writeFileSync(pluginBin, "synthetic-plugin-bin");
   if (!missingSkydive) fs.writeFileSync(skydiveBin, skydiveBuf);
 
-  const crXml = buildCodeResourcesXml({
+  const crEntries = {
+    ...(omitFrameworkEntry ? {} : {
+      "Frameworks/Codex Framework.framework": {
+        cdhash: FRAMEWORK_CDHASH,
+        ...(omitFrameworkRequirement ? {} : { requirement: FRAMEWORK_REQ }),
+      },
+    }),
+    "Frameworks/Sparkle.framework": { cdhash: SPARKLE_X86_CDHASH, requirement: SPARKLE_REQ },
+    "PlugIns/CodexDockTilePlugin.docktileplugin": { cdhash: PLUGIN_CDHASH, requirement: PLUGIN_REQ },
     "Resources/app.asar": { hash2: sha256Base64(appAsarBuf) },
     "Resources/webview.asar": { hash2: sha256Base64(webviewBuf) },
     "Resources/app.asar.unpacked/native.node": { hash2: sha256Base64(addonBuf) },
     "Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex": { hash2: sha256Base64(cliBuf) },
     "Resources/Skydive.app/Contents/MacOS/Skydive": { hash2: sha256Base64(skydiveBuf) },
-  });
+  };
+  const crXml = buildCodeResourcesXml(crEntries);
   const crPath = path.join(contents, "_CodeSignature", "CodeResources");
   const crBuf = Buffer.from(crXml, "utf8");
   fs.writeFileSync(crPath, crBuf);
@@ -155,18 +188,44 @@ function createSyntheticBundle(t, { universal = false, badSecondSlice = false, m
     : buildSyntheticMachOSlice(crHash);
   fs.writeFileSync(executable, machO);
 
-  return { root, appsRoot, app, executable, plist, appAsar, webviewAsar, addon, cliApp, cliBin, framework, plugin, skydiveBin, crPath };
+  return { root, appsRoot, app, executable, plist, appAsar, webviewAsar, addon, cliApp, cliBin, framework, frameworkBin, sparkle, sparkleBin, plugin, pluginBin, skydiveBin, crPath };
 }
 
-function makeSealedMissingExec(app, { rejectComponent = null, tier1Stderr = null } = {}) {
+function makeSealedMissingExec(app, { rejectComponent = null, tier1Stderr = null, tier1Pass = false, actualIdentifiers = {}, cdhashOverrides = {} } = {}) {
   const calls = [];
+  const defaultIdentifiers = {
+    [app]: CODEX_BUNDLE_ID,
+    [path.join(app, "Contents", "Frameworks", "Codex Framework.framework")]: "com.openai.codex.framework",
+    [path.join(app, "Contents", "Frameworks", "Sparkle.framework")]: "org.sparkle-project.Sparkle",
+    [path.join(app, "Contents", "PlugIns", "CodexDockTilePlugin.docktileplugin")]: "com.openai.codex.docktile",
+    [path.join(app, "Contents", "Resources", "codex-cli", "CodexCLI.app")]: "codex",
+  };
+  const identifiers = { ...defaultIdentifiers, ...actualIdentifiers };
   const exec = async (command, args) => {
     calls.push([command, args]);
     if (command.endsWith("plutil")) {
       return { stdout: JSON.stringify({ CFBundleIdentifier: CODEX_BUNDLE_ID, CFBundleExecutable: path.basename(args.at(-1)) === "Info.plist" ? "ChatGPT" : "Codex" }) };
     }
     const target = args.at(-1);
+    if (args.includes("--display")) {
+      if (target in cdhashOverrides) {
+        return { stdout: "", stderr: cdhashOverrides[target] };
+      }
+      if (target.endsWith("Codex Framework.framework")) {
+        return { stdout: "", stderr: `Format=bundle with Mach-O thin (arm64)\nCDHash=${FRAMEWORK_CDHASH}\n` };
+      }
+      if (target.endsWith("Sparkle.framework")) {
+        const arch = args.find(a => a.startsWith("--arch="))?.slice("--arch=".length);
+        const hash = arch === "x86_64" ? SPARKLE_X86_CDHASH : SPARKLE_ARM_CDHASH;
+        return { stdout: "", stderr: `Format=bundle with Mach-O universal (x86_64 arm64)\nCDHash=${hash}\n` };
+      }
+      if (target.endsWith("CodexDockTilePlugin.docktileplugin")) {
+        return { stdout: "", stderr: `Format=bundle with Mach-O thin (arm64)\nCDHash=${PLUGIN_CDHASH}\n` };
+      }
+      return { stdout: "", stderr: "" };
+    }
     if (target === app && !args.includes("--ignore-resources")) {
+      if (tier1Pass) return { stdout: "" };
       const stderr = tier1Stderr ?? `${app}: a sealed resource is missing or invalid\nfile missing: ${app}/Contents/Resources/Skydive.app/Contents/MacOS/Skydive\n`;
       throw Object.assign(new Error(`Command failed: codesign\n${stderr}`), { stderr });
     }
@@ -174,7 +233,12 @@ function makeSealedMissingExec(app, { rejectComponent = null, tier1Stderr = null
       throw new Error(`component verification failed: ${target}`);
     }
     assert.ok(args.includes("--strict"));
-    assert.match(args[args.indexOf("-R") + 1], new RegExp(CODEX_TEAM_ID));
+    const req = args[args.indexOf("-R") + 1];
+    assert.match(req, new RegExp(CODEX_TEAM_ID));
+    const actualId = identifiers[target];
+    if (actualId && /identifier\s+"([^"]+)"/.test(req) && !req.includes(`identifier "${actualId}"`)) {
+      throw new Error(`designated requirement failed for ${target}: expected ${req}, got ${actualId}`);
+    }
     return { stdout: "" };
   };
   return { exec, calls };
@@ -192,8 +256,11 @@ test("extractMachOResourceDirHashes parses thin and universal binaries and parse
   assert.deepEqual(fatHashes[0], fatHashes[1]);
 
   const parsed = parseCodeResourcesFiles2(fs.readFileSync(thin.crPath, "utf8"));
-  assert.equal(parsed.size, 5);
+  assert.equal(parsed.size, 8);
   assert.ok(parsed.get("Resources/app.asar")?.hash2);
+  assert.equal(parsed.get("Frameworks/Codex Framework.framework")?.cdhash, FRAMEWORK_CDHASH);
+  assert.equal(parsed.get("Frameworks/Codex Framework.framework")?.requirement, FRAMEWORK_REQ);
+  assert.equal(parsed.get("Frameworks/Sparkle.framework")?.cdhash, SPARKLE_X86_CDHASH);
 });
 
 test("core-sealed verification adopts bundle when only optional nested Resources helper binary is missing", { skip: process.platform === "win32" && "macOS bundle paths" }, async t => {
@@ -202,9 +269,26 @@ test("core-sealed verification adopts bundle when only optional nested Resources
   const verified = await verifyMacCodexBundle(b.app, b.executable, { exec });
   assert.equal(verified.verification, "core_sealed");
   assert.deepEqual(verified.ignoredMissingResources, ["Resources/Skydive.app/Contents/MacOS/Skydive"]);
-  // Confirm every nested core component (Framework, PlugIn, CodexCLI.app) was individually codesign-verified.
-  const verifiedTargets = calls.filter(([, args]) => args.includes("--verify") && !args.includes("--ignore-resources")).map(([, args]) => args.at(-1));
-  for (const target of [b.framework, b.plugin, b.cliApp]) assert.ok(verifiedTargets.includes(target), `expected ${target} to be verified`);
+  assert.ok(verified.sealFingerprint);
+  // Confirm every nested core component was verified with --all-architectures --deep --strict
+  // against the exact parent-seal requirement (never a broad team-only wildcard).
+  const nestedVerifyCalls = calls.filter(([, args]) => args.includes("--verify") && !args.includes("--ignore-resources") && args.at(-1) !== b.app);
+  const byTarget = new Map(nestedVerifyCalls.map(([, args]) => [args.at(-1), args]));
+  for (const [target, expectedReq] of [
+    [b.framework, `=${FRAMEWORK_REQ}`],
+    [b.sparkle, `=${SPARKLE_REQ}`],
+    [b.plugin, `=${PLUGIN_REQ}`],
+    [b.cliApp, CODEX_CLI_DESIGNATED_REQUIREMENT],
+  ]) {
+    const args = byTarget.get(target);
+    assert.ok(args, `expected ${target} to be verified`);
+    assert.ok(args.includes("--all-architectures"));
+    assert.ok(args.includes("--deep"));
+    assert.ok(args.includes("--strict"));
+    assert.equal(args[args.indexOf("-R") + 1], expectedReq);
+  }
+  // Confirm universal Sparkle.framework slice CDHash lookup matched the x86_64 slice.
+  assert.ok(calls.some(([, args]) => args.includes("--display") && args.includes("--arch=x86_64") && args.at(-1) === b.sparkle));
 });
 
 test("core-sealed verification fails closed on tampering, missing core resources, rogue files, symlink swaps, or bad nested signatures", { skip: process.platform === "win32" && "macOS bundle paths and symlinks" }, async t => {
@@ -266,6 +350,135 @@ test("core-sealed verification fails closed on tampering, missing core resources
     const { exec } = makeSealedMissingExec(b.app);
     await assert.rejects(verifyMacCodexBundle(b.app, b.executable, { exec }), /not a regular file: Resources\/app\.asar/);
   }
+  // 9. Nested framework signed with a different bundle ID even under the SAME OpenAI Team ID -> rejected
+  {
+    const b = createSyntheticBundle(t);
+    const { exec } = makeSealedMissingExec(b.app, {
+      actualIdentifiers: { [b.framework]: "com.openai.other.app" },
+    });
+    await assert.rejects(verifyMacCodexBundle(b.app, b.executable, { exec }), /designated requirement failed/);
+  }
+  // 10. Nested framework passes requirement check but has mismatched CDHash -> rejected
+  {
+    const b = createSyntheticBundle(t);
+    const { exec } = makeSealedMissingExec(b.app, {
+      cdhashOverrides: { [b.framework]: `Format=bundle with Mach-O thin (arm64)\nCDHash=${"ff".repeat(20)}\n` },
+    });
+    await assert.rejects(verifyMacCodexBundle(b.app, b.executable, { exec }), /CDHash mismatch: Frameworks\/Codex Framework\.framework/);
+  }
+  // 11. Unsealed rogue framework dropped in Contents/Frameworks/ -> rejected
+  {
+    const b = createSyntheticBundle(t);
+    fs.mkdirSync(path.join(b.app, "Contents", "Frameworks", "Rogue.framework"), { recursive: true });
+    const { exec } = makeSealedMissingExec(b.app);
+    await assert.rejects(verifyMacCodexBundle(b.app, b.executable, { exec }), /Unsealed nested component in Codex bundle: Frameworks\/Rogue\.framework/);
+  }
+  // 12. Required nested framework declared in CodeResources missing on disk -> rejected
+  {
+    const b = createSyntheticBundle(t);
+    fs.rmSync(b.framework, { recursive: true, force: true });
+    const { exec } = makeSealedMissingExec(b.app);
+    await assert.rejects(verifyMacCodexBundle(b.app, b.executable, { exec }), /Required sealed Codex resource is missing: Frameworks\/Codex Framework\.framework/);
+  }
+  // 13. Nested entry in CodeResources lacking parent signing requirement -> rejected
+  {
+    const b = createSyntheticBundle(t, { omitFrameworkRequirement: true });
+    const { exec } = makeSealedMissingExec(b.app);
+    await assert.rejects(verifyMacCodexBundle(b.app, b.executable, { exec }), /missing parent signing requirement: Frameworks\/Codex Framework\.framework/);
+  }
+  // 14. Unsealed rogue file injected inside file-sealed CodexCLI.app -> rejected
+  {
+    const b = createSyntheticBundle(t);
+    fs.writeFileSync(path.join(b.cliApp, "Contents", "MacOS", "extra-helper"), "rogue");
+    const { exec } = makeSealedMissingExec(b.app);
+    await assert.rejects(verifyMacCodexBundle(b.app, b.executable, { exec }), /Unsealed file in core Codex directory: Resources\/codex-cli\/CodexCLI\.app\/Contents\/MacOS\/extra-helper/);
+  }
+  // 15. Unsealed rogue file dropped in Contents/MacOS -> rejected
+  {
+    const b = createSyntheticBundle(t);
+    fs.writeFileSync(path.join(b.app, "Contents", "MacOS", "extra-bin"), "rogue");
+    const { exec } = makeSealedMissingExec(b.app);
+    await assert.rejects(verifyMacCodexBundle(b.app, b.executable, { exec }), /Unsealed file in core Codex directory: MacOS\/extra-bin/);
+  }
+  // 16. Symlinked Contents/Frameworks directory -> rejected
+  {
+    const b = createSyntheticBundle(t);
+    const realFrameworks = path.join(b.root, "relocated-frameworks");
+    fs.renameSync(path.join(b.app, "Contents", "Frameworks"), realFrameworks);
+    fs.symlinkSync(realFrameworks, path.join(b.app, "Contents", "Frameworks"));
+    const { exec } = makeSealedMissingExec(b.app);
+    await assert.rejects(verifyMacCodexBundle(b.app, b.executable, { exec }), /not a regular directory: Frameworks/);
+  }
+});
+
+test("package changes between verification and reuse invalidate cached identity and reject tampered bundles", { skip: process.platform === "win32" && "macOS bundle paths" }, async t => {
+  for (const tier1Pass of [false, true]) {
+    const b = createSyntheticBundle(t, { missingSkydive: !tier1Pass });
+    let failOnSecondVerify = false;
+    const base = makeSealedMissingExec(b.app, { tier1Pass });
+    let codesignVerifyCalls = 0;
+    const exec = async (command, args) => {
+      if (command.endsWith("codesign") && args.includes("--verify") && args.at(-1) === b.app && !args.includes("--ignore-resources")) {
+        codesignVerifyCalls++;
+        if (failOnSecondVerify) throw new Error("package modified after verification");
+      }
+      return base.exec(command, args);
+    };
+
+    const first = await installedPredictionApp({ platform: "darwin", home: b.root, applicationsRoot: b.appsRoot, exec });
+    assert.equal(first.verification, tier1Pass ? "full" : "core_sealed");
+    assert.equal(predictionAppMatches(first), true);
+    assert.equal(codesignVerifyCalls, 1);
+
+    // Unchanged bundle reuses cache cleanly without re-running codesign.
+    const second = await installedPredictionApp({ platform: "darwin", home: b.root, applicationsRoot: b.appsRoot, exec });
+    assert.deepEqual(second, first);
+    assert.equal(codesignVerifyCalls, 1);
+
+    // Mutate a nested framework binary on disk while leaving Info.plist and main executable untouched!
+    fs.writeFileSync(b.frameworkBin, "mutated-nested-framework-binary-payload");
+    assert.equal(predictionAppMatches(first), false, "nested framework change must invalidate saved app identity");
+
+    // Subsequent discovery must NOT reuse the stale cache entry; it must re-verify and reject.
+    failOnSecondVerify = true;
+    await assert.rejects(
+      installedPredictionApp({ platform: "darwin", home: b.root, applicationsRoot: b.appsRoot, exec }),
+      /package modified after verification/,
+    );
+    assert.equal(codesignVerifyCalls, 2);
+  }
+
+  // Adding a rogue framework between verification and reuse invalidates both predictionAppMatches and cache.
+  {
+    const b = createSyntheticBundle(t, { missingSkydive: true });
+    const { exec } = makeSealedMissingExec(b.app);
+    const verified = await installedPredictionApp({ platform: "darwin", home: b.root, applicationsRoot: b.appsRoot, exec });
+    assert.equal(predictionAppMatches(verified), true);
+    fs.mkdirSync(path.join(b.app, "Contents", "Frameworks", "Injected.framework"), { recursive: true });
+    assert.equal(predictionAppMatches(verified), false);
+    await assert.rejects(
+      installedPredictionApp({ platform: "darwin", home: b.root, applicationsRoot: b.appsRoot, exec }),
+      /Unsealed nested component in Codex bundle: Frameworks\/Injected\.framework/,
+    );
+  }
+});
+
+test("prepareImageHostLaunch never bypasses parent bundle verification when CodexCLI.app is intact", { skip: process.platform === "win32" && "macOS bundle paths" }, async t => {
+  const b = createSyntheticBundle(t, { missingSkydive: true });
+  // Tamper with parent app.asar while keeping CodexCLI.app untouched.
+  fs.writeFileSync(b.appAsar, "tampered-parent-asar");
+  const { exec } = makeSealedMissingExec(b.app);
+  await assert.rejects(
+    prepareImageHostLaunch({
+      env: {},
+      home: b.root,
+      platform: "darwin",
+      persistent: true,
+      discoverApp: opts => installedPredictionApp({ ...opts, applicationsRoot: b.appsRoot, exec }),
+      exec: async () => ({ stdout: "codex-cli 0.166.0" }),
+    }),
+    /digest mismatch: Resources\/app\.asar/,
+  );
 });
 
 test("installedPredictionApp discovers ~/Applications and LaunchServices bundles while rejecting untrusted roots", { skip: process.platform === "win32" && "macOS bundle paths" }, async t => {

@@ -8,12 +8,6 @@ import { userSettingsPath, servicePreferences } from "./user-settings.mjs";
 import { atomicWriteFileIfChangedSync } from "./atomic-file.mjs";
 import { readBoundedFileSync } from "./bounded-file.mjs";
 import { installedPredictionApp } from "./native-prediction-app.mjs";
-import {
-  CODEX_BUNDLE_ID,
-  defaultCodexAppCandidates,
-  lookupLaunchServicesCodexApp,
-  verifyMacCodexCliBundle,
-} from "./codex-macos-app.mjs";
 import { adapterBaseUrl } from "./running-adapter.mjs";
 import { nightlyRuntimeRoot } from "./nightly-update.mjs";
 
@@ -155,41 +149,6 @@ export function inspectImageHostLauncher({
   return { ...details, valid: true, status: "ready" };
 }
 
-async function discoverDirectMacCodexCli({ home, exec }) {
-  const candidates = defaultCodexAppCandidates({ home });
-  const checked = new Set();
-  const tryBundle = async app => {
-    if (!app || checked.has(app)) return null;
-    checked.add(app);
-    const metadata = path.join(app, "Contents", "Info.plist");
-    const cliApp = path.join(app, "Contents", "Resources", "codex-cli", "CodexCLI.app");
-    const codex = path.join(cliApp, "Contents", "MacOS", "codex");
-    if (!fs.existsSync(metadata) || !fs.existsSync(codex)) return null;
-    const result = await exec("/usr/bin/plutil", ["-convert", "json", "-o", "-", metadata],
-      { encoding: "utf8", timeout: 3000, maxBuffer: 64 * 1024 });
-    const parsed = JSON.parse(String(result?.stdout ?? result));
-    if (parsed?.CFBundleIdentifier !== CODEX_BUNDLE_ID) return null;
-    await verifyMacCodexCliBundle(cliApp, { exec });
-    return { app };
-  };
-  let lastError = null;
-  for (const app of candidates) {
-    try {
-      const matched = await tryBundle(app);
-      if (matched) return matched;
-    } catch (error) { lastError = error; }
-  }
-  const lsApp = await lookupLaunchServicesCodexApp({ exec, home });
-  if (lsApp) {
-    try {
-      const matched = await tryBundle(lsApp);
-      if (matched) return matched;
-    } catch (error) { lastError = error; }
-  }
-  if (lastError) throw lastError;
-  return null;
-}
-
 export async function prepareImageHostLaunch({ env = process.env, home, platform = process.platform, host = "127.0.0.1", port = 2026,
   discoverApp = installedPredictionApp, exec = execute, node = process.execPath,
   persistent = false,
@@ -197,16 +156,7 @@ export async function prepareImageHostLaunch({ env = process.env, home, platform
   if (platform !== "darwin" || (!persistent && !servicePreferences({ env, home }).image_enabled)) return null;
   const wrapper = imageHostLauncherPath({ env, home });
   if (env.CODEX_CLI_PATH?.trim() && path.resolve(env.CODEX_CLI_PATH) !== wrapper) throw new Error("A custom Codex CLI route is already configured; image host setup was preserved");
-  let app;
-  try {
-    app = await discoverApp({ env, home, platform });
-  } catch (error) {
-    if (discoverApp !== installedPredictionApp) throw error;
-    // Decouple Image Host from main-bundle sealed-resource quirks by verifying
-    // CodexCLI.app independently with strict OpenAI team signature checks.
-    app = await discoverDirectMacCodexCli({ home, exec }).catch(() => null);
-    if (!app) throw error;
-  }
+  const app = await discoverApp({ env, home, platform });
   const codex = path.join(app.app, "Contents", "Resources", "codex-cli", "CodexCLI.app", "Contents", "MacOS", "codex");
   if (!fs.statSync(codex).isFile()) throw new Error("The verified App has no native Codex runtime");
   const result = await exec(codex, ["--version"], { encoding: "utf8", timeout: 3000, maxBuffer: 4096 });

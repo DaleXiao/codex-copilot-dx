@@ -77,6 +77,37 @@ test("openCodex falls back to app path when bundle id fails", async () => {
   assert.equal(calls.length, 3);
 });
 
+test("ordinary WebUI fallback delegates only the bundle ID to macOS", async () => {
+  const calls = [];
+  let openedCount = 0;
+  const ok = await openCodex({ env: { CCDX_AUTO_LAUNCH: "1" }, platform: "darwin",
+    bundleOnly: true, predictionPacUrl: "http://127.0.0.1:12345/proxy.pac", predictionApp: "/Applications/ChatGPT.app",
+    imageHost: { app: "/Applications/ChatGPT.app", env: { CODEX_CLI_PATH: "/owned/image-host" } },
+    onAppOpened: () => { openedCount++; },
+    macAppProcesses: () => assert.fail("system open does not inspect an optional integration"),
+    spawnImpl(command, args) {
+      calls.push([command, args]);
+      const child = new EventEmitter();
+      queueMicrotask(() => child.emit("exit", 1));
+      return child;
+    },
+  });
+  assert.equal(ok, false);
+  assert.equal(openedCount, 0);
+  assert.deepEqual(calls, [["/usr/bin/open", ["-b", "com.openai.codex"]]]);
+
+  const okAccepted = await openCodex({ env: { CCDX_AUTO_LAUNCH: "1" }, platform: "darwin",
+    bundleOnly: true, onAppOpened: () => { openedCount++; },
+    spawnImpl() {
+      const child = new EventEmitter();
+      queueMicrotask(() => child.emit("exit", 0));
+      return child;
+    },
+  });
+  assert.equal(okAccepted, true);
+  assert.equal(openedCount, 1);
+});
+
 test("openCodex returns false when nothing launches", async () => {
   const { spawnImpl } = fakeSpawn({});
   const ok = await openCodex({ env: { CCDX_AUTO_LAUNCH: "1" }, spawnImpl, platform: "darwin" });
@@ -166,9 +197,13 @@ test("macOS prediction launch does not report success when the active App drops 
   const pac = "http://127.0.0.1:12345/proxy.pac";
   const args = ["/Applications/ChatGPT.app", "--args", `--proxy-pac-url=${pac}`];
   const { spawnImpl } = fakeSpawn({ [JSON.stringify(args)]: 0 });let inspections = 0;
+  let accepted = 0, route;
   assert.equal(await openCodex({ env: { CCDX_AUTO_LAUNCH: "1" }, platform: "darwin", spawnImpl, predictionApp: args[0], predictionPacUrl: pac,
+    onAppOpened: () => { accepted++; }, onPredictionRoute: value => { route = value; },
     macAppProcesses: () => ++inspections === 1 ? [] : [{ pid: 123, readable: true, route: null }] }), false);
   assert.equal(inspections, 2, "an observed wrong route fails immediately rather than waiting or relaunching");
+  assert.equal(accepted, 1, "macOS accepted launch is reported separately from the unconfirmed PAC route");
+  assert.equal(route, "unverified");
 });
 
 test("a persisted App preference is reuse evidence, not a verified launch route or permission to restart", async () => {

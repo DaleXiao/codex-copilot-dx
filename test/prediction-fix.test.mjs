@@ -44,6 +44,21 @@ test("manual repair starts a previously unavailable bridge once and is idempoten
   await client.fix();assert.equal(counts.starts, 2);assert.equal(counts.closes, 0);
 });
 
+test("opening after an App update refreshes Prediction on the same port and clears old route evidence", async t => {
+  const { client, counts } = integration(t);
+  await client.start();
+  client.launched("verified");
+  await client.start({ autoSetup: false, recheckApp: true });
+  assert.equal(counts.starts, 1);
+  assert.equal(counts.closes, 0);
+  assert.equal(client.snapshot().prediction.launch_route, "unknown");
+  counts.current = false;
+  await client.start({ autoSetup: false, recheckApp: true });
+  assert.equal(counts.starts, 2);
+  assert.equal(counts.closes, 1);
+  assert.equal(client.pacUrl(), "http://127.0.0.1:23456/proxy.pac");
+});
+
 test("recheckApp refreshes a running bridge in place without closing it and preserves it on transient failure", async t => {
   let current = true, appPath = "/Applications/ChatGPT.app", failRefresh = false, starts = 0, closes = 0, refreshes = 0;
   const client = createClientIntegration({ startPrediction: async ({ state }) => {

@@ -67,6 +67,36 @@ test("unknown, multiple and stopped focus states never create another process", 
   assert.deepEqual(f.calls, []);
 });
 
+test("WebUI offers macOS Codex open when the process inventory cannot locate the updated bundle", async () => {
+  for (const inventory of ["missing", "unreadable"]) {
+    let opens = 0, at = 1000;
+    const controller = createApplicationControl({
+      platform: "darwin", now: () => at,
+      inspect: async () => {
+        if (inventory === "unreadable") throw Error("process inventory unavailable");
+        return { apps: { codex: { status: "not_installed" } }, processes: [] };
+      },
+      configuration: () => ({ state: "configured", revision: "v1" }),
+      openCodexApp: async () => { opens++;return { status: "opened_with_pending", prediction_pending: true, image_pending: true }; },
+      exec: () => assert.fail("Codex should use its shared opening path"),
+    });
+    assert.equal(controller.snapshot().codex.can_open, true);
+    assert.equal((await controller.check("codex")).can_open, true);
+    assert.equal((await controller.action({ id: "codex", operation: "focus" })).status, inventory === "missing" ? "not_installed" : "unknown");
+    const result = await controller.action({ id: "codex", operation: "open" });
+    assert.equal(result.status, "opened");
+    assert.equal(result.prediction_pending, true);
+    assert.equal(result.image_pending, true);
+    assert.equal(result.app.status, "starting");
+    assert.equal(result.app.can_open, undefined);
+    assert.equal(opens, 1);
+    assert.equal((await controller.action({ id: "codex", operation: "open" })).status, "opening");
+    assert.equal(opens, 1);
+    at += 10001;
+    assert.equal((await controller.check("codex", true)).can_open, true);
+  }
+});
+
 test("configuration changes and old protocol events cannot refresh adoption; missing metadata stays pending", () => {
   let now = Date.parse("2026-11-17T00:01:00Z");const evidence = createApplicationEvidence({ now: () => now });
   request(evidence);const sockets = [{ port: 2026, peerPort: 10000 }];

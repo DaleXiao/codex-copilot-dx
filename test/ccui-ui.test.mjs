@@ -1,22 +1,26 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { Readable } from "node:stream";
-import vm from "node:vm";
 import Ajv from "ajv";
 import { createAdapterHandler } from "../src/adapter.mjs";
-import { CCUI_MCP_PATH } from "../src/ccui/mcp.mjs";
 import { createCcuiPanels } from "../src/ccui/panels.mjs";
 import { alignCcuiNumberInput, CCUI_UI_BYTES, ccuiUiSchema, normalizeCcuiRanges, normalizeCcuiState, parseCcuiNumericValue, validateCcuiUi } from "../src/ccui/ui.mjs";
-import { invokeAdapterRequest } from "../test-support/adapter.mjs";
+import {
+  createPanelHarness,
+  findAll,
+  findId,
+  hostCall,
+  hostError,
+  hostReply,
+  loadPanelHtml as panelHtml,
+  mcp,
+  mountDynamic,
+  publish,
+  settle,
+} from "../test-support/ccui-harness.mjs";
 
 const slider = { id: "quantity", type: "slider", key: "quantity", label: "Quantity", min: 1, max: 10, step: 1, value: 2 };
 const metric = { id: "total", type: "metric", label: "Total", value: { op: "multiply", args: [{ ref: "quantity" }, { ref: "price" }] } };
-const findAll = (root, predicate) => !root ? [] : [...(predicate(root) ? [root] : []), ...(root.children || []).flatMap(child => findAll(child, predicate))];
-const findId = (root, id) => findAll(root, node => node.id === id)[0];
-const hostError = (harness, request) => harness.postFromParent({ jsonrpc: "2.0", id: request.id, error: { code: -32000, message: "denied" } });
 
-function fence(job, raw) { return `\`\`\`ccui ${job}\n${JSON.stringify(raw)}\n\`\`\`\n`; }
-function publish(projection, job, raw) { return projection.event("response.output_text.delta", { delta: fence(job, raw) }); }
 function publishRaw(projection, job, raw, split) {
   const frame = `\`\`\`ccui ${job}\n${raw}\n\`\`\`\n`;
   const chunks = split === undefined ? [frame] : [frame.slice(0, split), frame.slice(split)];
@@ -28,106 +32,17 @@ function sizedStateRecord(target, emoji = false) {
   let remaining = target - Buffer.byteLength(JSON.stringify({ state: Object.fromEntries(entries) }));
   for (const entry of entries) {
     const count = Math.min(900 - entry[1].length, Math.floor(remaining / 3));
-    if (count > 0) { entry[1] += "界".repeat(count);remaining -= count * 3; }
+    if (count > 0) { entry[1] += "界".repeat(count); remaining -= count * 3; }
   }
-  if (remaining > 0) { entries.at(-1)[1] += "x".repeat(remaining);remaining = 0; }
+  if (remaining > 0) { entries.at(-1)[1] += "x".repeat(remaining); remaining = 0; }
   const raw = JSON.stringify({ state: Object.fromEntries(entries) });
   assert.equal(Buffer.byteLength(raw), target);
   return raw;
 }
-async function mcp(handler, method, params) {
-  const req = Readable.from([JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })]);
-  Object.assign(req, { method: "POST", url: CCUI_MCP_PATH, socket: { remoteAddress: "127.0.0.1" }, headers: { host: "127.0.0.1:2026", "content-type": "application/json" } });
-  const response = await invokeAdapterRequest({}, req, handler);
-  assert.equal(response.status, 200);
-  return JSON.parse(response.text).result;
-}
-
-function createPanelHarness(html, { locale = "en-US" } = {}) {
-  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
-  assert.ok(scriptMatch, "panel.html should include an inline script");
-  let activeElement = null;
-  const makeElement = (tag, id = "") => {
-    const attributes = new Map(), classes = new Set();
-    const el = {
-      tagName: tag.toUpperCase(), id, className: "", dataset: {}, hidden: false, disabled: false,
-      textContent: "", value: "", min: "", max: "", step: "", children: [], parentNode: null,
-      listeners: new Map(), style: { setProperty(name, value) { this[name] = value; } },
-      classList: { add(name) { classes.add(name); }, remove(name) { classes.delete(name); }, contains(name) { return classes.has(name); } },
-      append(...nodes) { for (const node of nodes) { node.parentNode = this;this.children.push(node); } },
-      insertBefore(node, reference) {
-        if (node.parentNode) node.parentNode.children = node.parentNode.children.filter(item => item !== node);
-        const index = reference ? this.children.indexOf(reference) : -1;
-        if (index < 0) this.children.push(node);else this.children.splice(index, 0, node);
-        node.parentNode = this;
-      },
-      replaceChildren(...nodes) { for (const child of this.children) child.parentNode = null;this.children = [];this.append(...nodes); },
-      remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(item => item !== this);this.parentNode = null; },
-      contains(node) { return node === this || this.children.some(child => child.contains?.(node)); },
-      setAttribute(name, value) { attributes.set(name, String(value)); },
-      getAttribute(name) { return attributes.get(name) ?? null; },
-      hasAttribute(name) { return attributes.has(name); },
-      removeAttribute(name) { attributes.delete(name); },
-      focus() { activeElement = this; },
-      addEventListener(type, fn) { const list = this.listeners.get(type) ?? [];list.push(fn);this.listeners.set(type, list); },
-      dispatch(type, event = {}) { for (const fn of this.listeners.get(type) ?? []) fn(event); },
-      getBoundingClientRect() { return { width: 320, height: 120 }; },
-    };
-    if (tag === "input") Object.defineProperty(el, "valueAsNumber", { get() { return el.value === "" ? NaN : Number(el.value); } });
-    return el;
-  };
-  const elements = new Map([
-    ["title", makeElement("h2", "title")], ["live-badge", makeElement("span", "live-badge")],
-    ["range-editor", Object.assign(makeElement("div", "range-editor"), { hidden: true })], ["range-label", makeElement("label", "range-label")],
-    ["range-value", makeElement("output", "range-value")], ["range-input", Object.assign(makeElement("input", "range-input"), { disabled: true })],
-    ["range-min", makeElement("span", "range-min")], ["range-max", makeElement("span", "range-max")],
-    ["calculation", Object.assign(makeElement("div", "calculation"), { hidden: true })], ["calc-label", makeElement("span", "calc-label")],
-    ["calc-value", makeElement("strong", "calc-value")], ["rows", makeElement("dl", "rows")], ["status", makeElement("small", "status")],
-    ["ui-root", Object.assign(makeElement("div", "ui-root"), { hidden: true })], ["ui-notice", Object.assign(makeElement("small", "ui-notice"), { hidden: true })],
-    ["ui-share-confirm", Object.assign(makeElement("div", "ui-share-confirm"), { hidden: true })], ["ui-share-label", makeElement("label", "ui-share-label")],
-    ["ui-share-text", makeElement("textarea", "ui-share-text")], ["ui-share-send", makeElement("button", "ui-share-send")], ["ui-share-cancel", makeElement("button", "ui-share-cancel")],
-  ]);
-  const main = makeElement("main"), windowListeners = new Map(), sent = [], timers = new Set(), scheduled = new Map();
-  const parent = { postMessage(msg) { sent.push(msg); } };
-  const context = vm.createContext({
-    Intl: { ...Intl, NumberFormat: function NumberFormat(locales, options) { return new Intl.NumberFormat(locales ?? locale, options); } },
-    navigator: { language: locale },
-    document: { documentElement: { lang: "en", scrollWidth: 320 }, get activeElement() { return activeElement; }, getElementById: id => elements.get(id) ?? null,
-      querySelector: selector => selector === "main" ? main : null, createElement: tag => makeElement(tag), createElementNS: (_namespace, tag) => makeElement(tag) },
-    parent, ResizeObserver: class { observe() {} },
-    addEventListener(type, fn) { const list = windowListeners.get(type) ?? [];list.push(fn);windowListeners.set(type, list); },
-    setTimeout(fn, ms) { const id = globalThis.setTimeout(() => { timers.delete(id);scheduled.delete(id);fn(); }, ms);timers.add(id);scheduled.set(id, { fn, ms });return id; },
-    clearTimeout(id) { timers.delete(id);scheduled.delete(id);globalThis.clearTimeout(id); },
-  });
-  vm.runInContext(`${scriptMatch[1]}\nglobalThis.__ccuiTest = { apply, createRangeGrid, decimalPlaces, formatNumber, formatControlValue, normalizeControlValue, multiplyDecimal, uiSaveState, uiSetState, uiAction, uiShareText, getRevision() { return revision; }, getState() { return Object.fromEntries(uiState); }, getDirty() { return [...dirtyUiState]; }, getAllowed() { return [...(uiAllowedKeys || [])]; }, setStepDecimals(v) { stepDecimals = v; } };`, context);
-  return {
-    elements, sent, api: context.__ccuiTest,
-    postFromParent(data) { for (const fn of windowListeners.get("message") ?? []) fn({ source: parent, data }); },
-    advanceTimers(ms) { for (const [id, timer] of scheduled) if (timer.ms === ms) { globalThis.clearTimeout(id);timers.delete(id);scheduled.delete(id);timer.fn(); } },
-    cleanup() { for (const id of timers) globalThis.clearTimeout(id);timers.clear();scheduled.clear(); },
-  };
-}
-
-async function panelHtml() {
-  const handler = createAdapterHandler({ dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } } });
-  try { return (await mcp(handler, "resources/read", { uri: "ui://ccui/panel.html" })).contents[0].text; }
-  finally { handler.cleanup?.(); }
-}
-
-async function mountDynamic(html, data) {
-  const harness = createPanelHarness(html), init = harness.sent.find(msg => msg.method === "ui/initialize");
-  harness.postFromParent({ jsonrpc: "2.0", id: init.id, result: {} });await Promise.resolve();
-  harness.postFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: data } });await Promise.resolve();
-  return harness;
-}
-
-const hostReply = (harness, request, data) => harness.postFromParent({ jsonrpc: "2.0", id: request.id, result: { structuredContent: data } });
-const hostCall = (harness, name) => harness.sent.filter(msg => msg.method === "tools/call" && msg.params?.name === name).at(-1);
-const settle = () => new Promise(resolve => setImmediate(resolve));
 const preview = (harness, args) => harness.postFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-input-partial", params: { arguments: args } });
 async function previewHarness(html) {
   const harness = createPanelHarness(html), init = harness.sent.find(msg => msg.method === "ui/initialize");
-  harness.postFromParent({ jsonrpc: "2.0", id: init.id, result: {} });await settle();return harness;
+  harness.postFromParent({ jsonrpc: "2.0", id: init.id, result: {} }); await settle(); return harness;
 }
 
 test("CCUI validates composable nodes and safe linked expressions", () => {

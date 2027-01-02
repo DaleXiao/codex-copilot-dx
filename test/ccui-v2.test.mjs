@@ -3,103 +3,19 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Readable } from "node:stream";
-import vm from "node:vm";
-import { createAdapterHandler } from "../src/adapter.mjs";
 import { ccuiThreadAssetDirectory, createCcuiAssetStore, extractSessionImagePaths, writeCcuiAssetReceipt } from "../src/ccui/assets.mjs";
 import { CCUI_CHART_KINDS, CCUI_COMPONENT_NAMES, CCUI_PRIMITIVES } from "../src/ccui/catalog.mjs";
 import { CCUI_JSX_MAX_BYTES, closeStreamingJsx, compileCcuiJsx } from "../src/ccui/compiler.mjs";
-import { CCUI_MCP_PATH } from "../src/ccui/mcp.mjs";
 import { createCcuiPanels, extractCcuiRequestContinuation } from "../src/ccui/panels.mjs";
 import { withCodexVisualizeRule } from "../src/responses-visualize.mjs";
-import { invokeAdapterRequest } from "../test-support/adapter.mjs";
-
-const findAll = (root, pred) => !root ? [] : [...(pred(root) ? [root] : []), ...(root.children || []).flatMap(c => findAll(c, pred))];
-
-async function mcp(handler, method, params) {
-  const req = Readable.from([JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })]);
-  Object.assign(req, { method: "POST", url: CCUI_MCP_PATH, socket: { remoteAddress: "127.0.0.1" }, headers: { host: "127.0.0.1:2026", "content-type": "application/json" } });
-  const res = await invokeAdapterRequest({}, req, handler);
-  assert.equal(res.status, 200);
-  return JSON.parse(res.text).result;
-}
-
-function createPanelHarness(html) {
-  const scriptMatch = html.match(/<script>([\s\S]*?)<\/script>/);
-  assert.ok(scriptMatch, "panel.html must have one inline <script>");
-  let activeElement = null;
-  const makeElement = (tag, id = "") => {
-    const attrs = new Map(), classes = new Set();
-    const el = {
-      tagName: tag.toUpperCase(), id, className: "", dataset: {}, hidden: false, disabled: false, open: false, checked: false,
-      textContent: "", value: "", min: "", max: "", step: "", children: [], parentNode: null,
-      listeners: new Map(), style: { setProperty(k, v) { this[k] = v; } },
-      classList: { add(n) { classes.add(n); }, remove(n) { classes.delete(n); }, contains(n) { return classes.has(n); } },
-      append(...nodes) { for (const n of nodes) { n.parentNode = this; this.children.push(n); } },
-      insertBefore(n, ref) {
-        if (n.parentNode) n.parentNode.children = n.parentNode.children.filter(c => c !== n);
-        const i = ref ? this.children.indexOf(ref) : -1;
-        if (i < 0) this.children.push(n); else this.children.splice(i, 0, n);
-        n.parentNode = this;
-      },
-      replaceChildren(...nodes) { for (const c of this.children) c.parentNode = null; this.children = []; this.append(...nodes); },
-      remove() { if (this.parentNode) this.parentNode.children = this.parentNode.children.filter(c => c !== this); this.parentNode = null; },
-      contains(n) { return n === this || this.children.some(c => c.contains?.(n)); },
-      setAttribute(k, v) { attrs.set(k, String(v)); },
-      getAttribute(k) { return attrs.get(k) ?? null; },
-      hasAttribute(k) { return attrs.has(k); },
-      removeAttribute(k) { attrs.delete(k); },
-      focus() { activeElement = this; },
-      addEventListener(type, fn) { const list = this.listeners.get(type) ?? []; list.push(fn); this.listeners.set(type, list); },
-      dispatch(type, ev = {}) { for (const fn of this.listeners.get(type) ?? []) fn(ev); },
-      getBoundingClientRect() { return { width: 600, height: 320 }; },
-    };
-    if (tag === "input") Object.defineProperty(el, "valueAsNumber", { get() { return Number(el.value); } });
-    return el;
-  };
-  const elements = new Map([
-    ["title", makeElement("h2", "title")], ["live-badge", makeElement("span", "live-badge")],
-    ["range-editor", Object.assign(makeElement("div", "range-editor"), { hidden: true })], ["range-label", makeElement("label", "range-label")],
-    ["range-value", makeElement("output", "range-value")], ["range-input", Object.assign(makeElement("input", "range-input"), { disabled: true })],
-    ["range-min", makeElement("span", "range-min")], ["range-max", makeElement("span", "range-max")],
-    ["calculation", Object.assign(makeElement("div", "calculation"), { hidden: true })], ["calc-label", makeElement("span", "calc-label")],
-    ["calc-value", makeElement("strong", "calc-value")], ["rows", makeElement("dl", "rows")], ["status", makeElement("small", "status")],
-    ["ui-root", Object.assign(makeElement("div", "ui-root"), { hidden: true })], ["ui-notice", Object.assign(makeElement("small", "ui-notice"), { hidden: true })],
-    ["ui-share-confirm", Object.assign(makeElement("div", "ui-share-confirm"), { hidden: true })], ["ui-share-label", makeElement("label", "ui-share-label")],
-    ["ui-share-text", makeElement("textarea", "ui-share-text")], ["ui-share-send", makeElement("button", "ui-share-send")], ["ui-share-cancel", makeElement("button", "ui-share-cancel")],
-  ]);
-  const main = makeElement("main"), windowListeners = new Map(), sent = [], timers = new Set();
-  const parent = { postMessage(msg) { sent.push(msg); } };
-  const context = vm.createContext({
-    Intl, navigator: { language: "en-US", clipboard: { writeText: async () => {} } },
-    document: {
-      documentElement: { lang: "en", scrollWidth: 600, style: { setProperty() {} } },
-      get activeElement() { return activeElement; },
-      getElementById: id => elements.get(id) ?? null,
-      querySelector: sel => sel === "main" ? main : null,
-      createElement: tag => makeElement(tag),
-      createElementNS: (_ns, tag) => makeElement(tag),
-    },
-    parent, ResizeObserver: class { observe() {} },
-    addEventListener(type, fn) { const list = windowListeners.get(type) ?? []; list.push(fn); windowListeners.set(type, list); },
-    setTimeout(fn, ms) { const id = globalThis.setTimeout(() => { timers.delete(id); fn(); }, ms); timers.add(id); return id; },
-    clearTimeout(id) { timers.delete(id); globalThis.clearTimeout(id); },
-  });
-  vm.runInContext(scriptMatch[1], context);
-  const init = sent.find(m => m.method === "ui/initialize");
-  for (const fn of windowListeners.get("message") ?? []) fn({ source: parent, data: { jsonrpc: "2.0", id: init.id, result: {} } });
-  return {
-    elements, sent, context,
-    postFromParent(data) { for (const fn of windowListeners.get("message") ?? []) fn({ source: parent, data }); },
-    cleanup() { for (const id of timers) globalThis.clearTimeout(id); timers.clear(); },
-  };
-}
-
-async function loadPanelHtml() {
-  const handler = createAdapterHandler({ dashboardOptions: { serviceControl: { codexCcuiEnabled: () => true } } });
-  try { return (await mcp(handler, "resources/read", { uri: "ui://ccui/panel.html" })).contents[0].text; }
-  finally { handler.cleanup?.(); }
-}
+import {
+  createV2PanelHarness as createPanelHarness,
+  findAll,
+  hostCall,
+  hostReply,
+  loadPanelHtml,
+  settle,
+} from "../test-support/ccui-harness.mjs";
 
 test("CCUI v2 catalog exposes 66 components mapped onto 14 atomic primitives and 11 chart kinds without HtmlSandbox", () => {
   assert.equal(CCUI_PRIMITIVES.length, 14);
@@ -295,9 +211,9 @@ test("CCUI v2 compiles and renders all 66 catalog components inside panel.html i
     assert.equal(root.hidden, false);
     assert.ok(root.children.length > 0);
     // Verify all 11 charts rendered SVGs, auto-layout diagram computed a viewBox, and zero iframes exist
-    assert.equal(findAll(root, n => n.getAttribute("class") === "ui-chart").length, 11);
+    assert.equal(findAll(root, n => n.getAttribute?.("class") === "ui-chart").length, 11);
     assert.equal(findAll(root, n => n.tagName === "IFRAME").length, 0);
-    const diagramSvg = findAll(root, n => n.getAttribute("class") === "ui-node ui-diagram")[0];
+    const diagramSvg = findAll(root, n => n.getAttribute?.("class") === "ui-node ui-diagram")[0];
     assert.ok(diagramSvg && diagramSvg.getAttribute("viewBox"), "auto-layout diagram should compute viewBox");
     // Verify interactive click updates state & derived Metric (qty 4 -> 5, total 50 -> 62.5)
     const metricVals = () => findAll(root, n => n.className === "ui-metric-value").map(n => n.textContent);
@@ -504,14 +420,15 @@ test("CCUI v2 persists MultiSelect bounded list state across save_state, remount
     slider.value = "7";
     slider.dispatch("input");
 
-    await new Promise(resolve => setTimeout(resolve, 320));
-    const saveCall = h1.sent.find(m => m.method === "tools/call" && m.params?.name === "save_state");
+    h1.advanceTimers(250);
+    await settle();
+    const saveCall = hostCall(h1, "save_state");
     assert.ok(saveCall, "debounced save_state should be sent");
     const saveStatePayload = JSON.parse(JSON.stringify(saveCall.params.arguments.state));
     assert.deepEqual(saveStatePayload, { pick: ["a", "b"], qty: 7 });
 
     const saved = panels.saveState(opened.job, saveStatePayload);
-    h1.postFromParent({ jsonrpc: "2.0", id: saveCall.id, result: { structuredContent: saved } });
+    hostReply(h1, saveCall, saved);
     assert.deepEqual(panels.read(opened.job, 0).state, { pick: ["a", "b"], qty: 7 });
   } finally {
     h1.cleanup();
@@ -541,7 +458,7 @@ test("CCUI v2 persists MultiSelect bounded list state across save_state, remount
 
     // 2b. Host declines update-model-context -> fallback ui/message text must also include B and qty=7
     h2.postFromParent({ jsonrpc: "2.0", id: ctxMsg.id, result: { isError: true } });
-    await new Promise(resolve => setTimeout(resolve, 20));
+    await settle();
     const fallbackMsg = h2.sent.find(m => m.method === "ui/message");
     assert.ok(fallbackMsg, "declined model-context should fall back to ui/message");
     assert.match(fallbackMsg.params.content.text, /pick=\[a, b\]/);
@@ -634,15 +551,11 @@ test("CCUI v2 reconciles JSX DOM in place preserving slider identity during drag
     inputBefore.dispatch("input");
     assert.strictEqual(harness.context.document.activeElement, inputBefore);
 
-    await new Promise(resolve => setTimeout(resolve, 10));
-    const readCall = harness.sent.find(m => m.method === "tools/call" && m.params?.name === "read_updates");
+    await settle();
+    const readCall = hostCall(harness, "read_updates");
     assert.ok(readCall, "panel should poll read_updates");
-    harness.postFromParent({
-      jsonrpc: "2.0",
-      id: readCall.id,
-      result: { structuredContent: { patches: [], status: "complete", revision: 2, program: c2.program } },
-    });
-    await new Promise(resolve => setTimeout(resolve, 20));
+    hostReply(harness, readCall, { patches: [], status: "complete", revision: 2, program: c2.program });
+    await settle();
 
     const alertBanner = findAll(root, n => n.className?.includes("ui-alert"))[0];
     assert.ok(alertBanner, "streaming update should mount Alert banner");
@@ -853,15 +766,11 @@ test("CCUI v2 keeps explicit keys collision-free and preserves focus on sibling 
     // Focus Second, then stream an update inserting Zero before First and Second
     secondBefore.focus();
     assert.strictEqual(h2.context.document.activeElement, secondBefore);
-    await new Promise(resolve => setTimeout(resolve, 10));
-    const readCall = h2.sent.find(m => m.method === "tools/call" && m.params?.name === "read_updates");
+    await settle();
+    const readCall = hostCall(h2, "read_updates");
     assert.ok(readCall);
-    h2.postFromParent({
-      jsonrpc: "2.0",
-      id: readCall.id,
-      result: { structuredContent: { patches: [], status: "complete", revision: 2, program: c2.program } },
-    });
-    await new Promise(resolve => setTimeout(resolve, 20));
+    hostReply(h2, readCall, { patches: [], status: "complete", revision: 2, program: c2.program });
+    await settle();
 
     const slidersAfter = findAll(root, n => n.tagName === "INPUT" && n.type === "range");
     assert.equal(slidersAfter.length, 4);
@@ -944,16 +853,16 @@ test("CCUI v2 delivers explicit clear update with monotonic revision when a blan
       delta: `\`\`\`ccui-jsx ${opened.job}\n<Text>Partial view</Text>\n`,
     });
 
-    await new Promise(resolve => setTimeout(resolve, 15));
-    const read1 = h1.sent.filter(m => m.method === "tools/call" && m.params?.name === "read_updates").at(-1);
+    await settle();
+    const read1 = hostCall(h1, "read_updates");
     assert.ok(read1, "mounted panel must poll read_updates");
     assert.equal(read1.params.arguments.since, 0);
     const snap1 = panels.read(opened.job, read1.params.arguments.since);
     assert.equal(snap1.program?.version, 2);
     const rev1 = snap1.revision;
     assert.ok(rev1 > 0);
-    h1.postFromParent({ jsonrpc: "2.0", id: read1.id, result: { structuredContent: snap1 } });
-    await new Promise(resolve => setTimeout(resolve, 15));
+    hostReply(h1, read1, snap1);
+    await settle();
 
     const root1 = h1.elements.get("ui-root");
     assert.equal(root1.hidden, false);
@@ -965,8 +874,9 @@ test("CCUI v2 delivers explicit clear update with monotonic revision when a blan
     proj.event("response.output_text.delta", { delta: `${filler}\n\`\`\`\n` });
     proj.finish("complete");
 
-    await new Promise(resolve => setTimeout(resolve, 340));
-    const read2 = h1.sent.filter(m => m.method === "tools/call" && m.params?.name === "read_updates").at(-1);
+    h1.advanceTimers(300);
+    await settle();
+    const read2 = hostCall(h1, "read_updates");
     assert.ok(read2 && read2.id !== read1.id, "panel must poll again from last read revision");
     assert.equal(read2.params.arguments.since, rev1);
     const snap2 = panels.read(opened.job, read2.params.arguments.since);
@@ -975,8 +885,8 @@ test("CCUI v2 delivers explicit clear update with monotonic revision when a blan
     assert.equal(snap2.program, null, "rollback from blank open must emit explicit program: null clear update");
     assert.ok(snap2.revision > rev1, `revision must advance monotonically (${snap2.revision} > ${rev1})`);
 
-    h1.postFromParent({ jsonrpc: "2.0", id: read2.id, result: { structuredContent: snap2 } });
-    await new Promise(resolve => setTimeout(resolve, 15));
+    hostReply(h1, read2, snap2);
+    await settle();
 
     assert.equal(root1.hidden, true, "ui-root must be hidden after blank rollback");
     assert.equal(root1.children.length, 0, "rolled-back preview DOM must be cleared");
@@ -990,13 +900,13 @@ test("CCUI v2 delivers explicit clear update with monotonic revision when a blan
   const hFresh = createPanelHarness(html);
   try {
     hFresh.postFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: opened } });
-    await new Promise(resolve => setTimeout(resolve, 15));
-    const readFresh = hFresh.sent.filter(m => m.method === "tools/call" && m.params?.name === "read_updates").at(-1);
+    await settle();
+    const readFresh = hostCall(hFresh, "read_updates");
     assert.ok(readFresh);
     const snapFresh = panels.read(opened.job, readFresh.params.arguments.since);
     assert.equal(snapFresh.program, null);
-    hFresh.postFromParent({ jsonrpc: "2.0", id: readFresh.id, result: { structuredContent: snapFresh } });
-    await new Promise(resolve => setTimeout(resolve, 15));
+    hostReply(hFresh, readFresh, snapFresh);
+    await settle();
     const rootFresh = hFresh.elements.get("ui-root");
     assert.equal(rootFresh.hidden, true);
     assert.equal(rootFresh.children.length, 0);
@@ -1017,22 +927,23 @@ test("CCUI v2 delivers explicit clear update with monotonic revision when a blan
     assert.equal(findAll(rootBase, n => n.textContent === "Baseline Heading").length, 1);
 
     baseProj.event("response.output_text.delta", { delta: `\`\`\`ccui-jsx ${baseOpened.job}\n<Text>Temp JSX</Text>\n` });
-    await new Promise(resolve => setTimeout(resolve, 15));
-    const r1 = hBase.sent.filter(m => m.method === "tools/call" && m.params?.name === "read_updates").at(-1);
+    await settle();
+    const r1 = hostCall(hBase, "read_updates");
     const s1 = panels.read(baseOpened.job, r1.params.arguments.since);
-    hBase.postFromParent({ jsonrpc: "2.0", id: r1.id, result: { structuredContent: s1 } });
-    await new Promise(resolve => setTimeout(resolve, 15));
+    hostReply(hBase, r1, s1);
+    await settle();
     assert.equal(findAll(rootBase, n => n.textContent === "Temp JSX").length, 1);
 
     const bigFiller = Array.from({ length: 450 }, (_, i) => `<Text>${"z".repeat(115)}-${i}</Text>`).join("\n");
     baseProj.event("response.output_text.delta", { delta: `${bigFiller}\n\`\`\`\n` });
     baseProj.finish("complete");
-    await new Promise(resolve => setTimeout(resolve, 340));
-    const r2 = hBase.sent.filter(m => m.method === "tools/call" && m.params?.name === "read_updates").at(-1);
+    hBase.advanceTimers(300);
+    await settle();
+    const r2 = hostCall(hBase, "read_updates");
     const s2 = panels.read(baseOpened.job, r2.params.arguments.since);
     assert.ok(s2.revision > s1.revision);
-    hBase.postFromParent({ jsonrpc: "2.0", id: r2.id, result: { structuredContent: s2 } });
-    await new Promise(resolve => setTimeout(resolve, 15));
+    hostReply(hBase, r2, s2);
+    await settle();
     assert.equal(findAll(rootBase, n => n.textContent === "Temp JSX").length, 0);
     assert.equal(findAll(rootBase, n => n.textContent === "Baseline Heading").length, 1);
   } finally {
@@ -1065,10 +976,11 @@ test("CCUI v2 prunes departed valueless keys on JSX layout swap while preserving
   const h1 = createPanelHarness(html);
   try {
     h1.postFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: opened } });
-    await new Promise(resolve => setTimeout(resolve, 15));
-    const initRead = h1.sent.filter(m => m.method === "tools/call" && m.params?.name === "read_updates").at(-1);
+    await settle();
+    const initRead = hostCall(h1, "read_updates");
     assert.ok(initRead);
-    h1.postFromParent({ jsonrpc: "2.0", id: initRead.id, result: { structuredContent: panels.read(opened.job, initRead.params.arguments.since) } });
+    hostReply(h1, initRead, panels.read(opened.job, initRead.params.arguments.since));
+    await settle();
 
     // Replace JSX with only newQty slider AND publish state.newQty = 6
     proj.event("response.output_text.delta", {
@@ -1076,12 +988,13 @@ test("CCUI v2 prunes departed valueless keys on JSX layout swap while preserving
     });
     assert.equal(panels.read(opened.job, 0).state.newQty, 6);
 
-    await new Promise(resolve => setTimeout(resolve, 340));
-    const swapRead = h1.sent.filter(m => m.method === "tools/call" && m.params?.name === "read_updates").at(-1);
+    h1.advanceTimers(300);
+    await settle();
+    const swapRead = hostCall(h1, "read_updates");
     assert.ok(swapRead && swapRead.id !== initRead.id);
     const swapSnap = panels.read(opened.job, swapRead.params.arguments.since);
-    h1.postFromParent({ jsonrpc: "2.0", id: swapRead.id, result: { structuredContent: swapSnap } });
-    await new Promise(resolve => setTimeout(resolve, 15));
+    hostReply(h1, swapRead, swapSnap);
+    await settle();
 
     const root1 = h1.elements.get("ui-root");
     const slider1 = findAll(root1, n => n.tagName === "INPUT" && n.type === "range")[0];
@@ -1091,13 +1004,14 @@ test("CCUI v2 prunes departed valueless keys on JSX layout swap while preserving
     // Edit slider 6 -> 7 -> save_state MUST emit { newQty: 7 }
     slider1.value = "7";
     slider1.dispatch("input");
-    await new Promise(resolve => setTimeout(resolve, 300));
-    const saveCall = h1.sent.filter(m => m.method === "tools/call" && m.params?.name === "save_state").at(-1);
+    h1.advanceTimers(250);
+    await settle();
+    const saveCall = hostCall(h1, "save_state");
     assert.ok(saveCall, "save_state must be emitted after editing newQty to 7");
     const payload = JSON.parse(JSON.stringify(saveCall.params.arguments.state));
     assert.deepEqual(payload, { newQty: 7 });
     const saved = panels.saveState(opened.job, payload);
-    h1.postFromParent({ jsonrpc: "2.0", id: saveCall.id, result: { structuredContent: saved } });
+    hostReply(h1, saveCall, saved);
     assert.equal(panels.read(opened.job, 0).state.newQty, 7);
   } finally {
     h1.cleanup();
@@ -1108,10 +1022,10 @@ test("CCUI v2 prunes departed valueless keys on JSX layout swap while preserving
   const hRemount = createPanelHarness(html);
   try {
     hRemount.postFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: opened } });
-    await new Promise(resolve => setTimeout(resolve, 15));
-    const r0 = hRemount.sent.filter(m => m.method === "tools/call" && m.params?.name === "read_updates").at(-1);
-    hRemount.postFromParent({ jsonrpc: "2.0", id: r0.id, result: { structuredContent: panels.read(opened.job, r0.params.arguments.since) } });
-    await new Promise(resolve => setTimeout(resolve, 15));
+    await settle();
+    const r0 = hostCall(hRemount, "read_updates");
+    hostReply(hRemount, r0, panels.read(opened.job, r0.params.arguments.since));
+    await settle();
     const slider2 = findAll(hRemount.elements.get("ui-root"), n => n.tagName === "INPUT" && n.type === "range")[0];
     assert.ok(slider2);
     assert.equal(slider2.value, "7", "remount must restore saved newQty=7");
@@ -1126,18 +1040,20 @@ test("CCUI v2 prunes departed valueless keys on JSX layout swap while preserving
   try {
     hPending.postFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: pending } });
     pendingProj.event("response.output_text.delta", { delta: `\`\`\`ccui ${pending.job}\n{"state":{"price":19}}\n\`\`\`\n` });
-    await new Promise(resolve => setTimeout(resolve, 15));
-    const pRead1 = hPending.sent.filter(m => m.method === "tools/call" && m.params?.name === "read_updates").at(-1);
-    hPending.postFromParent({ jsonrpc: "2.0", id: pRead1.id, result: { structuredContent: panels.read(pending.job, pRead1.params.arguments.since) } });
+    await settle();
+    const pRead1 = hostCall(hPending, "read_updates");
+    hostReply(hPending, pRead1, panels.read(pending.job, pRead1.params.arguments.since));
+    await settle();
 
     pendingProj.event("response.output_text.delta", {
       delta: `\`\`\`ccui-jsx ${pending.job}\nconst [price] = useValue("price", 0);\nreturn <Metric label="Price" value={price} />;\n\`\`\`\n`,
     });
     pendingProj.finish("complete");
-    await new Promise(resolve => setTimeout(resolve, 340));
-    const pRead2 = hPending.sent.filter(m => m.method === "tools/call" && m.params?.name === "read_updates").at(-1);
-    hPending.postFromParent({ jsonrpc: "2.0", id: pRead2.id, result: { structuredContent: panels.read(pending.job, pRead2.params.arguments.since) } });
-    await new Promise(resolve => setTimeout(resolve, 15));
+    hPending.advanceTimers(300);
+    await settle();
+    const pRead2 = hostCall(hPending, "read_updates");
+    hostReply(hPending, pRead2, panels.read(pending.job, pRead2.params.arguments.since));
+    await settle();
     const metricVal = findAll(hPending.elements.get("ui-root"), n => n.className === "ui-metric-value")[0];
     assert.equal(metricVal?.textContent, "19", "JSX control mounted after state arrived must display 19");
   } finally {
@@ -1151,30 +1067,33 @@ test("CCUI v2 prunes departed valueless keys on JSX layout swap while preserving
   const hDirty = createPanelHarness(html);
   try {
     hDirty.postFromParent({ jsonrpc: "2.0", method: "ui/notifications/tool-result", params: { structuredContent: dirtyOpened } });
-    await new Promise(resolve => setTimeout(resolve, 15));
-    const dRead1 = hDirty.sent.filter(m => m.method === "tools/call" && m.params?.name === "read_updates").at(-1);
-    hDirty.postFromParent({ jsonrpc: "2.0", id: dRead1.id, result: { structuredContent: panels.read(dirtyOpened.job, dRead1.params.arguments.since) } });
+    await settle();
+    const dRead1 = hostCall(hDirty, "read_updates");
+    hostReply(hDirty, dRead1, panels.read(dirtyOpened.job, dRead1.params.arguments.since));
+    await settle();
 
     // Replace layout with heading (qty control leaves) while user has an unsaved edit qty=7
     dirtyProj.event("response.output_text.delta", {
       delta: `\`\`\`ccui-jsx ${dirtyOpened.job}\n<Heading>Summary</Heading>\n\`\`\`\n`,
     });
     dirtyProj.finish("complete");
-    await new Promise(resolve => setTimeout(resolve, 260));
     const dirtySlider = findAll(hDirty.elements.get("ui-root"), n => n.tagName === "INPUT" && n.type === "range")[0];
     assert.ok(dirtySlider);
     dirtySlider.value = "7";
     dirtySlider.dispatch("input");
 
-    // Layout update arrives BEFORE debounced save_state fires (250ms debounce vs ~80ms remaining poll interval)
-    await new Promise(resolve => setTimeout(resolve, 100));
-    const dRead2 = hDirty.sent.filter(m => m.method === "tools/call" && m.params?.name === "read_updates").at(-1);
+    // Layout update arrives BEFORE debounced save_state fires (poll fires while 250ms save debounce is still pending)
+    hDirty.advanceTimers(300);
+    await settle();
+    const dRead2 = hostCall(hDirty, "read_updates");
     assert.ok(dRead2 && dRead2.id !== dRead1.id);
-    hDirty.postFromParent({ jsonrpc: "2.0", id: dRead2.id, result: { structuredContent: panels.read(dirtyOpened.job, dRead2.params.arguments.since) } });
+    hostReply(hDirty, dRead2, panels.read(dirtyOpened.job, dRead2.params.arguments.since));
+    await settle();
 
     // Debounced save_state must still fire with { qty: 7 } after layout swapped to <Heading>Summary</Heading>
-    await new Promise(resolve => setTimeout(resolve, 220));
-    const dirtySave = hDirty.sent.filter(m => m.method === "tools/call" && m.params?.name === "save_state").at(-1);
+    hDirty.advanceTimers(250);
+    await settle();
+    const dirtySave = hostCall(hDirty, "save_state");
     assert.ok(dirtySave, "unsaved user edit on backend-backed key must still emit save_state after layout swap");
     const dirtyPayload = JSON.parse(JSON.stringify(dirtySave.params.arguments.state));
     assert.deepEqual(dirtyPayload, { qty: 7 });
@@ -1209,15 +1128,11 @@ test("CCUI v2 switches visibly from JSX to JSON ui updates and refreshes Diagram
     assert.equal(afterSwitch.program, undefined, "backend must clear program when switching to JSON ui");
     assert.equal(afterSwitch.ui[0].text, "New JSON View");
 
-    await new Promise(resolve => setTimeout(resolve, 10));
-    const readCall = h1.sent.find(m => m.method === "tools/call" && m.params?.name === "read_updates");
+    await settle();
+    const readCall = hostCall(h1, "read_updates");
     assert.ok(readCall);
-    h1.postFromParent({
-      jsonrpc: "2.0",
-      id: readCall.id,
-      result: { structuredContent: { ...panels.read(opened.job, 0), status: "complete" } },
-    });
-    await new Promise(resolve => setTimeout(resolve, 20));
+    hostReply(h1, readCall, { ...panels.read(opened.job, 0), status: "complete" });
+    await settle();
 
     assert.equal(findAll(root, n => n.textContent === "Old JSX View").length, 0, "old JSX DOM must be cleared");
     assert.equal(findAll(root, n => n.textContent === "New JSON View").length, 1, "new JSON UI must be visible");
@@ -1258,21 +1173,17 @@ test("CCUI v2 switches visibly from JSX to JSON ui updates and refreshes Diagram
       params: { structuredContent: { job: "job-diag-select", title: "DiagSelect", program: cRo.program, state: {} } },
     });
     const root = h2.elements.get("ui-root");
-    const isDiagramNode = n => (n.getAttribute("class") || "").includes("ui-diagram-node");
+    const isDiagramNode = n => (n.getAttribute?.("class") || "").includes("ui-diagram-node");
     const nodesBefore = findAll(root, isDiagramNode);
     assert.equal(nodesBefore.length, 2);
     assert.equal(nodesBefore[0].getAttribute("role"), null);
     assert.equal(nodesBefore[0].getAttribute("tabindex"), null);
 
-    await new Promise(resolve => setTimeout(resolve, 10));
-    const readCall = h2.sent.find(m => m.method === "tools/call" && m.params?.name === "read_updates");
+    await settle();
+    const readCall = hostCall(h2, "read_updates");
     assert.ok(readCall);
-    h2.postFromParent({
-      jsonrpc: "2.0",
-      id: readCall.id,
-      result: { structuredContent: { patches: [], status: "live", revision: 2, program: cInt.program } },
-    });
-    await new Promise(resolve => setTimeout(resolve, 20));
+    hostReply(h2, readCall, { patches: [], status: "live", revision: 2, program: cInt.program });
+    await settle();
 
     const nodesAfter = findAll(root, isDiagramNode);
     assert.equal(nodesAfter.length, 2);
@@ -1283,15 +1194,12 @@ test("CCUI v2 switches visibly from JSX to JSON ui updates and refreshes Diagram
     assert.equal(metricVal, "b", "clicking newly interactive Diagram node must update bound Metric");
 
     // Removing onSelect again must drop role="button" and tabindex (harness poll interval is 300ms without window)
-    await new Promise(resolve => setTimeout(resolve, 340));
-    const readCall2 = h2.sent.filter(m => m.method === "tools/call" && m.params?.name === "read_updates").at(-1);
+    h2.advanceTimers(300);
+    await settle();
+    const readCall2 = hostCall(h2, "read_updates");
     assert.ok(readCall2 && readCall2.id !== readCall.id);
-    h2.postFromParent({
-      jsonrpc: "2.0",
-      id: readCall2.id,
-      result: { structuredContent: { patches: [], status: "complete", revision: 3, program: cRo.program } },
-    });
-    await new Promise(resolve => setTimeout(resolve, 20));
+    hostReply(h2, readCall2, { patches: [], status: "complete", revision: 3, program: cRo.program });
+    await settle();
     const nodesFinal = findAll(root, isDiagramNode);
     assert.equal(nodesFinal.length, 2);
     assert.equal(nodesFinal[0].getAttribute("role"), null);
@@ -1350,8 +1258,9 @@ test("CCUI v2 normalizes JSX Slider step-grid values consistently across range i
     slider.dispatch("input");
     assert.equal(slider.value, "4");
     assert.equal(metricVal.textContent, "8");
-    await new Promise(resolve => setTimeout(resolve, 320));
-    const saveCall = harness.sent.find(m => m.method === "tools/call" && m.params?.name === "save_state");
+    harness.advanceTimers(250);
+    await settle();
+    const saveCall = hostCall(harness, "save_state");
     assert.ok(saveCall, "save_state must be dispatched");
     assert.deepEqual(JSON.parse(JSON.stringify(saveCall.params.arguments.state)), { v: 4 });
   } finally {
@@ -1375,29 +1284,25 @@ test("CCUI v2 ignores stale out-of-order read_asset responses when an Image swit
       method: "ui/notifications/tool-result",
       params: { structuredContent: { job: "job-img-race", title: "ImgRace", program: cA.program, state: {} } },
     });
-    await new Promise(resolve => setTimeout(resolve, 10));
+    await settle();
     const reqA = harness.sent.find(m => m.method === "tools/call" && m.params?.name === "read_asset" && m.params?.arguments?.asset === "asset-A");
-    const readCall = harness.sent.find(m => m.method === "tools/call" && m.params?.name === "read_updates");
+    const readCall = hostCall(harness, "read_updates");
     assert.ok(reqA && readCall, "must request asset-A and read_updates");
 
     // Stream update switching the same Image node to asset-B before asset-A resolves
-    harness.postFromParent({
-      jsonrpc: "2.0",
-      id: readCall.id,
-      result: { structuredContent: { patches: [], status: "complete", revision: 2, program: cB.program } },
-    });
-    await new Promise(resolve => setTimeout(resolve, 15));
+    hostReply(harness, readCall, { patches: [], status: "complete", revision: 2, program: cB.program });
+    await settle();
     const reqB = harness.sent.find(m => m.method === "tools/call" && m.params?.name === "read_asset" && m.params?.arguments?.asset === "asset-B");
     assert.ok(reqB, "must request asset-B");
 
     // Resolve B FIRST, then resolve stale A SECOND
-    harness.postFromParent({ jsonrpc: "2.0", id: reqB.id, result: { structuredContent: { dataUrl: pngB, mimeType: "image/png" } } });
-    await new Promise(resolve => setTimeout(resolve, 10));
+    hostReply(harness, reqB, { dataUrl: pngB, mimeType: "image/png" });
+    await settle();
     const img = findAll(harness.elements.get("ui-root"), n => n.tagName === "IMG")[0];
     assert.equal(img.getAttribute("src"), pngB);
 
-    harness.postFromParent({ jsonrpc: "2.0", id: reqA.id, result: { structuredContent: { dataUrl: pngA, mimeType: "image/png" } } });
-    await new Promise(resolve => setTimeout(resolve, 10));
+    hostReply(harness, reqA, { dataUrl: pngA, mimeType: "image/png" });
+    await settle();
     assert.equal(img.getAttribute("src"), pngB, "stale asset-A response must NOT overwrite asset-B");
   } finally {
     harness.cleanup();

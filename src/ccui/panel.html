@@ -163,6 +163,11 @@
     .ui-chart-legend-item.is-hidden { opacity: .4; text-decoration: line-through; }
     .ui-chart-legend-item span { overflow-wrap: anywhere; }
     .ui-chart-key { flex: 0 0 auto; width: 1rem; height: .7rem; }
+    .ui-chart-legend-btn { display: inline-flex; align-items: center; gap: .35rem; min-width: 0; max-width: 100%; padding: .15rem .45rem; border: 1px solid var(--border); border-radius: 999px; background: var(--surface); color: inherit; font: inherit; cursor: pointer; }
+    .ui-chart-legend-btn span { overflow-wrap: anywhere; }
+    .ui-chart-legend-btn[data-muted="true"] { opacity: .45; color: var(--muted); text-decoration: line-through; }
+    .ui-chart-swatch { flex: 0 0 auto; width: .65rem; height: .65rem; border-radius: 2px; display: inline-block; }
+    .ui-tooltip-wrap { display: inline-flex; align-items: center; cursor: help; }
     .ui-chart-tooltip { position: absolute; top: .25rem; right: .25rem; max-width: calc(100% - .5rem); padding: .3rem .5rem; border: 1px solid var(--border); border-radius: .4rem; background: Canvas; color: CanvasText; font-size: .8rem; pointer-events: none; overflow-wrap: anywhere; }
     .ui-chart-data { font-size: .8rem; color: var(--muted); }
     .ui-chart-data summary { width: fit-content; cursor: pointer; }
@@ -432,8 +437,8 @@
     }
   }
 
-  const uiTryNormalizeStateValue = (key, value, nodes = panel?.ui, ranges = panel?.program?.ranges) =>
-    tryNormalizeCcuiStateValue(key, value, nodes, ranges, ranges === null ? null : (panel?.program ? v2Ranges : null));
+  const uiTryNormalizeStateValue = (key, value, nodes = panel?.ui, ranges = panel?.program?.ranges, dynamicRanges = ranges === null ? null : (panel?.program ? v2Ranges : null)) =>
+    tryNormalizeCcuiStateValue(key, value, nodes, ranges, dynamicRanges);
 
   function uiNormalizeStateValue(key, value, nodes = panel?.ui, ranges = panel?.program?.ranges) {
     const res = uiTryNormalizeStateValue(key, value, nodes, ranges);
@@ -492,9 +497,10 @@
 
   function uiMergeState(state, allowLists = Boolean(panel?.program)) {
     if (!state || typeof state !== "object" || Array.isArray(state) || Object.keys(state).length > uiLimits.stateKeys) return false;
+    const mergeDynamicRanges = panel?.program ? null : undefined;
     let changed = false;
     if (panel?.job && uiAllowedKeys) {
-      const incoming = Object.keys(state).filter(key => uiKey(key) && uiStateValue(state[key], allowLists) && uiTryNormalizeStateValue(key, state[key]).ok);
+      const incoming = Object.keys(state).filter(key => uiKey(key) && uiStateValue(state[key], allowLists) && uiTryNormalizeStateValue(key, state[key], undefined, undefined, mergeDynamicRanges).ok);
       const overflow = new Set([...uiAllowedKeys, ...incoming]).size - uiLimits.stateKeys;
       if (overflow > 0) {
         const incomingSet = new Set(incoming);
@@ -512,7 +518,7 @@
     }
     for (const [key, raw] of Object.entries(state)) {
       if (!uiKey(key) || !uiStateValue(raw, allowLists)) continue;
-      const norm = uiTryNormalizeStateValue(key, raw);
+      const norm = uiTryNormalizeStateValue(key, raw, undefined, undefined, mergeDynamicRanges);
       if (!norm.ok) continue;
       const value = uiCloneStateValue(norm.value);
       const hadKey = Boolean(panel?.job && uiAllowedKeys && uiAllowedKeys.has(key));
@@ -1439,6 +1445,7 @@
       },
       snapRange: snapToStepGrid,
       registerRange(key, spec) { if (uiKey(key) && spec) v2Ranges.set(key, spec); },
+      clearRanges() { v2Ranges.clear(); },
       onAction(act) { void uiAction(act); },
       onRerender() { scheduleRenderDynamic(); },
     });
@@ -1478,6 +1485,7 @@
     uiRenderSeq++;
     if (panel?.program && globalThis.__ccuiSandbox && globalThis.__ccuiPrimitives) {
       const focused = document.activeElement;
+      const prevRanges = new Map(v2Ranges);
       v2Ranges.clear();
       const sandbox = ensureV2Sandbox();
       const res = sandbox.evaluate(panel.program);
@@ -1491,8 +1499,12 @@
             uiNoticeText(zh ? "交互界面渲染异常，正在等待更新。" : "Interactive view failed to render; waiting for update.", true);
           }
         }
-      } else if (!uiRoot.children.length) {
-        uiNoticeText(zh ? "交互界面渲染异常，正在等待更新。" : "Interactive view failed to render; waiting for update.", true);
+      } else {
+        v2Ranges.clear();
+        for (const [k, spec] of prevRanges) v2Ranges.set(k, spec);
+        if (!uiRoot.children.length) {
+          uiNoticeText(zh ? "交互界面渲染异常，正在等待更新。" : "Interactive view failed to render; waiting for update.", true);
+        }
       }
       return;
     }
@@ -1542,11 +1554,12 @@
       v2Entries.clear();
       v2Ranges.clear();
     }
+    v2Ranges.clear();
     v2ProgramSig = sig;
     v2AppliedProgram = data.program;
     panel.program = data.program;
     for (const [key, value] of [...uiState]) {
-      const norm = uiTryNormalizeStateValue(key, value, null, data.program.ranges);
+      const norm = uiTryNormalizeStateValue(key, value, null, data.program.ranges, null);
       if (norm.ok) uiState.set(key, norm.value);
       else { uiState.delete(key); dirtyUiState.delete(key); }
     }
@@ -1748,10 +1761,11 @@
     uiState.clear();dirtyUiState.clear();recentUiState.clear();savedKeyRevision.clear();clearTimeout(uiSaveTimer);uiSaveTimer = null;uiSaveAgain = false;
     uiAllowedKeys = allowed;
     uiBackendStateKeys = new Set();
+    v2Ranges.clear();
     if (uiPreviewObject(data.state)) {
       for (const [key, value] of Object.entries(data.state)) {
         if (!uiKey(key) || !uiStateValue(value, isProgram)) continue;
-        const norm = uiTryNormalizeStateValue(key, value, data.ui, data.program?.ranges);
+        const norm = uiTryNormalizeStateValue(key, value, data.ui, data.program?.ranges, null);
         if (!norm.ok) continue;
         uiBackendStateKeys.add(key);
         uiState.set(key, uiCloneStateValue(norm.value));
@@ -1759,7 +1773,7 @@
     }
     if (Array.isArray(data.ui)) for (const key of uiDefaults(data.ui)) uiBackendStateKeys.add(key);
     for (const [key, value] of edited) {
-      const norm = uiTryNormalizeStateValue(key, value, data.ui, data.program?.ranges);
+      const norm = uiTryNormalizeStateValue(key, value, data.ui, data.program?.ranges, null);
       if (!norm.ok) continue;
       uiState.set(key, uiCloneStateValue(norm.value));
       dirtyUiState.add(key);
@@ -2002,9 +2016,10 @@
           if (reconciled.evicted) { applied = true;dynamicDirty = true; }
         }
         if (stateBudgetOk && willMergeState) {
+          const incomingDynamicRanges = panel?.program ? null : undefined;
           blocked ||= Object.entries(filteredState).some(([key, value]) => {
             if (!uiKey(key) || !uiStateValue(value)) return false;
-            const norm = uiTryNormalizeStateValue(key, value);
+            const norm = uiTryNormalizeStateValue(key, value, undefined, undefined, incomingDynamicRanges);
             return norm.ok && uiStateBlocked(key, norm.value);
           });
           if (uiMergeState(filteredState)) { applied = true;dynamicDirty = true; }
@@ -2013,7 +2028,7 @@
               let validCount = 0, allMatched = true;
               for (const [key, value] of Object.entries(filteredState)) {
                 if (!uiKey(key) || !uiStateValue(value)) continue;
-                const norm = uiTryNormalizeStateValue(key, value);
+                const norm = uiTryNormalizeStateValue(key, value, undefined, undefined, incomingDynamicRanges);
                 if (!norm.ok) continue;
                 validCount += 1;
                 if ((panel?.job && uiAllowedKeys && !uiAllowedKeys.has(key)) || !uiState.has(key) || !uiStateEqual(uiState.get(key), norm.value)) { allMatched = false;break; }

@@ -58,6 +58,8 @@ function advancePendingClose(state, part, fenceChar) {
   return { mode, count };
 }
 
+let nextJsxFenceId = 0;
+
 function createReader(claim, publish, warn) {
   let atStart = true;
   let prefix = "";
@@ -73,6 +75,7 @@ function createReader(claim, publish, warn) {
   let jsxBytes = 0;
   let jsxOversized = false;
   let jsxLastPublishedLen = 0;
+  let jsxFenceId = 0;
   let record = "";
   let recordBytes = 0;
   let recordHighSurrogate = false;
@@ -117,13 +120,13 @@ function createReader(claim, publish, warn) {
   }
 
   function resetJsx() {
-    jsxBuffer = ""; jsxBytes = 0; jsxOversized = false; jsxLastPublishedLen = 0; jobMode = null;
+    jsxBuffer = ""; jsxBytes = 0; jsxOversized = false; jsxLastPublishedLen = 0; jsxFenceId = 0; jobMode = null;
   }
 
   function finishJsxLine(newline) {
     if (!oversized && isClosingFence(record, ccuiFence)) {
       if (jsxOversized) warn?.(job, "oversized_record");
-      else if (jsxBuffer.trim() !== "" && publish) publish(job, { jsx: jsxBuffer, jsxFinal: true });
+      else if (jsxBuffer.trim() !== "" && publish) publish(job, { jsx: jsxBuffer, jsxFinal: true, jsxFence: jsxFenceId });
       job = null; ccuiFence = null; resetJsx(); resetRecord();
       return;
     }
@@ -141,7 +144,7 @@ function createReader(claim, publish, warn) {
         jsxBuffer += chunk;
         if (publish && jsxBuffer.trim() !== "" && (jsxBuffer.length - jsxLastPublishedLen >= 64 || (jsxLastPublishedLen === 0 && jsxBuffer.includes(">")))) {
           jsxLastPublishedLen = jsxBuffer.length;
-          publish(job, { jsx: jsxBuffer, jsxFinal: false });
+          publish(job, { jsx: jsxBuffer, jsxFinal: false, jsxFence: jsxFenceId });
         }
       }
     }
@@ -225,7 +228,7 @@ function createReader(claim, publish, warn) {
           job = jsxMatch[2];
           jobMode = "jsx";
           ccuiFence = jsxMatch[1];
-          jsxBuffer = ""; jsxBytes = 0; jsxOversized = false; jsxLastPublishedLen = 0;
+          jsxBuffer = ""; jsxBytes = 0; jsxOversized = false; jsxLastPublishedLen = 0; jsxFenceId = ++nextJsxFenceId;
           advance(raw, true);
           return;
         }
@@ -333,7 +336,7 @@ function createReader(claim, publish, warn) {
         if (job) {
           if (jobMode === "jsx") {
             if (jsxOversized) warn?.(job, "oversized_record");
-            else if (jsxBuffer.trim() !== "" && publish) publish(job, { jsx: jsxBuffer, jsxFinal: false });
+            else if (jsxBuffer.trim() !== "" && publish) publish(job, { jsx: jsxBuffer, jsxFinal: false, jsxFence: jsxFenceId });
             resetJsx();
           }
           warn?.(job, "unclosed_fence");

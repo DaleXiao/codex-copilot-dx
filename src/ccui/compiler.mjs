@@ -2,7 +2,11 @@
 // Supports OpenAI Intelligent UI semantics: multi-line streaming, implicit JSX tag closing,
 // static security denylist, and bounded AST sizes with zero external dependencies.
 
+import { createRequire } from "node:module";
 import { isCcuiComponent } from "./catalog.mjs";
+
+const require = createRequire(import.meta.url);
+const { createRangeGrid, isFiniteNumeric } = require("./shared-core.cjs");
 
 export const CCUI_JSX_MAX_BYTES = 48 * 1024;
 export const CCUI_JSX_MAX_AST_NODES = 2400;
@@ -188,7 +192,10 @@ function tokenize(src) {
     if (ch === '"' || ch === "'") {
       const startPos = i, q = ch; i++; let val = "";
       while (i < n && src[i] !== q) {
-        if (src[i] === "\\") { val += unescapeChar(src[++i]); i++; continue; }
+        if (src[i] === "\\") {
+          const esc = readEscape(src, i);
+          val += esc.char; i = esc.next; continue;
+        }
         val += src[i++];
       }
       if (src[i] !== q) throw Error("Unterminated string");
@@ -200,7 +207,10 @@ function tokenize(src) {
       const parts = [];
       let buf = "";
       while (i < n && src[i] !== "`") {
-        if (src[i] === "\\") { buf += unescapeChar(src[++i]); i++; continue; }
+        if (src[i] === "\\") {
+          const esc = readEscape(src, i);
+          buf += esc.char; i = esc.next; continue;
+        }
         if (src[i] === "$" && src[i + 1] === "{") {
           parts.push({ k: "s", v: buf }); buf = ""; i += 2;
           let depth = 1, start = i;
@@ -228,7 +238,7 @@ function tokenize(src) {
     if (/[0-9]/.test(ch) || (ch === "." && /[0-9]/.test(src[i + 1] || ""))) {
       let j = i;
       while (j < n && /[0-9._]/.test(src[j])) j++;
-      if ((src[j] === "e" || src[j] === "E") && /[+-0-9]/.test(src[j + 1] || "")) {
+      if ((src[j] === "e" || src[j] === "E") && /[0-9+-]/.test(src[j + 1] || "")) {
         j++; if (src[j] === "+" || src[j] === "-") j++;
         while (j < n && /[0-9]/.test(src[j])) j++;
       }
@@ -257,19 +267,44 @@ function tokenize(src) {
   return tokens;
 }
 
-function unescapeChar(ch) {
-  if (ch === "n") return "\n";
-  if (ch === "r") return "\r";
-  if (ch === "t") return "\t";
-  return ch ?? "";
+function readEscape(src, i) {
+  if (i + 1 >= src.length) throw Error("Unterminated escape sequence");
+  const ch = src[i + 1];
+  if (ch === "n") return { char: "\n", next: i + 2 };
+  if (ch === "r") return { char: "\r", next: i + 2 };
+  if (ch === "t") return { char: "\t", next: i + 2 };
+  if (ch === "b") return { char: "\b", next: i + 2 };
+  if (ch === "f") return { char: "\f", next: i + 2 };
+  if (ch === "v") return { char: "\v", next: i + 2 };
+  if (ch === "0" && !/[0-9]/.test(src[i + 2] || "")) return { char: "\0", next: i + 2 };
+  if (ch === "\n") return { char: "", next: i + 2 };
+  if (ch === "\r") return { char: "", next: src[i + 2] === "\n" ? i + 3 : i + 2 };
+  if (ch === "x") {
+    const hex = src.slice(i + 2, i + 4);
+    if (!/^[0-9a-fA-F]{2}$/.test(hex)) throw Error("Invalid hexadecimal escape sequence");
+    return { char: String.fromCharCode(parseInt(hex, 16)), next: i + 4 };
+  }
+  if (ch === "u") {
+    if (src[i + 2] === "{") {
+      const end = src.indexOf("}", i + 3);
+      if (end < 0) throw Error("Invalid Unicode escape sequence");
+      const hex = src.slice(i + 3, end);
+      if (!/^[0-9a-fA-F]+$/.test(hex)) throw Error("Invalid Unicode escape sequence");
+      const cp = parseInt(hex, 16);
+      if (!Number.isFinite(cp) || cp > 0x10FFFF) throw Error("Invalid Unicode escape sequence");
+      return { char: String.fromCodePoint(cp), next: end + 1 };
+    }
+    const hex = src.slice(i + 2, i + 6);
+    if (!/^[0-9a-fA-F]{4}$/.test(hex)) throw Error("Invalid Unicode escape sequence");
+    return { char: String.fromCharCode(parseInt(hex, 16)), next: i + 6 };
+  }
+  return { char: ch ?? "", next: i + 2 };
 }
 
-function createParser(src, bindings = null) {
+function createParser(src) {
   const tokens = tokenize(src);
   let pos = 0, nodes = 0;
-  const keys = new Set(), components = new Set(), assets = new Set(), ranges = [];
-  const valVarToKey = new Map(bindings?.valVarToKey || []);
-  const setVarToKey = new Map(bindings?.setVarToKey || []);
+  const keys = new Set(), components = new Set(), assets = new Set();
 
   const node = (k, rest) => {
     if (++nodes > CCUI_JSX_MAX_AST_NODES) throw Error("CCUI JSX program exceeds AST limit");
@@ -301,28 +336,27 @@ function createParser(src, bindings = null) {
       if (eat("op", ";")) continue;
       body.push(parseStmt(0));
     }
-    return { body, keys, components, assets, ranges };
+    return { body, keys, components, assets };
+  }
+
+  function parseVarDecl(depth) {
+    pos++;
+    const decls = [];
+    do {
+      const pat = parsePattern();
+      const init = eat("op", "=") ? parseAssign(depth + 1) : null;
+      decls.push({ pat, init });
+    } while (eat("op", ","));
+    return decls.length === 1 ? node("decl", decls[0]) : node("decls", { list: decls });
   }
 
   function parseStmt(depth) {
     if (depth > MAX_DEPTH) throw Error("Program nesting too deep");
     const cur = peek();
     if (cur.t === "kw" && (cur.v === "const" || cur.v === "let" || cur.v === "var")) {
-      pos++;
-      const decls = [];
-      do {
-        const pat = parsePattern();
-        const init = eat("op", "=") ? parseAssign(depth + 1) : null;
-        if (pat.p === "arr" && init?.k === "call" && init.callee?.k === "id" && init.callee.name === "useValue"
-          && init.args?.[0]?.expr?.k === "lit" && typeof init.args[0].expr.v === "string") {
-          const vk = init.args[0].expr.v;
-          if (pat.items[0]?.p === "id") valVarToKey.set(pat.items[0].name, vk);
-          if (pat.items[1]?.p === "id") setVarToKey.set(pat.items[1].name, vk);
-        }
-        decls.push({ pat, init });
-      } while (eat("op", ","));
+      const declNode = parseVarDecl(depth);
       eat("op", ";");
-      return decls.length === 1 ? node("decl", decls[0]) : node("blk", { body: decls.map(d => node("decl", d)) });
+      return declNode;
     }
     if (cur.t === "kw" && cur.v === "function") {
       pos++;
@@ -350,7 +384,7 @@ function createParser(src, bindings = null) {
       pos++;
       expect("op", "(");
       if (peek().t === "kw" && (peek().v === "const" || peek().v === "let" || peek().v === "var")) {
-        const saved = pos;
+        const saved = pos, savedNodes = nodes;
         pos++;
         const pat = parsePattern();
         if (eat("kw", "of")) {
@@ -358,13 +392,37 @@ function createParser(src, bindings = null) {
           expect("op", ")");
           return node("forof", { pat, iter, body: parseStmtOrBlock(depth + 1) });
         }
-        pos = saved;
+        pos = saved; nodes = savedNodes;
       }
-      const init = peek().v === ";" ? null : parseStmt(depth + 1);
-      if (init?.k !== "decl" && init?.k !== "expr") expect("op", ";");
+      let init = null;
+      if (peek().v !== ";") {
+        if (peek().t === "kw" && (peek().v === "const" || peek().v === "let" || peek().v === "var")) {
+          init = parseVarDecl(depth + 1);
+        } else {
+          const first = parseExpr(depth + 1);
+          if (eat("op", ",")) {
+            const list = [first];
+            do { list.push(parseExpr(depth + 1)); } while (eat("op", ","));
+            init = node("expr", { expr: node("seq", { list }) });
+          } else {
+            init = node("expr", { expr: first });
+          }
+        }
+      }
+      expect("op", ";");
       const test = peek().v === ";" ? null : parseExpr(depth + 1);
       expect("op", ";");
-      const upd = peek().v === ")" ? null : parseExpr(depth + 1);
+      let upd = null;
+      if (peek().v !== ")") {
+        const first = parseExpr(depth + 1);
+        if (eat("op", ",")) {
+          const list = [first];
+          do { list.push(parseExpr(depth + 1)); } while (eat("op", ","));
+          upd = node("seq", { list });
+        } else {
+          upd = first;
+        }
+      }
       expect("op", ")");
       return node("for", { init, test, upd, body: parseStmtOrBlock(depth + 1) });
     }
@@ -444,22 +502,41 @@ function createParser(src, bindings = null) {
   }
 
   function tryArrow(depth) {
-    const saved = pos;
-    try {
-      let params;
-      if (peek().t === "id" && peek(1).v === "=>") {
-        params = [{ pat: { p: "id", name: checkId(eat("id").v) }, def: null, rest: false }];
-      } else if (peek().v === "(") {
-        params = parseParamList();
-        if (peek().v !== "=>") { pos = saved; return null; }
-      } else return null;
+    if (peek().t === "id" && peek(1).v === "=>") {
+      const params = [{ pat: { p: "id", name: checkId(eat("id").v) }, def: null, rest: false }];
       expect("op", "=>");
       if (peek().v === "{") return node("fn", { params, body: parseBlock(depth + 1), expr: false });
       return node("fn", { params, body: [node("ret", { arg: parseAssign(depth + 1) })], expr: true });
-    } catch {
+    }
+    if (peek().v !== "(") return null;
+    const saved = pos;
+    const savedNodes = nodes;
+    const savedKeys = new Set(keys);
+    const savedComponents = new Set(components);
+    const savedAssets = new Set(assets);
+    const restore = () => {
       pos = saved;
+      nodes = savedNodes;
+      keys.clear(); for (const k of savedKeys) keys.add(k);
+      components.clear(); for (const c of savedComponents) components.add(c);
+      assets.clear(); for (const a of savedAssets) assets.add(a);
+    };
+    let params;
+    try {
+      params = parseParamList();
+    } catch (err) {
+      restore();
+      if (/^Disallowed /.test(err?.message || "")) throw err;
       return null;
     }
+    if (peek().v !== "=>") {
+      restore();
+      return null;
+    }
+    expect("op", "=>");
+    // Once `=>` is consumed, do not swallow body syntax or security errors.
+    if (peek().v === "{") return node("fn", { params, body: parseBlock(depth + 1), expr: false });
+    return node("fn", { params, body: [node("ret", { arg: parseAssign(depth + 1) })], expr: true });
   }
 
   function parseAssign(depth) {
@@ -565,12 +642,11 @@ function createParser(src, bindings = null) {
       pos++;
       const parts = cur.v.map(part => {
         if (part.k === "s") return node("lit", { v: part.v });
-        const sub = createParser(part.v, { valVarToKey, setVarToKey });
+        const sub = createParser(part.v);
         const parsed = sub.parseSingleExpr();
         for (const k of sub.keys) keys.add(k);
         for (const c of sub.components) components.add(c);
         for (const a of sub.assets) assets.add(a);
-        for (const r of sub.ranges) ranges.push(r);
         return parsed;
       });
       return node("tpl", { parts });
@@ -624,7 +700,7 @@ function createParser(src, bindings = null) {
   function parseJsx(depth) {
     if (depth > MAX_DEPTH) throw Error("JSX nesting too deep");
     const startTok = tokens[pos];
-    const parsed = parseJsxAt(src, startTok.p, depth, { node, keys, components, assets, ranges, valVarToKey, setVarToKey });
+    const parsed = parseJsxAt(src, startTok.p, depth, { node, keys, components, assets });
     // Advance token cursor past the consumed JSX source range
     while (pos < tokens.length - 1 && tokens[pos].p < parsed.end) pos++;
     return parsed.ast;
@@ -633,37 +709,233 @@ function createParser(src, bindings = null) {
   return {
     parseProgram,
     parseSingleExpr() { const e = parseExpr(0); return e; },
-    keys, components, assets, ranges,
+    keys, components, assets,
   };
 }
 
-function finalizeJsxMeta(tag, props, ctx) {
+function finalizeJsxMeta(tag, props) {
   let sid;
   const hasSpread = props.some(pr => pr.spread);
-  if (!hasSpread) {
-    if (CONTROL_IDENTITY_TAGS.has(tag) && !props.some(pr => pr.name === "key")) {
-      const labelProp = props.find(pr => pr.name === "label" && pr.val?.k === "lit" && typeof pr.val.v === "string" && pr.val.v.trim())
-        || props.find(pr => pr.name === "ariaLabel" && pr.val?.k === "lit" && typeof pr.val.v === "string" && pr.val.v.trim());
-      if (labelProp) sid = labelProp.val.v.trim().slice(0, 64);
-    }
-    if (tag === "Slider") {
-      const byName = new Map(props.map(pr => [pr.name, pr.val]));
-      let boundKey = null;
-      const vk = byName.get("valueKey");
-      if (vk?.k === "lit" && typeof vk.v === "string") boundKey = vk.v;
-      else if (byName.get("value")?.k === "id" && ctx.valVarToKey?.has(byName.get("value").name)) boundKey = ctx.valVarToKey.get(byName.get("value").name);
-      else if (byName.get("onChange")?.k === "id" && ctx.setVarToKey?.has(byName.get("onChange").name)) boundKey = ctx.setVarToKey.get(byName.get("onChange").name);
-      if (boundKey) {
-        const min = byName.has("min") ? readStaticNumber(byName.get("min")) : 0;
-        const max = byName.has("max") ? readStaticNumber(byName.get("max")) : 100;
-        const step = byName.has("step") ? readStaticNumber(byName.get("step")) : 1;
-        if (min !== undefined && max !== undefined && step !== undefined && step > 0 && min < max) {
-          ctx.ranges.push({ key: boundKey, min, max, step });
-        }
+  if (!hasSpread && CONTROL_IDENTITY_TAGS.has(tag) && !props.some(pr => pr.name === "key")) {
+    const labelProp = props.find(pr => pr.name === "label" && pr.val?.k === "lit" && typeof pr.val.v === "string" && pr.val.v.trim())
+      || props.find(pr => pr.name === "ariaLabel" && pr.val?.k === "lit" && typeof pr.val.v === "string" && pr.val.v.trim());
+    if (labelProp) sid = labelProp.val.v.trim().slice(0, 64);
+  }
+  return sid;
+}
+
+function extractSetterKey(expr, setMap) {
+  if (!expr || typeof expr !== "object") return null;
+  if (expr.k === "id" && setMap.has(expr.name)) return setMap.get(expr.name);
+  if (expr.k === "fn" && expr.params?.length === 1 && !expr.params[0].rest && expr.params[0].pat?.p === "id" && expr.body?.length === 1) {
+    const paramName = expr.params[0].pat.name;
+    const stmt = expr.body[0];
+    const call = stmt.k === "ret" ? stmt.arg : (stmt.k === "expr" ? stmt.expr : null);
+    if (call?.k === "call" && call.callee?.k === "id" && setMap.has(call.callee.name)
+      && call.args?.length === 1 && !call.args[0].spread) {
+      const arg = call.args[0].expr;
+      if (arg?.k === "id" && arg.name === paramName) return setMap.get(call.callee.name);
+      if (arg?.k === "call" && arg.callee?.k === "id" && arg.callee.name === "Number"
+        && arg.args?.length === 1 && !arg.args[0].spread && arg.args[0].expr?.k === "id" && arg.args[0].expr.name === paramName) {
+        return setMap.get(call.callee.name);
+      }
+      if (arg?.k === "un" && arg.op === "+" && arg.arg?.k === "id" && arg.arg.name === paramName) {
+        return setMap.get(call.callee.name);
       }
     }
   }
-  return sid;
+  return null;
+}
+
+function isValidStaticRange(min, max, step) {
+  return isFiniteNumeric(min) && isFiniteNumeric(max) && isFiniteNumeric(step)
+    && Boolean(createRangeGrid({ min, max, step }));
+}
+
+function unbindPat(pat, valMap, setMap) {
+  if (!pat) return;
+  if (pat.p === "id") { valMap.delete(pat.name); setMap.delete(pat.name); return; }
+  if (pat.p === "arr") { for (const it of pat.items || []) unbindPat(it, valMap, setMap); return; }
+  if (pat.p === "obj") { for (const pr of pat.props || []) unbindPat(pr.bind, valMap, setMap); }
+}
+
+const NO_FLOW = Object.freeze({ mayReturn: false, alwaysReturns: false, mayBreak: false, alwaysExits: false });
+
+function extractStaticRanges(stmts) {
+  const rangeByKey = new Map();
+  const excluded = new Set();
+
+  function recordDecl(pat, init, valMap, setMap) {
+    unbindPat(pat, valMap, setMap);
+    if (pat?.p === "arr" && init?.k === "call" && init.callee?.k === "id" && init.callee.name === "useValue"
+      && init.args?.[0]?.expr?.k === "lit" && typeof init.args[0].expr.v === "string") {
+      const vk = init.args[0].expr.v;
+      if (pat.items[0]?.p === "id") valMap.set(pat.items[0].name, vk);
+      if (pat.items[1]?.p === "id") setMap.set(pat.items[1].name, vk);
+    }
+  }
+
+  function walkStmts(list, conditional, valMap, setMap) {
+    if (!Array.isArray(list)) return NO_FLOW;
+    let pathCond = conditional;
+    let mayReturn = false, mayBreak = false, alwaysReturns = false, alwaysExits = false;
+    for (const s of list) {
+      if (alwaysExits) break;
+      const flow = walkNode(s, pathCond, valMap, setMap);
+      if (flow.mayReturn) { mayReturn = true; pathCond = true; }
+      if (flow.mayBreak) { mayBreak = true; pathCond = true; }
+      if (flow.alwaysExits) {
+        alwaysExits = true;
+        if (flow.alwaysReturns && !mayBreak) alwaysReturns = true;
+      }
+    }
+    return { mayReturn, alwaysReturns, mayBreak, alwaysExits };
+  }
+
+  function walkNode(n, conditional, valMap, setMap) {
+    if (!n || typeof n !== "object") return NO_FLOW;
+    switch (n.k) {
+      case "decl":
+        recordDecl(n.pat, n.init, valMap, setMap);
+        walkNode(n.init, conditional, valMap, setMap);
+        return NO_FLOW;
+      case "decls":
+        for (const d of n.list || []) {
+          recordDecl(d.pat, d.init, valMap, setMap);
+          walkNode(d.init, conditional, valMap, setMap);
+        }
+        return NO_FLOW;
+      case "fndecl":
+      case "fn": {
+        const childVal = new Map(valMap), childSet = new Map(setMap);
+        for (const p of n.params || []) unbindPat(p.pat, childVal, childSet);
+        walkStmts(n.body, true, childVal, childSet);
+        return NO_FLOW;
+      }
+      case "ret":
+        walkNode(n.arg, conditional, valMap, setMap);
+        return { mayReturn: true, alwaysReturns: true, mayBreak: false, alwaysExits: true };
+      case "brk":
+      case "cnt":
+        return { mayReturn: false, alwaysReturns: false, mayBreak: true, alwaysExits: true };
+      case "expr":
+        walkNode(n.expr, conditional, valMap, setMap);
+        return NO_FLOW;
+      case "blk":
+        return walkStmts(n.body, conditional, new Map(valMap), new Map(setMap));
+      case "if": {
+        walkNode(n.test, conditional, valMap, setMap);
+        const consFlow = walkStmts(n.cons, true, new Map(valMap), new Map(setMap));
+        const altFlow = n.alt ? walkStmts(n.alt, true, new Map(valMap), new Map(setMap)) : NO_FLOW;
+        return {
+          mayReturn: consFlow.mayReturn || altFlow.mayReturn,
+          alwaysReturns: Boolean(n.alt) && consFlow.alwaysReturns && altFlow.alwaysReturns,
+          mayBreak: consFlow.mayBreak || altFlow.mayBreak,
+          alwaysExits: Boolean(n.alt) && consFlow.alwaysExits && altFlow.alwaysExits,
+        };
+      }
+      case "for": {
+        const loopVal = new Map(valMap), loopSet = new Map(setMap);
+        walkNode(n.init, conditional, loopVal, loopSet);
+        walkNode(n.test, true, loopVal, loopSet);
+        walkNode(n.upd, true, loopVal, loopSet);
+        const bodyFlow = walkStmts(n.body, true, loopVal, loopSet);
+        return { mayReturn: bodyFlow.mayReturn, alwaysReturns: false, mayBreak: false, alwaysExits: false };
+      }
+      case "forof": {
+        walkNode(n.iter, conditional, valMap, setMap);
+        const loopVal = new Map(valMap), loopSet = new Map(setMap);
+        unbindPat(n.pat, loopVal, loopSet);
+        const bodyFlow = walkStmts(n.body, true, loopVal, loopSet);
+        return { mayReturn: bodyFlow.mayReturn, alwaysReturns: false, mayBreak: false, alwaysExits: false };
+      }
+      case "while": {
+        walkNode(n.test, conditional, valMap, setMap);
+        const bodyFlow = walkStmts(n.body, true, new Map(valMap), new Map(setMap));
+        return { mayReturn: bodyFlow.mayReturn, alwaysReturns: false, mayBreak: false, alwaysExits: false };
+      }
+      case "cond":
+        walkNode(n.test, conditional, valMap, setMap);
+        walkNode(n.cons, true, valMap, setMap);
+        walkNode(n.alt, true, valMap, setMap);
+        return NO_FLOW;
+      case "bin":
+        walkNode(n.left, conditional, valMap, setMap);
+        walkNode(n.right, conditional || n.op === "&&" || n.op === "||" || n.op === "??", valMap, setMap);
+        return NO_FLOW;
+      case "un":
+        walkNode(n.arg, conditional, valMap, setMap);
+        return NO_FLOW;
+      case "asg":
+        walkNode(n.left, conditional, valMap, setMap);
+        walkNode(n.right, conditional, valMap, setMap);
+        return NO_FLOW;
+      case "seq":
+        for (const e of n.list || []) walkNode(e, conditional, valMap, setMap);
+        return NO_FLOW;
+      case "mem":
+        walkNode(n.obj, conditional, valMap, setMap);
+        if (n.computed) walkNode(n.prop, conditional, valMap, setMap);
+        return NO_FLOW;
+      case "call":
+        walkNode(n.callee, conditional, valMap, setMap);
+        for (const a of n.args || []) walkNode(a.expr, conditional, valMap, setMap);
+        return NO_FLOW;
+      case "tpl":
+        for (const p of n.parts || []) walkNode(p, conditional, valMap, setMap);
+        return NO_FLOW;
+      case "arr":
+        for (const it of n.items || []) walkNode(it.expr, conditional, valMap, setMap);
+        return NO_FLOW;
+      case "obj":
+        for (const pr of n.props || []) {
+          if (pr.spread) walkNode(pr.expr, conditional, valMap, setMap);
+          else {
+            if (pr.computed) walkNode(pr.key, conditional, valMap, setMap);
+            walkNode(pr.val, conditional, valMap, setMap);
+          }
+        }
+        return NO_FLOW;
+      case "jsx": {
+        if (n.tag === "Slider") {
+          const hasSpread = (n.props || []).some(pr => pr.spread);
+          const byName = new Map((n.props || []).filter(pr => !pr.spread).map(pr => [pr.name, pr.val]));
+          let boundKey = null;
+          const vk = byName.get("valueKey");
+          if (vk?.k === "lit" && typeof vk.v === "string") boundKey = vk.v;
+          else if (byName.get("value")?.k === "id" && valMap.has(byName.get("value").name)) boundKey = valMap.get(byName.get("value").name);
+          else boundKey = extractSetterKey(byName.get("onChange"), setMap);
+          if (boundKey) {
+            if (conditional || hasSpread) {
+              excluded.add(boundKey);
+            } else {
+              const min = byName.has("min") ? readStaticNumber(byName.get("min")) : 0;
+              const max = byName.has("max") ? readStaticNumber(byName.get("max")) : 100;
+              const step = byName.has("step") ? readStaticNumber(byName.get("step")) : 1;
+              if (!isValidStaticRange(min, max, step)) {
+                excluded.add(boundKey);
+              } else {
+                const prev = rangeByKey.get(boundKey);
+                if (prev && (prev.min !== min || prev.max !== max || prev.step !== step)) {
+                  excluded.add(boundKey);
+                } else if (!prev) {
+                  rangeByKey.set(boundKey, { key: boundKey, min, max, step });
+                }
+              }
+            }
+          }
+        }
+        for (const pr of n.props || []) walkNode(pr.spread ? pr.expr : pr.val, conditional, valMap, setMap);
+        const childConditional = conditional || n.tag === "TabPanel";
+        for (const ch of n.children || []) walkNode(ch, childConditional, valMap, setMap);
+        return NO_FLOW;
+      }
+      default: return NO_FLOW;
+    }
+  }
+
+  walkStmts(stmts, false, new Map(), new Map());
+  return [...rangeByKey.values()].filter(r => !excluded.has(r.key));
 }
 
 function parseJsxAt(src, start, depth, ctx) {
@@ -695,7 +967,7 @@ function parseJsxAt(src, start, depth, ctx) {
     if (i >= n) throw Error(`Unclosed JSX start tag <${tag}>`);
     if (src[i] === "/" && src[i + 1] === ">") {
       i += 2;
-      const sid = finalizeJsxMeta(tag, props, ctx);
+      const sid = finalizeJsxMeta(tag, props);
       return { ast: ctx.node("jsx", { tag, props, children: [], ...(sid ? { sid } : {}) }), end: i };
     }
     if (src[i] === ">") { i++; break; }
@@ -704,7 +976,7 @@ function parseJsxAt(src, start, depth, ctx) {
       const { slice, end } = readBracedExpr(src, i);
       const trimmed = slice.trim();
       if (!trimmed.startsWith("...")) throw Error("Expected JSX spread prop");
-      const sub = createParser(trimmed.slice(3), ctx);
+      const sub = createParser(trimmed.slice(3));
       const expr = sub.parseSingleExpr();
       mergeCtx(ctx, sub);
       props.push({ spread: true, expr });
@@ -721,14 +993,17 @@ function parseJsxAt(src, start, depth, ctx) {
       if (src[i] === '"' || src[i] === "'") {
         const q = src[i++]; let text = "";
         while (i < n && src[i] !== q) {
-          if (src[i] === "\\") { text += unescapeChar(src[++i]); i++; continue; }
+          if (src[i] === "\\") {
+            const esc = readEscape(src, i);
+            text += esc.char; i = esc.next; continue;
+          }
           text += src[i++];
         }
         if (src[i] !== q) throw Error("Unterminated JSX string prop");
         i++; val = ctx.node("lit", { v: text });
       } else if (src[i] === "{") {
         const { slice, end } = readBracedExpr(src, i);
-        const sub = createParser(slice, ctx);
+        const sub = createParser(slice);
         val = sub.parseSingleExpr();
         mergeCtx(ctx, sub);
         i = end;
@@ -752,7 +1027,7 @@ function parseJsxAt(src, start, depth, ctx) {
       skipWs();
       if (src[i] !== ">" || closeTag !== tag) throw Error(`Mismatched closing tag </${closeTag}> for <${tag}>`);
       i++;
-      const sid = finalizeJsxMeta(tag, props, ctx);
+      const sid = finalizeJsxMeta(tag, props);
       return { ast: ctx.node("jsx", { tag, props, children, ...(sid ? { sid } : {}) }), end: i };
     }
     const child = parseJsxChild(src, i, depth + 1, ctx);
@@ -769,13 +1044,37 @@ function parseJsxChild(src, start, depth, ctx) {
     const { slice, end } = readBracedExpr(src, i);
     const trimmed = slice.trim();
     if (!trimmed || /^\/\*[\s\S]*\*\/$/.test(trimmed)) return { ast: null, end };
-    const sub = createParser(trimmed, ctx);
+    const sub = createParser(trimmed);
     const ast = sub.parseSingleExpr();
     mergeCtx(ctx, sub);
     return { ast, end };
   }
   let text = "";
-  while (i < n && src[i] !== "<" && src[i] !== "{") text += src[i++];
+  while (i < n && src[i] !== "<" && src[i] !== "{") {
+    if (src[i] === "\\") {
+      if (src[i + 1] === "x" && /^[0-9a-fA-F]{2}$/.test(src.slice(i + 2, i + 4))) {
+        text += String.fromCharCode(parseInt(src.slice(i + 2, i + 4), 16));
+        i += 4; continue;
+      }
+      if (src[i + 1] === "u") {
+        if (src[i + 2] === "{") {
+          const end = src.indexOf("}", i + 3);
+          const hex = end > i + 3 ? src.slice(i + 3, end) : "";
+          if (hex && /^[0-9a-fA-F]+$/.test(hex)) {
+            const cp = parseInt(hex, 16);
+            if (Number.isFinite(cp) && cp <= 0x10FFFF) {
+              text += String.fromCodePoint(cp);
+              i = end + 1; continue;
+            }
+          }
+        } else if (/^[0-9a-fA-F]{4}$/.test(src.slice(i + 2, i + 6))) {
+          text += String.fromCharCode(parseInt(src.slice(i + 2, i + 6), 16));
+          i += 6; continue;
+        }
+      }
+    }
+    text += src[i++];
+  }
   const collapsed = text.replace(/\r?\n\s*/g, " ");
   if (!collapsed.trim()) return { ast: null, end: i };
   return { ast: ctx.node("lit", { v: collapsed }), end: i };
@@ -811,17 +1110,29 @@ function mergeCtx(target, sub) {
   for (const k of sub.keys) target.keys.add(k);
   for (const c of sub.components) target.components.add(c);
   for (const a of sub.assets) target.assets.add(a);
-  if (sub.ranges) for (const r of sub.ranges) target.ranges.push(r);
+}
+
+function hasTopLevelReturn(stmts) {
+  if (!Array.isArray(stmts)) return false;
+  for (const s of stmts) {
+    if (!s || typeof s !== "object") continue;
+    if (s.k === "ret") return true;
+    if (s.k === "blk" && hasTopLevelReturn(s.body)) return true;
+    if (s.k === "if" && (hasTopLevelReturn(s.cons) || hasTopLevelReturn(s.alt))) return true;
+    if ((s.k === "for" || s.k === "forof" || s.k === "while") && hasTopLevelReturn(s.body)) return true;
+  }
+  return false;
 }
 
 // Public entry point: compiles full or partial ccui-jsx source into a serializable Program IR.
-export function compileCcuiJsx(source, { final = true } = {}) {
+export function compileCcuiJsx(source, { final = true, programId } = {}) {
   try {
     if (typeof source !== "string") throw Error("CCUI JSX source must be text");
     if (Buffer.byteLength(source) > CCUI_JSX_MAX_BYTES) throw Object.assign(Error("CCUI JSX source exceeds size limit"), { code: "size_limit" });
     const trimmed = source.trim();
     if (!trimmed) throw Error("CCUI JSX source is empty");
-    const { code, streaming } = closeStreamingJsx(trimmed, { final });
+    const isFinal = Boolean(final);
+    const { code, streaming } = closeStreamingJsx(trimmed, { final: isFinal });
     const parser = createParser(code);
     const parsed = parser.parseProgram();
     if (parsed.keys.size > 64) throw Object.assign(Error("CCUI JSX program exceeds 64 named keys"), { code: "key_limit" });
@@ -831,17 +1142,20 @@ export function compileCcuiJsx(source, { final = true } = {}) {
       const last = body.at(-1);
       if (last.k === "expr") body[body.length - 1] = { k: "ret", arg: last.expr };
     }
-    if (!body.some(s => s.k === "ret")) throw Error("CCUI JSX block must return an element");
+    if (!hasTopLevelReturn(body)) throw Error("CCUI JSX block must return an element");
+    const ranges = extractStaticRanges(body);
     return {
       ok: true,
       program: {
         version: 2,
         streaming,
+        final: isFinal,
+        ...(programId !== undefined ? { programId } : {}),
         body,
         keys: [...parsed.keys],
         components: [...parsed.components],
         assets: [...parsed.assets],
-        ...(parsed.ranges.length ? { ranges: parsed.ranges } : {}),
+        ...(ranges.length ? { ranges } : {}),
       },
     };
   } catch (error) {

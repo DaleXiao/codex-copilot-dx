@@ -91,7 +91,7 @@ function panelDefinition({ title, range, calculation, ui, state, jsx, complete }
   if (jsx !== undefined && ui !== undefined) throw Error("Specify either jsx or ui, not both.");
   if (jsx !== undefined) {
     if (typeof jsx !== "string" || !jsx.trim()) throw Error("Provide non-empty CCUI JSX source.");
-    const compiled = compileCcuiJsx(jsx, { final: true });
+    const compiled = compileCcuiJsx(jsx, { final: true, programId: 1 });
     if (!compiled.ok) throw Error(compiled.error || "Invalid CCUI JSX.");
     program = compiled.program;
     if (program.assets?.length) {
@@ -662,6 +662,13 @@ export function createCcuiPanels(now = Date.now, options = {}) {
   function bumpDiag(panel) {
     panel.diagVersion += 1;
   }
+  function clearJsxFenceState(panel) {
+    panel.jsxFenceActive = false;
+    panel.jsxBaseline = null;
+    panel.activeJsxProgramId = null;
+    panel.activeJsxFenceOwner = null;
+    panel.activeJsxFence = null;
+  }
   function rollbackJsxFence(panel) {
     if (!panel.jsxFenceActive || !panel.jsxBaseline) return;
     const base = panel.jsxBaseline;
@@ -715,8 +722,7 @@ export function createCcuiPanels(now = Date.now, options = {}) {
         panel.revision = base.revision;
       }
     }
-    panel.jsxFenceActive = false;
-    panel.jsxBaseline = null;
+    clearJsxFenceState(panel);
   }
   function prune() {
     const currentTime = now();
@@ -785,6 +791,10 @@ export function createCcuiPanels(now = Date.now, options = {}) {
       clearRevision: 0,
       jsxFenceActive: false,
       jsxBaseline: null,
+      jsxProgramSeq: program ? 1 : 0,
+      activeJsxProgramId: null,
+      activeJsxFenceOwner: null,
+      activeJsxFence: null,
       scope: null,
       openedBy: null,
       argsDigest: ccuiOpenArgsDigest(args),
@@ -1126,26 +1136,36 @@ export function createCcuiPanels(now = Date.now, options = {}) {
           if (!panel || panel.status !== "live") return;
           if (raw && typeof raw.jsx === "string") {
             const isFinal = Boolean(raw.jsxFinal);
+            const hasFenceId = raw.jsxFence !== undefined && raw.jsxFence !== null;
+            const sameFence = Boolean(
+              panel.jsxFenceActive
+              && panel.activeJsxProgramId !== null
+              && (!hasFenceId || (panel.activeJsxFenceOwner === owner && panel.activeJsxFence === raw.jsxFence)),
+            );
             if (Buffer.byteLength(raw.jsx) > CCUI_JSX_MAX_BYTES) {
               rollbackJsxFence(panel);
               panel.ignored += 1; bumpDiag(panel); notifyWaiters(panel);
               return;
             }
             if (panel.totalUpdates >= maxTotalUpdates) { panel.dropped += 1; bumpDiag(panel); notifyWaiters(panel); return; }
-            if (raw.jsx === panel.lastJsx && panel.program && Boolean(!panel.program.streaming) === isFinal) {
-              if (isFinal) { panel.jsxFenceActive = false; panel.jsxBaseline = null; }
+            if (sameFence && raw.jsx === panel.lastJsx && panel.program && (!panel.program.streaming || !isFinal)) {
+              if (isFinal) {
+                if (panel.program.final !== true) panel.program = { ...panel.program, final: true };
+                clearJsxFenceState(panel);
+              }
               return;
             }
-            const compiled = compileCcuiJsx(raw.jsx, { final: isFinal });
+            const nextProgramId = sameFence ? panel.activeJsxProgramId : (panel.jsxProgramSeq || 0) + 1;
+            const compiled = compileCcuiJsx(raw.jsx, { final: isFinal, programId: nextProgramId });
             if (!compiled.ok) {
               if (isFinal) {
                 if (compiled.code === "key_limit" || compiled.code === "size_limit") rollbackJsxFence(panel);
-                else { panel.jsxFenceActive = false; panel.jsxBaseline = null; }
+                else clearJsxFenceState(panel);
                 panel.ignored += 1; bumpDiag(panel); notifyWaiters(panel);
               }
               return;
             }
-            const baseState = panel.jsxFenceActive && panel.jsxBaseline ? panel.jsxBaseline.state : panel.state;
+            const baseState = sameFence && panel.jsxBaseline ? panel.jsxBaseline.state : panel.state;
             const nextKeys = new Set(Object.keys(baseState || {}));
             for (const k of Object.keys(panel.state || {})) nextKeys.add(k);
             for (const k of compiled.program.keys || []) nextKeys.add(k);
@@ -1167,8 +1187,12 @@ export function createCcuiPanels(now = Date.now, options = {}) {
               rewriteProgramAssets(compiled.program.body, resolve);
               compiled.program.assets = [...new Set(compiled.program.assets.map(resolve).filter(Boolean))];
             }
-            if (!isFinal && !panel.jsxFenceActive) {
+            if (nextProgramId > (panel.jsxProgramSeq || 0)) panel.jsxProgramSeq = nextProgramId;
+            if (!isFinal && !sameFence) {
               panel.jsxFenceActive = true;
+              panel.activeJsxProgramId = nextProgramId;
+              panel.activeJsxFenceOwner = owner;
+              panel.activeJsxFence = hasFenceId ? raw.jsxFence : null;
               panel.jsxBaseline = {
                 program: panel.program || null,
                 ui: panel.ui,
@@ -1181,8 +1205,7 @@ export function createCcuiPanels(now = Date.now, options = {}) {
                 stateRevision: panel.stateRevision || 0,
               };
             } else if (isFinal) {
-              panel.jsxFenceActive = false;
-              panel.jsxBaseline = null;
+              clearJsxFenceState(panel);
             }
             const switchedFromUi = Array.isArray(panel.ui);
             if (switchedFromUi) { panel.ui = null; panel.uiRevision = 0; delete panel.pendingUiAssets; }
@@ -1386,8 +1409,7 @@ export function createCcuiPanels(now = Date.now, options = {}) {
                   panel.program = null;
                   panel.lastJsx = "";
                   panel.programRevision = 0;
-                  panel.jsxFenceActive = false;
-                  panel.jsxBaseline = null;
+                  clearJsxFenceState(panel);
                 }
                 if (candidate.ui !== undefined) panel.ui = candidate.ui;
                 if (clearPendingUiAssets) delete panel.pendingUiAssets;
@@ -1447,6 +1469,7 @@ export function createCcuiPanels(now = Date.now, options = {}) {
           if (!panel || panel.status !== "live") return;
           if (kind === "oversized_record") rollbackJsxFence(panel);
           if (kind === "unclosed_fence") {
+            clearJsxFenceState(panel);
             if (!panel.unclosed) { panel.unclosed = true; bumpDiag(panel); }
           } else {
             panel.ignored += 1;
@@ -1465,8 +1488,7 @@ export function createCcuiPanels(now = Date.now, options = {}) {
               }
               continue;
             }
-            panel.jsxFenceActive = false;
-            panel.jsxBaseline = null;
+            clearJsxFenceState(panel);
             if (status === "live") {
               panel.continuation = {
                 sourceScope: reqSource,

@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { EventEmitter } from "node:events";
 import { controlCodexLaunch } from "../src/codex-launch-control.mjs";
+import { createApplicationControl } from "../src/application-control.mjs";
+import { createImageHostState } from "../src/image-control.mjs";
 import { openCodex } from "../src/launcher.mjs";
 import { readPredictionSettings, writePredictionSettings } from "../src/native-prediction-profile.mjs";
 import { writeServicePreference } from "../src/user-settings.mjs";
@@ -25,6 +27,8 @@ function fixture(t, { image = false, prediction = true, pending = true, host = "
     wait: async ms => { clock += ms; }, now: () => clock,
     launch: async value => { actions.push("launch");opened++;assert.equal(value.imageHost?.env.CODEX_CLI_PATH || null, image ? "owned" : null);
       assert.equal(value.predictionPacUrl || null, native?.pacUrl || null);
+      value.onAppOpened?.();
+      if (value.imageHost) value.onImageHost?.("applied");
       if (native) value.onPredictionRoute?.("verified");
       return true; } };
   return { home, env, options, actions, counts: () => ({ quits, opened }) };
@@ -96,7 +100,7 @@ test("app open refreshes prediction identity for the current bundle and keeps su
       start: async opts => { startCalls.push(opts); return native; },
       pacUrl: () => native.pacUrl,
     },
-    launch: async value => { launchedArgs = value; value.onPredictionRoute?.("verified"); return true; },
+    launch: async value => { launchedArgs = value; value.onAppOpened?.(); value.onImageHost?.("applied"); value.onPredictionRoute?.("verified"); return true; },
   });
   assert.equal(result.status, "opened_new_chat_required");
   assert.deepEqual(startCalls, [{ autoSetup: false, recheckApp: true, expectedApp: upgradedApp }]);
@@ -113,7 +117,7 @@ test("app open refreshes prediction identity for the current bundle and keeps su
     discover: async () => ({ app: upgradedApp, executable: `${upgradedApp}/Contents/MacOS/Codex` }),
     inspect: async () => ({ status: "stopped" }),
     integration: { configure: async () => {}, start: async () => native, pacUrl: () => native.pacUrl },
-    launch: async value => { predOnlyLaunch = value; value.onPredictionRoute?.("verified"); return true; },
+    launch: async value => { predOnlyLaunch = value; value.onAppOpened?.(); value.onPredictionRoute?.("verified"); return true; },
   });
   assert.equal(imageFail.status, "opened_with_pending");
   assert.equal(imageFail.image_pending, true);
@@ -128,7 +132,7 @@ test("app open refreshes prediction identity for the current bundle and keeps su
     prepare: async () => ({ app: upgradedApp, env: { CODEX_CLI_PATH: "/owned/cli" } }),
     inspect: async () => ({ status: "stopped" }),
     integration: { configure: async () => {}, start: async () => null, pacUrl: () => null },
-    launch: async value => { imageOnlyLaunch = value; return true; },
+    launch: async value => { imageOnlyLaunch = value; value.onAppOpened?.(); value.onImageHost?.("applied"); return true; },
   });
   assert.equal(predFail.status, "opened_with_pending");
   assert.equal(predFail.prediction_pending, true);
@@ -173,6 +177,8 @@ test("WebUI preserves one integration when the other fails and respects an OS re
     launch: async options => {
       assert.equal(options.imageHost.env.CODEX_CLI_PATH, "owned");
       assert.equal(options.predictionPacUrl, undefined);
+      options.onAppOpened?.();
+      options.onImageHost?.("applied");
       return true;
     },
   });
@@ -198,6 +204,7 @@ test("WebUI reports a missing prediction route without launching a second time a
       launches++;
       assert.notEqual(options.bundleOnly, true);
       options.onAppOpened();
+      options.onImageHost?.("applied");
       options.onPredictionRoute("unverified");
       return false;
     },
@@ -252,4 +259,140 @@ test("stale prediction bridge failing appCurrent never authorizes prediction lau
   assert.equal(launches.length, 1);
   assert.equal(launches[0].bundleOnly, true);
   assert.equal(launches[0].predictionPacUrl, undefined);
+});
+
+test("running App with verified PAC reports image_pending until an image-host connection is observed, while cold launch applies image env", async t => {
+  const f = fixture(t, { image: true, prediction: true, pending: false });
+  const app = "/Applications/ChatGPT.app";
+  const pacUrl = "http://127.0.0.1:1234/proxy.pac?v=2";
+  const native = { app, pacUrl, prepareRoute: async () => {} };
+
+  // 1. WebUI inventory is unavailable, App is already running with verified PAC, and no image-host connection is observed.
+  const emptyState = createImageHostState({ alive: () => true });
+  const launchPending = () => controlCodexLaunch("open", {
+    ...f.options,
+    intent: "app",
+    configureClient: false,
+    state: emptyState,
+    readPrediction: () => ({ enabled: true, configured: true }),
+    integration: { start: async () => native, pacUrl: () => pacUrl, launched() {} },
+    inspect: async () => ({ status: "running", pid: 123, host: "unconfirmed", prediction_route: "verified" }),
+    launch: options => openCodex({
+      ...options,
+      log() {},
+      macAppProcesses: () => [{ pid: 123, readable: true, route: pacUrl }],
+      spawnImpl() { assert.fail("already running App with verified PAC must not be respawned or restarted"); },
+    }),
+  });
+  const pendingResult = await launchPending();
+  assert.equal(pendingResult.status, "opened_with_pending");
+  assert.equal(pendingResult.image_pending, true);
+  assert.equal(pendingResult.prediction_pending, undefined);
+
+  // Even if an unrelated image host is live in state, inspect reporting host: "unconfirmed" keeps image_pending.
+  const foreignState = createImageHostState({ alive: () => true });
+  foreignState.report({ id: "11111111-1111-1111-1111-111111111111", pid: 999, event: "connected", source: "ccdx_launch" });
+  const foreignResult = await controlCodexLaunch("open", {
+    ...f.options,
+    intent: "app",
+    configureClient: false,
+    state: foreignState,
+    readPrediction: () => ({ enabled: true, configured: true }),
+    integration: { start: async () => native, pacUrl: () => pacUrl, launched() {} },
+    inspect: async () => ({ status: "running", pid: 123, host: "unconfirmed", prediction_route: "verified" }),
+    launch: options => openCodex({
+      ...options,
+      log() {},
+      macAppProcesses: () => [{ pid: 123, readable: true, route: pacUrl }],
+      spawnImpl() { assert.fail("running App must be preserved"); },
+    }),
+  });
+  assert.equal(foreignResult.status, "opened_with_pending");
+  assert.equal(foreignResult.image_pending, true);
+  assert.equal(foreignResult.prediction_pending, undefined);
+
+  // End-to-end through WebUI application control when WebUI process inventory is unavailable.
+  const webControllerPending = createApplicationControl({
+    platform: "darwin",
+    home: f.home,
+    env: f.env,
+    inspect: async () => { throw new Error("WebUI inventory unavailable"); },
+    configuration: () => ({ state: "configured", revision: "v1" }),
+    openCodexApp: launchPending,
+  });
+  const webPending = await webControllerPending.action({ id: "codex", operation: "open" });
+  assert.equal(webPending.status, "opened");
+  assert.equal(webPending.image_pending, true);
+  assert.equal(webPending.prediction_pending, undefined);
+
+  // 2. Already running App with verified PAC AND already-connected image host returns already_connected without spawning.
+  const connectedState = createImageHostState({ alive: () => true });
+  connectedState.report({ id: "22222222-2222-2222-2222-222222222222", pid: 456, event: "connected", source: "ccdx_launch" });
+  const launchConnected = () => controlCodexLaunch("open", {
+    ...f.options,
+    intent: "app",
+    configureClient: false,
+    state: connectedState,
+    readPrediction: () => ({ enabled: true, configured: true }),
+    integration: { start: async () => native, pacUrl: () => pacUrl, launched() {} },
+    inspect: async (_app, hosts) => {
+      assert.equal(hosts.length, 1);
+      assert.equal(hosts[0].pid, 456);
+      return { status: "running", pid: 123, host: "connected", prediction_route: "verified" };
+    },
+    launch: options => openCodex({
+      ...options,
+      log() {},
+      macAppProcesses: () => [{ pid: 123, readable: true, route: pacUrl }],
+      spawnImpl() { assert.fail("already connected App must not be respawned"); },
+    }),
+  });
+  const connectedResult = await launchConnected();
+  assert.equal(connectedResult.status, "already_connected");
+  assert.equal(connectedResult.image_pending, undefined);
+  assert.equal(connectedResult.prediction_pending, undefined);
+
+  const webControllerConnected = createApplicationControl({
+    platform: "darwin",
+    home: f.home,
+    env: f.env,
+    inspect: async () => { throw new Error("WebUI inventory unavailable"); },
+    configuration: () => ({ state: "configured", revision: "v1" }),
+    openCodexApp: launchConnected,
+  });
+  const webConnected = await webControllerConnected.action({ id: "codex", operation: "open" });
+  assert.equal(webConnected.status, "focused");
+  assert.equal(webConnected.image_pending, undefined);
+  assert.equal(webConnected.prediction_pending, undefined);
+
+  // 3. Cold launch applies image-host environment and PAC route -> opened_new_chat_required with no pending flags.
+  const spawnCalls = [];
+  let coldInspections = 0;
+  const coldResult = await controlCodexLaunch("open", {
+    ...f.options,
+    intent: "app",
+    configureClient: false,
+    state: emptyState,
+    readPrediction: () => ({ enabled: true, configured: true }),
+    integration: { start: async () => native, pacUrl: () => pacUrl, launched() {} },
+    inspect: async () => assert.fail("cold launch with applied image-host env does not need running-App inspection"),
+    launch: options => openCodex({
+      ...options,
+      log() {},
+      macAppProcesses: () => ++coldInspections === 1 ? [] : [{ pid: 777, readable: true, route: pacUrl }],
+      spawnImpl(command, args) {
+        spawnCalls.push([command, args]);
+        const child = new EventEmitter();
+        queueMicrotask(() => child.emit("exit", 0));
+        return child;
+      },
+    }),
+  });
+  assert.equal(coldResult.status, "opened_new_chat_required");
+  assert.equal(coldResult.image_pending, undefined);
+  assert.equal(coldResult.prediction_pending, undefined);
+  assert.deepEqual(spawnCalls, [[
+    "/usr/bin/open",
+    [app, "--env", "CODEX_CLI_PATH=owned", "--env", "CCDX_IMAGE_HOST_SOURCE=ccdx_launch", "--args", `--proxy-pac-url=${pacUrl}`],
+  ]]);
 });

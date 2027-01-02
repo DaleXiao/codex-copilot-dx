@@ -62,7 +62,7 @@ export function macPredictionAppProcesses(app, { exec = execFileSync, home = os.
 }
 
 export async function openCodex({ env = process.env, home = os.homedir(), spawnImpl = spawn, platform = process.platform, predictionPacUrl = null, predictionApp = null, predictionExecutable = null, predictionProfile = null, imageHost = null,
-  preparePredictionRoute, persistedPredictionRoute = false, onPredictionRoute = () => {}, log = console.log,
+  preparePredictionRoute, persistedPredictionRoute = false, onPredictionRoute = () => {}, onImageHost = () => {}, log = console.log,
   bundleOnly = false, onAppOpened = () => {},
   resolveWindowsApp = installedWindowsPredictionApp, windowsAppProcesses = windowsPredictionAppProcesses,
   macAppProcesses = macPredictionAppProcesses } = {}) {
@@ -142,10 +142,13 @@ export async function openCodex({ env = process.env, home = os.homedir(), spawnI
     ? ["--args", `--proxy-pac-url=${predictionPacUrl}`] : [];
   const inspectMacProcesses = app => predictionExecutable ? macAppProcesses(app, { home, executable: predictionExecutable }) : macAppProcesses(app);
   if (extraArgs.length) {
+    let sawRunning = false;
     try {
       const running = inspectMacProcesses(predictionApp);
       if (running.length) {
+        sawRunning = true;
         if (imageApp === predictionApp) warnRunningImageApp();
+        if (imageArgs.length) onImageHost("existing_app");
         if (running.length === 1 && running[0].readable && running[0].route === predictionPacUrl) {
           onPredictionRoute("verified");log(status("ok", "Codex already running"));return true;
         }
@@ -155,10 +158,13 @@ export async function openCodex({ env = process.env, home = os.homedir(), spawnI
         throw new Error("Running Codex App uses an old or unverified prediction route. Fully quit the App, then open it from its CCDX page; no process was stopped");
       }
       await preparePredictionRoute?.();
-      if (!await tryOpen([predictionApp, ...imageArgs, ...extraArgs], { spawnImpl })) {
+      const effectiveImageArgs = imageApp === predictionApp ? imageArgs : [];
+      if (!await tryOpen([predictionApp, ...effectiveImageArgs, ...extraArgs], { spawnImpl })) {
+        if (imageArgs.length) onImageHost("unverified");
         onPredictionRoute("unverified");log(status("warn", "Could not open Codex App"));return false;
       }
       onAppOpened();
+      if (imageArgs.length) onImageHost(effectiveImageArgs.length ? "applied" : "unverified");
       for (let attempt = 0; attempt < 10; attempt++) {
         const actual = inspectMacProcesses(predictionApp);
         if (actual.length === 1 && actual[0].readable && actual[0].route === predictionPacUrl) {
@@ -170,22 +176,37 @@ export async function openCodex({ env = process.env, home = os.homedir(), spawnI
       onPredictionRoute("unverified");log(status("warn", "Codex launch requested, but the active App did not retain the current prediction route. Core adapter remains available"));
       return false;
     } catch (error) {
+      if (imageArgs.length && !sawRunning) onImageHost("unverified");
       onPredictionRoute("unverified");log(status("warn", `Optional macOS prediction launch skipped: ${error.message}`));return false;
     }
   }
+  let imageLaunchState = null;
   if (imageApp) {
-    try { if (macAppProcesses(imageApp).length) warnRunningImageApp(); }
-    catch { log(status("warn", "Could not check the running Codex App. If the image tool is missing, start the App through CCDX after quitting it.")); }
+    try {
+      if (inspectMacProcesses(imageApp).length) {
+        warnRunningImageApp();
+        imageLaunchState = "existing_app";
+      } else {
+        imageLaunchState = "applied";
+      }
+    } catch {
+      imageLaunchState = "unverified";
+      log(status("warn", "Could not check the running Codex App. If the image tool is missing, start the App through CCDX after quitting it."));
+    }
+  } else if (imageArgs.length) {
+    imageLaunchState = "unverified";
   }
   const attempts = imageApp ? [[imageApp]] : launchAttempts({ home });
   for (const attempt of attempts) {
     const args = [...attempt, ...imageArgs, ...extraArgs];
     if (await tryOpen(args, { spawnImpl })) {
       onAppOpened();
+      if (imageLaunchState) onImageHost(imageLaunchState);
       log(status("ok", "Codex opened"));
       return true;
     }
   }
+  if (imageArgs.length) onImageHost("unverified");
 
   log(status("warn", "Could not find or open Codex App.\nChecked com.openai.codex, Codex.app and ChatGPT.app."));
   log(status("info", "Open Codex App to use this service."));

@@ -25,29 +25,51 @@ test("autoLaunchEnabled defaults off and preserves explicit opt-in", () => {
 
 test("image host launch uses only the verified App and composes with prediction arguments", async () => {
   const args = ["/Applications/ChatGPT.app", "--env", "CODEX_CLI_PATH=/owned/image-host", "--env", "CCDX_IMAGE_HOST_SOURCE=ccdx_launch", "--args", "--proxy-pac-url=http://127.0.0.1:12345/proxy.pac"];
-  const { spawnImpl, calls } = fakeSpawn({ [JSON.stringify(args)]: 0 });let inspections = 0;
+  const { spawnImpl, calls } = fakeSpawn({ [JSON.stringify(args)]: 0 });let inspections = 0, imageState = null, routeState = null, opened = 0;
   assert.equal(await openCodex({ env: { CCDX_AUTO_LAUNCH: "1" }, platform: "darwin", spawnImpl, log() {},
     imageHost: { app: "/Applications/ChatGPT.app", env: { CODEX_CLI_PATH: "/owned/image-host" } },
     predictionPacUrl: "http://127.0.0.1:12345/proxy.pac", predictionApp: "/Applications/ChatGPT.app",
+    onAppOpened: () => { opened++; },
+    onImageHost: value => { imageState = value; },
+    onPredictionRoute: value => { routeState = value; },
     macAppProcesses: () => ++inspections === 1 ? [] : [{ pid: 123, readable: true, route: "http://127.0.0.1:12345/proxy.pac" }] }), true);
   assert.deepEqual(calls, [args]);
+  assert.equal(opened, 1);
+  assert.equal(imageState, "applied");
+  assert.equal(routeState, "verified");
 });
 
 test("an already running App is not relaunched and reports how to activate a missing image tool", async () => {
   const imageHost = { app: "/Applications/ChatGPT.app", env: { CODEX_CLI_PATH: "/owned/image-host" } };
   const args = [imageHost.app, "--env", "CODEX_CLI_PATH=/owned/image-host", "--env", "CCDX_IMAGE_HOST_SOURCE=ccdx_launch"], attempt = fakeSpawn({ [JSON.stringify(args)]: 0 }), logs = [];
   const running = () => [{ pid: 123, readable: true, route: "http://127.0.0.1:12345/proxy.pac" }];
-  assert.equal(await openCodex({ env: { CCDX_AUTO_LAUNCH: "1" }, platform: "darwin", imageHost, spawnImpl: attempt.spawnImpl, macAppProcesses: running, log: value => logs.push(value) }), true);
+  let imageState = null, routeState = null, opened = 0;
+  assert.equal(await openCodex({ env: { CCDX_AUTO_LAUNCH: "1" }, platform: "darwin", imageHost, spawnImpl: attempt.spawnImpl, macAppProcesses: running, log: value => logs.push(value),
+    onImageHost: value => { imageState = value; } }), true);
   assert.deepEqual(attempt.calls, [args]);assert.match(logs.join("\n"), /already running.*fully quit/i);
-  logs.length = 0;
+  assert.equal(imageState, "existing_app");
+  logs.length = 0; imageState = null; routeState = null; opened = 0;
   assert.equal(await openCodex({ env: { CCDX_AUTO_LAUNCH: "1" }, platform: "darwin", imageHost, macAppProcesses: running,
     predictionApp: imageHost.app, predictionPacUrl: "http://127.0.0.1:12345/proxy.pac", log: value => logs.push(value),
+    onAppOpened: () => { opened++; },
+    onImageHost: value => { imageState = value; },
+    onPredictionRoute: value => { routeState = value; },
     spawnImpl() { assert.fail("the running App must not be restarted"); } }), true);
   assert.match(logs.join("\n"), /already running.*fully quit/i);
-  logs.length = 0;
+  assert.equal(opened, 0);
+  assert.equal(routeState, "verified");
+  assert.equal(imageState, "existing_app");
+  logs.length = 0; imageState = null;
   assert.equal(await openCodex({ env: { CCDX_AUTO_LAUNCH: "1" }, platform: "darwin", imageHost, spawnImpl: attempt.spawnImpl,
+    onImageHost: value => { imageState = value; },
     macAppProcesses() { throw new Error("process access unavailable"); }, log: value => logs.push(value) }), true);
   assert.match(logs.join("\n"), /could not check.*running Codex App/i);
+  assert.equal(imageState, "unverified");
+  logs.length = 0; imageState = null;
+  assert.equal(await openCodex({ env: { CCDX_AUTO_LAUNCH: "1" }, platform: "darwin", imageHost, spawnImpl: attempt.spawnImpl,
+    onImageHost: value => { imageState = value; },
+    macAppProcesses: () => [], log: value => logs.push(value) }), true);
+  assert.equal(imageState, "applied");
 });
 
 test("autoLaunchEnabled honors disabling values", () => {

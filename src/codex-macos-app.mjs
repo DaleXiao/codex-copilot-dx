@@ -513,10 +513,13 @@ export async function verifyMacCodexBundle(app, executable, { exec = execute } =
   const codesignOpts = { encoding: "utf8", timeout: 15_000, maxBuffer: 64 * 1024 };
   const codeResourcesPath = path.join(app, "Contents", "_CodeSignature", "CodeResources");
   const sealBeforeTier1 = computeBundleSealFingerprint(app);
+  if (!sealBeforeTier1) {
+    throw new Error("Codex App bundle seal could not be verified");
+  }
   try {
     await exec("/usr/bin/codesign", ["--verify", "--strict", "-R", CODEX_DESIGNATED_REQUIREMENT, app], codesignOpts);
     const sealAfterTier1 = computeBundleSealFingerprint(app);
-    if (sealAfterTier1 !== sealBeforeTier1) {
+    if (!sealAfterTier1 || sealAfterTier1 !== sealBeforeTier1) {
       throw new Error("Codex App changed during identity verification");
     }
     let crMeta = {};
@@ -535,7 +538,7 @@ export async function verifyMacCodexBundle(app, executable, { exec = execute } =
       verification: "full",
       ignoredMissingResources: [],
       ...crMeta,
-      ...(sealAfterTier1 ? { sealFingerprint: sealAfterTier1 } : {}),
+      sealFingerprint: sealAfterTier1,
     };
   } catch (tier1Error) {
     if (!isSealedResourceVerificationError(tier1Error)) throw tier1Error;
@@ -559,6 +562,9 @@ export async function verifyMacCodexBundle(app, executable, { exec = execute } =
       throw new Error("Codex CodeResources digest does not match signed Mach-O CodeDirectory");
     }
     const sealBefore = computeBundleSealFingerprint(app, { codeResourcesBuf });
+    if (!sealBefore) {
+      throw new Error("Codex App bundle seal could not be verified");
+    }
 
     // 3. Parse and enforce all sealed core files, nested-code entries & strict optional-only missing boundaries.
     const entries = parseCodeResourcesFiles2(codeResourcesBuf.toString("utf8"));
@@ -677,7 +683,8 @@ export async function verifyMacCodexBundle(app, executable, { exec = execute } =
     // 6. TOCTOU check on CodeResources manifest and entire execution-chain fingerprint.
     const crStatAfter = await fsp.lstat(codeResourcesPath);
     const sealAfter = computeBundleSealFingerprint(app);
-    if (crStatAfter.size !== crStat.size || crStatAfter.mtimeMs !== crStat.mtimeMs
+    if (!sealAfter
+      || crStatAfter.size !== crStat.size || crStatAfter.mtimeMs !== crStat.mtimeMs
       || (Number.isSafeInteger(crStat.ino) && crStatAfter.ino !== crStat.ino)
       || sealAfter !== sealBefore) {
       throw new Error("Codex App CodeResources changed during identity verification");
@@ -690,7 +697,7 @@ export async function verifyMacCodexBundle(app, executable, { exec = execute } =
       codeResourcesSize: crStat.size,
       codeResourcesMtimeMs: crStat.mtimeMs,
       ...(Number.isSafeInteger(crStat.ino) ? { codeResourcesIno: crStat.ino } : {}),
-      ...(sealAfter ? { sealFingerprint: sealAfter } : {}),
+      sealFingerprint: sealAfter,
     };
   }
 }

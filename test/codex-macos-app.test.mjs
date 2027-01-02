@@ -15,8 +15,17 @@ import {
   parseCodeResourcesFiles2,
   verifyMacCodexBundle,
 } from "../src/codex-macos-app.mjs";
+import { EventEmitter } from "node:events";
+import net from "node:net";
 import { installedPredictionApp, predictionAppMatches } from "../src/native-prediction-app.mjs";
 import { prepareImageHostLaunch } from "../src/codex-image-host-launch.mjs";
+import { createPredictionCertificate, predictionPaths, readPredictionSettings, updatePredictionTrust, writePredictionSettings } from "../src/native-prediction-profile.mjs";
+import { startNativePrediction } from "../src/native-prediction.mjs";
+import { createClientIntegration } from "../src/client-integration.mjs";
+import { controlCodexLaunch } from "../src/codex-launch-control.mjs";
+import { createApplicationControl } from "../src/application-control.mjs";
+import { openCodex } from "../src/launcher.mjs";
+import { writeServicePreference } from "../src/user-settings.mjs";
 
 const FRAMEWORK_REQ = `(identifier "com.openai.codex.framework") and anchor apple generic and certificate leaf[subject.OU] = "${CODEX_TEAM_ID}"`;
 const SPARKLE_REQ = `(identifier "org.sparkle-project.Sparkle") and anchor apple generic and certificate leaf[subject.OU] = "${CODEX_TEAM_ID}"`;
@@ -533,4 +542,232 @@ test("macOS candidate and trust path checks preserve POSIX /Applications paths r
   assert.equal(isTrustedCodexAppLocation("/Applications/../tmp/Codex.app", { home: "/Users/alice" }), false);
   assert.equal(isTrustedCodexAppLocation("/Users/alice/Applications/Codex.app", { home: "/Users/alice" }), true);
   assert.equal(isAllowedCodexAppPath("/Users/alice/Applications/Codex.app", { home: "/Users/alice" }), true);
+});
+
+function allocateFreePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      server.close(err => err ? reject(err) : resolve(port));
+    });
+  });
+}
+
+test("legacy macOS identity_version 2 records re-verify once on upgrade and preserve port and trust", { skip: process.platform === "win32" && "macOS bundle paths and certificate permissions" }, async t => {
+  const b = createSyntheticBundle(t, { missingSkydive: true });
+  const env = { CODEX_ELECTRON_USER_DATA_PATH: path.join(b.root, "app-profile") };
+  const opts = { home: b.root, env, platform: "darwin" };
+  const paths = predictionPaths(opts);
+  const credentialsDirectory = path.join(paths.directory, "credentials-legacy");
+  const cert = createPredictionCertificate(credentialsDirectory, opts);
+  await updatePredictionTrust(paths.store, cert);
+  const trustBefore = fs.readFileSync(paths.store);
+  const execStat = fs.statSync(b.executable);
+  const plistPath = path.join(b.app, "Contents", "Info.plist");
+  const plistStat = fs.statSync(plistPath);
+  const legacyApp = {
+    app: b.app,
+    identity_version: 2,
+    executable: b.executable,
+    size: execStat.size,
+    mtimeMs: execStat.mtimeMs,
+    metadata: plistPath,
+    metadataSize: plistStat.size,
+    metadataMtimeMs: plistStat.mtimeMs,
+  };
+  assert.equal(predictionAppMatches(legacyApp), false, "legacy macOS v2 record without sealFingerprint must not skip verification");
+
+  // Seed legacy settings.json with an existing saved port and trust configuration.
+  const savedPort = await allocateFreePort();
+  writePredictionSettings({
+    version: 1,
+    enabled: true,
+    app: legacyApp,
+    store: paths.store,
+    certificateHash: cert.hash,
+    credentialsDirectory,
+    bridgePort: savedPort,
+  }, opts);
+
+  const firstRun = { ...opts, applicationsRoot: b.appsRoot };
+  const { exec: baseExec } = makeSealedMissingExec(b.app);
+  let verifyCount = 0;
+  const countingExec = async (command, args, execOpts) => {
+    if (command.endsWith("pgrep")) assert.fail("read-only upgrade re-verification must not require Codex to be closed");
+    if (command.endsWith("codesign") && args.includes("--verify") && args.at(-1) === b.app && !args.includes("--ignore-resources")) {
+      verifyCount++;
+    }
+    return baseExec(command, args, execOpts);
+  };
+  const syncEnvExec = (command) => {
+    if (command.endsWith("scutil")) return "<dictionary> {}";
+    assert.fail(`unexpected sync command during upgrade: ${command}`);
+  };
+
+  const upgradedBridge = await startNativePrediction({
+    ...firstRun,
+    exec: syncEnvExec,
+    resolveApp: appOpts => installedPredictionApp({ ...appOpts, exec: countingExec }),
+    warning() {},
+  });
+  t.after(() => upgradedBridge.close());
+  assert.equal(verifyCount, 1, "legacy macOS identity triggers exactly one read-only re-verification");
+  assert.equal(upgradedBridge.appCurrent(), true);
+  assert.equal(Number(new URL(upgradedBridge.pacUrl).port), savedPort, "existing bridgePort must be preserved");
+  const savedAfter = readPredictionSettings(opts);
+  assert.equal(savedAfter.bridgePort, savedPort);
+  assert.equal(savedAfter.store, paths.store);
+  assert.equal(savedAfter.certificateHash, cert.hash);
+  assert.equal(savedAfter.app.verification, "core_sealed");
+  assert.equal(savedAfter.app.bundleId, CODEX_BUNDLE_ID);
+  assert.equal(savedAfter.app.codeResources, b.crPath);
+  assert.match(savedAfter.app.sealFingerprint, /^[0-9a-f]{64}$/);
+  assert.equal(predictionAppMatches(savedAfter.app), true);
+  assert.deepEqual(fs.readFileSync(paths.store), trustBefore, "existing trust database must be preserved");
+
+  // Re-checking an already-upgraded identity does not re-verify.
+  const unchangedRefresh = await upgradedBridge.refreshApp();
+  assert.equal(unchangedRefresh.changed, false);
+  assert.equal(verifyCount, 1);
+
+  // If recheckPredictionApp encounters a legacy v2 record (no sealFingerprint), it re-verifies and upgrades it too.
+  writePredictionSettings({
+    version: 1,
+    enabled: true,
+    app: legacyApp,
+    store: paths.store,
+    certificateHash: cert.hash,
+    credentialsDirectory,
+    bridgePort: savedPort,
+  }, opts);
+  const upgradedViaRecheck = await upgradedBridge.refreshApp();
+  assert.equal(upgradedViaRecheck.changed, true);
+  assert.equal(readPredictionSettings(opts).app.sealFingerprint, savedAfter.app.sealFingerprint);
+  await upgradedBridge.close();
+
+  // Subsequent startup reuses the upgraded identity without re-running bundle verification.
+  const secondBridge = await startNativePrediction({
+    ...firstRun,
+    exec: syncEnvExec,
+    resolveApp: () => assert.fail("upgraded macOS identity must not re-verify when unchanged"),
+    warning() {},
+  });
+  t.after(() => secondBridge.close());
+  assert.equal(Number(new URL(secondBridge.pacUrl).port), savedPort);
+  await secondBridge.close();
+});
+
+test("failed legacy macOS upgrade re-verification preserves settings and keeps WebUI ordinary launch working", { skip: process.platform === "win32" && "macOS bundle paths and certificate permissions" }, async t => {
+  const b = createSyntheticBundle(t, { missingSkydive: true });
+  const env = { CODEX_ELECTRON_USER_DATA_PATH: path.join(b.root, "app-profile") };
+  const opts = { home: b.root, env, platform: "darwin" };
+  const paths = predictionPaths(opts);
+  const credentialsDirectory = path.join(paths.directory, "credentials-legacy");
+  const cert = createPredictionCertificate(credentialsDirectory, opts);
+  await updatePredictionTrust(paths.store, cert);
+  writeServicePreference("prediction_enabled", true, opts);
+  writeServicePreference("image_enabled", true, opts);
+  const trustBefore = fs.readFileSync(paths.store);
+  const execStat = fs.statSync(b.executable);
+  const plistPath = path.join(b.app, "Contents", "Info.plist");
+  const plistStat = fs.statSync(plistPath);
+  const legacyApp = {
+    app: b.app,
+    identity_version: 2,
+    executable: b.executable,
+    size: execStat.size,
+    mtimeMs: execStat.mtimeMs,
+    metadata: plistPath,
+    metadataSize: plistStat.size,
+    metadataMtimeMs: plistStat.mtimeMs,
+  };
+  writePredictionSettings({
+    version: 1,
+    enabled: true,
+    app: legacyApp,
+    store: paths.store,
+    certificateHash: cert.hash,
+    credentialsDirectory,
+    bridgePort: 45123,
+  }, opts);
+  const settingsBefore = fs.readFileSync(paths.settings);
+
+  // Nested framework CDHash mismatch simulates a tampered/untrusted bundle on upgrade.
+  const { exec: failingBundleExec } = makeSealedMissingExec(b.app, {
+    cdhashOverrides: {
+      [b.framework]: `Format=bundle with Mach-O thin (arm64)\nCDHash=${"ff".repeat(20)}\n`,
+    },
+  });
+  const syncEnvExec = (command) => {
+    if (command.endsWith("scutil")) return "<dictionary> {}";
+    assert.fail(`unexpected sync command: ${command}`);
+  };
+  await assert.rejects(
+    startNativePrediction({
+      ...opts,
+      applicationsRoot: b.appsRoot,
+      exec: syncEnvExec,
+      resolveApp: appOpts => installedPredictionApp({ ...appOpts, exec: failingBundleExec }),
+      warning() {},
+    }),
+    /CDHash mismatch.*Codex Framework\.framework/,
+  );
+  assert.deepEqual(fs.readFileSync(paths.settings), settingsBefore, "failed re-verification must not overwrite legacy settings");
+  assert.deepEqual(fs.readFileSync(paths.store), trustBefore, "failed re-verification must preserve trust store");
+
+  // WebUI ordinary launch still opens Codex via bundle ID fallback with pending flags.
+  const integration = createClientIntegration({
+    port: 2026,
+    host: "127.0.0.1",
+    home: b.root,
+    env,
+    platform: "darwin",
+    startPrediction: async startOpts => startNativePrediction({
+      ...opts,
+      ...startOpts,
+      applicationsRoot: b.appsRoot,
+      exec: syncEnvExec,
+      resolveApp: appOpts => installedPredictionApp({ ...appOpts, exec: failingBundleExec }),
+      warning() {},
+    }),
+  });
+  t.after(() => integration.close());
+
+  const spawnCalls = [];
+  const controller = createApplicationControl({
+    platform: "darwin",
+    home: b.root,
+    env,
+    inspect: async () => { throw new Error("process inventory unavailable"); },
+    configuration: () => ({ state: "configured", revision: "v1" }),
+    openCodexApp: () => controlCodexLaunch("open", {
+      home: b.root,
+      env,
+      platform: "darwin",
+      intent: "app",
+      configureClient: false,
+      integration,
+      readSummary: () => ({ enabled: true, configured: true, selected_available: true }),
+      prepare: async () => { throw new Error("parent bundle verification failed"); },
+      launch: launchOpts => openCodex({
+        ...launchOpts,
+        log() {},
+        spawnImpl(command, args) {
+          spawnCalls.push([command, args]);
+          const child = new EventEmitter();
+          queueMicrotask(() => child.emit("exit", 0));
+          return child;
+        },
+      }),
+    }),
+  });
+
+  const webResult = await controller.action({ id: "codex", operation: "open" });
+  assert.equal(webResult.status, "opened");
+  assert.equal(webResult.prediction_pending, true);
+  assert.equal(webResult.image_pending, true);
+  assert.deepEqual(spawnCalls, [["/usr/bin/open", ["-b", CODEX_BUNDLE_ID]]]);
+  assert.deepEqual(fs.readFileSync(paths.settings), settingsBefore, "WebUI fallback must leave legacy settings untouched");
 });
